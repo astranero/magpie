@@ -73,17 +73,6 @@
       "world": "MAIN"
     }
   ],
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "transformers/*.mjs",
-        "transformers/*.wasm"
-      ],
-      "matches": [
-        "<all_urls>"
-      ]
-    }
-  ],
   "commands": {
     "_execute_action": {
       "suggested_key": {

@@ -442,7 +442,7 @@ function isGenericTitle(title: string): boolean {
   const cleaned = title.trim().replace(/[\u200E\u200F\u200B\u200C\u200D\uFEFF\u00AD]/gu, '').trim();
   const genericPatterns = [
     /^google\s*(gemini|docs|sheets|slides|drive|ai|bard)?$/i,
-    /^‎?google\s*(gemini)?$/i,   // with LTR mark prefix
+    /^\u200e?google\s*(gemini)?$/i,   // with LTR mark prefix
     /^chatgpt/i,
     /^claude/i,
     /^perplexity/i,

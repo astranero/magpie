@@ -8,6 +8,8 @@ import { BRAND } from './brand';
 import { sendToOffscreen } from './offscreen-client';
 import { contentHasTag } from './frontmatter';
 import { makeDocShortId } from './chunker';
+import type { Chunk } from './db-types';
+export type { Chunk };
 
 // Embed chunk texts in SMALL calls, not one giant one. A big source doc (an
 // 800-page PDF → thousands of chunks) previously sent every chunk in a single
@@ -98,19 +100,8 @@ export function isPrimaryCapture(doc: StoredDocument): boolean {
   return true;
 }
 
-export interface Chunk {
-  id: string;
-  docId: string;
-  chunkIndex: number;
-  text: string;
-  heading: string;        // nearest heading
-  sectionPath: string;    // e.g. "Introduction > Background"
-  paragraphIndex: number;
-  anchorId: string;       // e.g. "d3.s2.p4"
-  charStart: number;
-  charEnd: number;
-  embedding?: number[];
-}
+// Chunk interface is defined in ./db-types and re-exported above to avoid a
+// circular dependency with ./chunker.
 
 export interface ChatMessage {
   id: string;

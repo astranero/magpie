@@ -5,7 +5,7 @@
 // Splits markdown at natural boundaries (headings, paragraphs)
 // and assigns stable anchor IDs for citation mapping.
 
-import type { Chunk } from './db';
+import type { Chunk } from './db-types';
 import { cleanContent } from './content-cleaner';
 import { splitFrontmatter } from './frontmatter';
 

@@ -55,7 +55,7 @@ const MIN_INTERESTING = 10;
  * exactly three digits and nothing else means grouping.
  */
 export function canonicalNumber(raw: string): string {
-  let s = raw.replace(/[%\s   ]/g, '');
+  let s = raw.replace(/[%\s\u00a0\u2009\u202f]/g, '');
   // Grouping separators: a comma or dot followed by exactly 3 digits, repeated.
   s = s.replace(/([.,])(?=\d{3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?$)/g, '');
   // Any remaining comma is a decimal comma.
@@ -70,7 +70,7 @@ export function extractFigures(text: string): Figure[] {
   const out: Figure[] = [];
   const seen = new Set<string>();
   // A number possibly with grouping/decimal separators and an optional % sign.
-  const re = /\d[\d\s   .,]*\d%?|\d+%?/g;
+  const re = /\d[\d\s\u00a0\u2009\u202f.,]*\d%?|\d+%?/g;
   for (const m of text.match(re) || []) {
     const raw = m.trim().replace(/[.,]$/, '');
     const canonical = canonicalNumber(raw);

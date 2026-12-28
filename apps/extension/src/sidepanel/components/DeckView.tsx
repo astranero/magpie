@@ -29,7 +29,7 @@ export const DeckView: React.FC<DeckViewProps> = ({ title, cards, onBack }) => {
   const done = queue.length === 0;
 
   const reset = useCallback((shuffle = false) => {
-    let order = cards.map((_, i) => i);
+    const order = cards.map((_, i) => i);
     if (shuffle) {
       // Fisher–Yates. Math.random is fine in the UI (workflow-script ban doesn't apply).
       for (let i = order.length - 1; i > 0; i--) {

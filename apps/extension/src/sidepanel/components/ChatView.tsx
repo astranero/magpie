@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
+import ReactMarkdown from 'react-markdown';
+import { sanitizeMarkdownUrl } from '../../lib/markdown-safety';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
@@ -684,7 +685,7 @@ const MessageBody: React.FC<MessageBodyProps> = React.memo(({ text: rawText, com
         <ReactMarkdown
           remarkPlugins={[remarkGfm, remarkMath]}
           rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
-          urlTransform={(url) => url.startsWith('data:image/') ? url : defaultUrlTransform(url)}
+          urlTransform={sanitizeMarkdownUrl}
           components={{
             a: ({ href, children, ...props }) => {
               if (href?.startsWith('#cite:')) {

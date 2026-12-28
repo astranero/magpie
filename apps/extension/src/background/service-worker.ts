@@ -38,6 +38,7 @@ import { getProviderSettings, buildProviderHeaders, chatWithCustom, chatWithCust
 import { handleSearchLibrary, handleRecallDocs } from './library-handlers';
 import { handleLinkDocument, handleUnlinkDocument, handleListDocuments, handleGetDocument, handleDeleteDocument, handleGetDocumentCount, handleUpdateDocumentSelection } from './document-handlers';
 import { handleCreateProject, handleListProjects, handleGetProject, handleUpdateProject, handleDeleteProject, handleCreateChat, handleListChats, handleDeleteChat, handleUpdateChat } from './project-handlers';
+import { isAllowedRuntimeMessage, isAllowedPortSender } from '../lib/sender-guard';
 import {
   startJob as startResearchJob, getJob as getResearchJob,
   clearJob as clearResearchJob, appendJobLog, incrementResumeAttempts,
@@ -218,6 +219,10 @@ chrome.action.onClicked.addListener((tab) => {
 // Sidepanel lifecycle port — marks its TAB open while connected
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'sidepanel-lifecycle') return;
+  if (!isAllowedPortSender(port.sender, chrome.runtime.id)) {
+    try { port.disconnect(); } catch { /* ignore */ }
+    return;
+  }
   let trackedTabId: number | null = null;
   port.onMessage.addListener((m) => {
     if (m?.type === 'OPEN' && typeof m.tabId === 'number') {
@@ -397,6 +402,10 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 // Message Router
 // ─────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (!isAllowedRuntimeMessage(request?.action, sender, chrome.runtime.id)) {
+    sendResponse({ ok: false, success: false, error: 'Unauthorized message sender' });
+    return false;
+  }
   if (request.action === 'toggle_sidepanel') {
     chrome.storage.local.get(['sidePanelOpen'], (res) => {
       const isOpen = !!res.sidePanelOpen;
@@ -3245,6 +3254,10 @@ async function handleChatRemoved(): Promise<Record<string, unknown>> {
 // The open port also keeps the MV3 service worker alive while tokens flow.
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'chat-stream') return;
+  if (!isAllowedPortSender(port.sender, chrome.runtime.id)) {
+    try { port.disconnect(); } catch { /* ignore */ }
+    return;
+  }
 
   let controller: AbortController | null = null;
   let disconnected = false;

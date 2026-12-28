@@ -10,7 +10,7 @@
 import { describe, it, expect } from 'vitest';
 import { folderForDocument, frontmatterType, PROJECT_FOLDERS } from '../vault-layout';
 
-const fm = (type) => `---\ntitle: Something\ntype: ${type}\n---\n\nbody\n`;
+const fm = (type: string) => `---\ntitle: Something\ntype: ${type}\n---\n\nbody\n`;
 
 describe('frontmatterType', () => {
   it('reads the type the writer declared', () => {

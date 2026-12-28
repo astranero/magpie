@@ -491,7 +491,13 @@ setInterval(() => {
   }
 }, 30_000);
 
-chrome.runtime.onMessage.addListener((request, _sender, rawSendResponse) => {
+chrome.runtime.onMessage.addListener((request, sender, rawSendResponse) => {
+  if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
+    return false;
+  }
+  if (sender?.tab && !(typeof sender.url === 'string' && sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`))) {
+    return false;
+  }
   lastActivity = Date.now();
   inFlight++;
   let responded = false;

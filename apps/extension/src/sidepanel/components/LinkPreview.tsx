@@ -1,5 +1,6 @@
 import React from 'react';
-import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
+import ReactMarkdown from 'react-markdown';
+import { sanitizeMarkdownUrl } from '../../lib/markdown-safety';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
@@ -83,7 +84,7 @@ export const LinkPreview: React.FC<LinkPreviewProps> = ({ preview, onClose, onCa
             <ReactMarkdown
               remarkPlugins={[remarkGfm, remarkMath]}
               rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
-              urlTransform={(url) => url.startsWith('data:image/') ? url : defaultUrlTransform(url)}
+              urlTransform={sanitizeMarkdownUrl}
               components={{
                 a: ({ href, children, ...props }) => {
                   if (href && /^https?:\/\//i.test(href)) {

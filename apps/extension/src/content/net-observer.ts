@@ -42,13 +42,14 @@
   // fetch
   const origFetch = w.fetch;
   if (typeof origFetch === 'function') {
-    w.fetch = function (this: any, input: any, init?: any) {
+    w.fetch = function (this: any, ...args: any[]) {
       try {
+        const [input, init] = args;
         const url = typeof input === 'string' ? input : (input && input.url);
         const method = (init && init.method) || (input && input.method) || 'GET';
         record(method, url);
       } catch { /* ignore */ }
-      return origFetch.apply(this, arguments as any);
+      return origFetch.apply(this, args);
     };
   }
 
@@ -56,9 +57,9 @@
   const XHR = w.XMLHttpRequest;
   if (XHR && XHR.prototype && typeof XHR.prototype.open === 'function') {
     const origOpen = XHR.prototype.open;
-    XHR.prototype.open = function (this: any, method: string, url: string) {
-      try { record(method, url); } catch { /* ignore */ }
-      return origOpen.apply(this, arguments as any);
+    XHR.prototype.open = function (this: any, ...args: any[]) {
+      try { record(String(args[0] || 'GET'), String(args[1] || '')); } catch { /* ignore */ }
+      return origOpen.apply(this, args);
     };
   }
 })();

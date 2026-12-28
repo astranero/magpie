@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
+import ReactMarkdown from 'react-markdown';
+import { sanitizeMarkdownUrl } from '../../lib/markdown-safety';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
@@ -408,7 +409,7 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
         <ReactMarkdown
           remarkPlugins={[remarkGfm, remarkMath]}
           rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
-          urlTransform={(url) => url.startsWith('data:image/') || url.startsWith('magpie-img://') ? url : defaultUrlTransform(url)}
+          urlTransform={sanitizeMarkdownUrl}
           components={mdComponents}
         >
           {showRaw ? contentToRender : linkifyAnchors(contentToRender)}
@@ -434,7 +435,7 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
             <ReactMarkdown
               remarkPlugins={[remarkGfm, remarkMath]}
               rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
-              urlTransform={(url) => url.startsWith('data:image/') || url.startsWith('magpie-img://') ? url : defaultUrlTransform(url)}
+              urlTransform={sanitizeMarkdownUrl}
               components={mdComponents}
             >
               {linkifyAnchors(highlight.text)}
@@ -443,7 +444,7 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
           <ReactMarkdown
             remarkPlugins={[remarkGfm, remarkMath]}
             rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
-            urlTransform={(url) => url.startsWith('data:image/') || url.startsWith('magpie-img://') ? url : defaultUrlTransform(url)}
+            urlTransform={sanitizeMarkdownUrl}
             components={mdComponents}
           >
             {showRaw ? content : linkifyAnchors(fullText)}
@@ -479,7 +480,7 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
           <ReactMarkdown
             remarkPlugins={[remarkGfm, remarkMath]}
             rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
-            urlTransform={(url) => url.startsWith('data:image/') || url.startsWith('magpie-img://') ? url : defaultUrlTransform(url)}
+            urlTransform={sanitizeMarkdownUrl}
             components={mdComponents}
           >
             {showRaw ? before : linkifyAnchors(before)}
@@ -495,7 +496,7 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
           <ReactMarkdown
             remarkPlugins={[remarkGfm, remarkMath]}
             rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
-            urlTransform={(url) => url.startsWith('data:image/') || url.startsWith('magpie-img://') ? url : defaultUrlTransform(url)}
+            urlTransform={sanitizeMarkdownUrl}
             components={mdComponents}
           >
             {showRaw ? highlighted : linkifyAnchors(highlighted)}
@@ -505,7 +506,7 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
           <ReactMarkdown
             remarkPlugins={[remarkGfm, remarkMath]}
             rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
-            urlTransform={(url) => url.startsWith('data:image/') || url.startsWith('magpie-img://') ? url : defaultUrlTransform(url)}
+            urlTransform={sanitizeMarkdownUrl}
             components={mdComponents}
           >
             {showRaw ? after : linkifyAnchors(after)}

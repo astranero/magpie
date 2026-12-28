@@ -34,7 +34,7 @@ const MAX_VALUE = 200;
 
 /** Collapse whitespace; DOM text is full of layout newlines and NBSPs. */
 function txt(node: { textContent?: string | null } | null | undefined): string {
-  return (node?.textContent || '').replace(/ /g, ' ').replace(/\s+/g, ' ').trim();
+  return (node?.textContent || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 /** A cell that reads like a label or value: present, short, not a paragraph. */

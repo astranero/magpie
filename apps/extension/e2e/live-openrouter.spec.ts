@@ -184,4 +184,8 @@ test('negative config: a bad API key surfaces an error, not a silent hang', asyn
     const busy = !!document.querySelector('.animate-pulse');
     return !busy && /error|failed|401|unauthorized|invalid|check settings|credentials|no auth/i.test(text);
   }, undefined, { timeout: 200000, polling: 250 });
+
+  const bodyText = await page.locator('body').innerText();
+  expect(bodyText).toMatch(/error|failed|401|unauthorized|invalid|check settings|credentials|no auth/i);
+  await expect(page.locator('.animate-pulse')).toHaveCount(0);
 });

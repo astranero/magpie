@@ -8,6 +8,8 @@
 // in Settings; enabling a server is the permission grant — its tools may be
 // invoked during research runs.
 
+import { assertFetchOk } from './prompt-guard';
+
 export interface McpServerConfig {
   id: string;
   name: string;
@@ -65,23 +67,21 @@ async function parseRpcResponse(res: Response): Promise<any> {
 }
 
 export class McpConnection {
-  
-  static isSearchLikeTool(tool: McpTool): boolean {
-    const hay = `${tool.name} ${tool.description || ''}`.toLowerCase();
-    return /\b(search|query|lookup|retrieve|find|fetch)\b/.test(hay);
-  }
-
-  static topicArgFor(tool: McpTool): Record<string, unknown> {
-    const props = Object.keys((tool.inputSchema as any)?.properties || {});
-    const key = ['query', 'q', 'search', 'topic', 'text', 'prompt'].find(k => props.includes(k)) || props[0] || 'query';
-    return { [key]: '' };
-  }
-
   private nextId = 1;
   private sessionId: string | null = null;
   private initialized = false;
 
   constructor(private config: McpServerConfig) {}
+
+  private buildHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json, text/event-stream',
+    };
+    if (this.config.authToken) headers['Authorization'] = `Bearer ${this.config.authToken}`;
+    if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
+    return headers;
+  }
 
   private async rpc(method: string, params?: Record<string, unknown>): Promise<any> {
     // URL policy: https, or http only to loopback (local dev servers). A plain
@@ -94,27 +94,20 @@ export class McpConnection {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), RPC_TIMEOUT_MS);
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json, text/event-stream'
-      };
-      if (this.config.authToken) headers['Authorization'] = `Bearer ${this.config.authToken}`;
-      if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
-
-      const res = await fetch(this.config.url, {
+      const response = await fetch(this.config.url, {
         method: 'POST',
-        headers,
+        headers: this.buildHeaders(),
         signal: controller.signal,
-        body: JSON.stringify({ jsonrpc: '2.0', id: this.nextId++, method, params: params ?? {} })
+        body: JSON.stringify({ jsonrpc: '2.0', id: this.nextId++, method, params: params ?? {} }),
       });
-      if (!res.ok) throw new Error(`MCP server ${this.config.name}: HTTP ${res.status}`);
+      assertFetchOk(response, 'MCP server ' + this.config.name + ': HTTP');
 
-      const sid = res.headers.get('Mcp-Session-Id');
+      const sid = response.headers.get('Mcp-Session-Id');
       if (sid) this.sessionId = sid;
 
-      const msg = await parseRpcResponse(res);
-      if (!msg) throw new Error(`MCP server ${this.config.name}: empty response`);
-      if (msg.error) throw new Error(`MCP server ${this.config.name}: ${msg.error.message || 'RPC error'}`);
+      const msg = await parseRpcResponse(response);
+      if (!msg) throw new Error('MCP server ' + this.config.name + ': empty response');
+      if (msg.error) throw new Error('MCP server ' + this.config.name + ': ' + String(msg.error.message || 'RPC error'));
       return msg.result;
     } finally {
       clearTimeout(timer);
@@ -122,17 +115,19 @@ export class McpConnection {
   }
 
   private async notify(method: string): Promise<void> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json, text/event-stream'
-    };
-    if (this.config.authToken) headers['Authorization'] = `Bearer ${this.config.authToken}`;
-    if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
-    await fetch(this.config.url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ jsonrpc: '2.0', method })
-    }).catch(() => {});
+    if (!isAllowedMcpUrl(this.config.url)) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), RPC_TIMEOUT_MS);
+    try {
+      await fetch(this.config.url, {
+        method: 'POST',
+        headers: this.buildHeaders(),
+        signal: controller.signal,
+        body: JSON.stringify({ jsonrpc: '2.0', method }),
+      }).catch(() => {});
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async initialize(): Promise<void> {

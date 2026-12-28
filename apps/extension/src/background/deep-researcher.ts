@@ -22,6 +22,7 @@ import { rankPapers, webDomainAuthority } from '../lib/paper-rank';
 import { openAlexWorkToPaper, parsePubMedArticles, parsePubMedIds } from '../lib/academic-sources';
 import { semaphore } from '../lib/semaphore';
 import { crumb } from '../lib/crash-log';
+import { assertFetchOk, packBalancedChunks, sanitizeHostFilter } from '../lib/prompt-guard';
 import {
   parseReflect, mergeOutlines, trimOutline, formatOutlineSkeleton, formatHandoff,
   selectBriefExcerpts, sectionQueriesFallback,
@@ -360,8 +361,10 @@ async function fetchText(url: string, timeoutMs: number, signal?: AbortSignal): 
 const MAX_FETCH_BYTES = 8 * 1024 * 1024; // 8 MB
 
 async function fetchTextInner(url: string, signal: AbortSignal): Promise<string> {
-  const res = await fetch(url, { headers: FETCH_HEADERS, redirect: 'follow', signal });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const res = assertFetchOk(
+    await fetch(url, { headers: FETCH_HEADERS, redirect: 'follow', signal }),
+    'HTTP'
+  );
   const type = res.headers.get('content-type') || '';
   // Accept html, text/*, xml (RSS/Atom feeds) and rss+xml. Reject binary types.
   if (type && !type.includes('html') && !type.includes('text') && !type.includes('xml')) {
@@ -722,7 +725,8 @@ export async function gatherWebSnippets(
       return h === base || h.endsWith('.' + base);
     } catch { return false; }
   };
-  if (restrictToHost) query = `site:${restrictToHost} ${query}`;
+  const safeRestrictHost = sanitizeHostFilter(restrictToHost);
+  if (safeRestrictHost) query = 'site:' + safeRestrictHost + ' ' + query;
   const MAX_FETCH = 2;        // top results to actually scrape (chat wants speed)
   const PER_DOC_CHARS = 1500; // excerpt cap per source — enough to answer, cheap to send
   const blocks: string[] = [];
@@ -1335,15 +1339,14 @@ async function s2Fetch(url: string, signal?: AbortSignal): Promise<any> {
   } catch { /* storage unavailable in tests */ }
 
   const delays = [0, 2000, 8000];
-  let res: Response | null = null;
+  let response: Response | null = null;
   for (let attempt = 0; attempt < delays.length; attempt++) {
     if (delays[attempt] > 0) await new Promise(r => setTimeout(r, delays[attempt]));
     if (signal?.aborted) throwIfAborted(signal);
-    res = await fetch(url, { signal: apiSignal(signal), headers });
-    if (res.status !== 429) break;
+    response = await fetch(url, { signal: apiSignal(signal), headers });
+    if (response.status !== 429) break;
   }
-  if (!res || !res.ok) throw new Error(`Semantic Scholar ${res ? res.status : 'unreachable'}`);
-  return res.json();
+  return assertFetchOk(response, 'Semantic Scholar').json();
 }
 
 function mapS2Paper(p: any): AcademicPaper {
@@ -1472,12 +1475,14 @@ function paperToParsedPage(p: AcademicPaper): ParsedPage {
  */
 async function searchCrossRef(query: string, rows: number, signal?: AbortSignal): Promise<AcademicPaper[]> {
   if (rows <= 0) return [];
-  const res = await fetch(
-    `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=${rows}&filter=type:journal-article&select=title,abstract,author,issued,DOI,container-title,URL,is-referenced-by-count`,
-    { signal: apiSignal(signal), headers: { 'Accept': 'application/json' } }
+  const response = assertFetchOk(
+    await fetch(
+      `https://api.crossref.org/works?query=${encodeURIComponent(query)}&rows=${rows}&filter=type:journal-article&select=title,abstract,author,issued,DOI,container-title,URL,is-referenced-by-count`,
+      { signal: apiSignal(signal), headers: { 'Accept': 'application/json' } }
+    ),
+    'CrossRef'
   );
-  if (!res.ok) throw new Error(`CrossRef ${res.status}`);
-  const data = await res.json();
+  const data = await response.json();
   const items: any[] = data?.message?.items || [];
   return items
     .filter(it => it.abstract && (it.title || [])[0])
@@ -1496,9 +1501,11 @@ async function searchCrossRef(query: string, rows: number, signal?: AbortSignal)
 
 /** HuggingFace papers search — public endpoint, no key. */
 async function searchHuggingFacePapers(query: string, signal?: AbortSignal): Promise<AcademicPaper[]> {
-  const res = await fetch(`https://huggingface.co/api/papers/search?q=${encodeURIComponent(query)}`, { signal: apiSignal(signal) });
-  if (!res.ok) throw new Error(`HuggingFace ${res.status}`);
-  const data = await res.json();
+  const response = assertFetchOk(
+    await fetch(`https://huggingface.co/api/papers/search?q=${encodeURIComponent(query)}`, { signal: apiSignal(signal) }),
+    'HuggingFace'
+  );
+  const data = await response.json();
   const items = Array.isArray(data) ? data : [];
   return items.slice(0, activeLimits.hfLimit).map((item: any) => {
     const p = item.paper || item;
@@ -1523,9 +1530,11 @@ async function searchOpenAlex(query: string, rows: number, signal?: AbortSignal)
   const url = `https://api.openalex.org/works?search=${encodeURIComponent(query)}`
     + `&filter=has_abstract:true&sort=cited_by_count:desc&per-page=${Math.min(rows, 25)}`
     + `&select=id,doi,display_name,publication_year,cited_by_count,abstract_inverted_index,authorships,primary_location,host_venue`;
-  const res = await fetch(url, { signal: apiSignal(signal), headers: { 'Accept': 'application/json' } });
-  if (!res.ok) throw new Error(`OpenAlex ${res.status}`);
-  const data = await res.json();
+  const response = assertFetchOk(
+    await fetch(url, { signal: apiSignal(signal), headers: { 'Accept': 'application/json' } }),
+    'OpenAlex'
+  );
+  const data = await response.json();
   const works: any[] = Array.isArray(data?.results) ? data.results : [];
   const out: AcademicPaper[] = [];
   for (const w of works) {
@@ -1549,20 +1558,24 @@ async function searchOpenAlex(query: string, rows: number, signal?: AbortSignal)
 async function searchPubMed(query: string, rows: number, signal?: AbortSignal): Promise<AcademicPaper[]> {
   if (rows <= 0) return [];
   const base = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils';
-  const esearch = await fetch(
-    `${base}/esearch.fcgi?db=pubmed&retmode=json&sort=relevance&retmax=${Math.min(rows, 20)}&term=${encodeURIComponent(query)}`,
-    { signal: apiSignal(signal) },
+  const searchResp = assertFetchOk(
+    await fetch(
+      `${base}/esearch.fcgi?db=pubmed&retmode=json&sort=relevance&retmax=${Math.min(rows, 20)}&term=${encodeURIComponent(query)}`,
+      { signal: apiSignal(signal) },
+    ),
+    'PubMed esearch'
   );
-  if (!esearch.ok) throw new Error(`PubMed esearch ${esearch.status}`);
-  const ids = parsePubMedIds(await esearch.json());
+  const ids = parsePubMedIds(await searchResp.json());
   if (ids.length === 0) return [];
 
-  const efetch = await fetch(
-    `${base}/efetch.fcgi?db=pubmed&retmode=xml&id=${ids.join(',')}`,
-    { signal: apiSignal(signal) },
+  const fetchResp = assertFetchOk(
+    await fetch(
+      `${base}/efetch.fcgi?db=pubmed&retmode=xml&id=${ids.join(',')}`,
+      { signal: apiSignal(signal) },
+    ),
+    'PubMed efetch'
   );
-  if (!efetch.ok) throw new Error(`PubMed efetch ${efetch.status}`);
-  const xml = await efetch.text();
+  const xml = await fetchResp.text();
   return parsePubMedArticles(xml).map(p => ({
     title: p.title, abstract: p.abstract, year: p.year, authors: p.authors,
     venue: p.venue, doi: p.doi, citations: undefined,
@@ -1686,10 +1699,9 @@ async function runAcademicAgent(
 
     const skipped = cachedPages.length - Math.min(cachedPages.length, cacheRestoreCap);
     if (alreadyLinked + restored > 0) {
-      onProgress(
-        `[ACADEMIC] Cache: ${alreadyLinked} already indexed, ${restored} new` +
-        (skipped > 0 ? `, ${skipped} older skipped` : '')
-      );
+      const cacheSummary = '[ACADEMIC] Cache: ' + String(alreadyLinked) + ' already indexed, ' + String(restored) + ' new'
+        + (skipped > 0 ? ', ' + String(skipped) + ' older skipped' : '');
+      onProgress(cacheSummary);
     }
   } catch { /* cache is best-effort */ }
 
@@ -2896,15 +2908,16 @@ Return ONLY this JSON object:
 }`;
 
   try {
-    const res = await withKeepAlive(
+    const reflectOutput = await withKeepAlive(
       `[STAGE ${stage}/${rounds}] Reflecting`,
       llmChatFn(sys, `STAGE ${stage} BRIEF:\n\n${stageBrief.slice(0, 8000)}`),
       onProgress,
       30_000
     );
-    const parsed = parseReflect(res);
+    const parsed = parseReflect(reflectOutput);
     if (!parsed) {
-      onProgress?.(`[STAGE ${stage}/${rounds}] ⚠ Reflect returned unparseable output (${res.length} chars) — outline not updated`);
+      const outputLen = reflectOutput.length;
+      onProgress?.('[STAGE ' + String(stage) + '/' + String(rounds) + '] \u26a0 Reflect returned unparseable output (' + String(outputLen) + ' chars) \u2014 outline not updated');
       return null;
     }
     const merged = trimOutline(mergeOutlines(priorOutline, parsed.outline));
@@ -3164,23 +3177,7 @@ async function synthesizeStageBrief(
   // Briefs compress evidence into ~1500 words; feeding the full final-report
   // budget makes the call slow and the output no better. Cap excerpts at 65%.
   const charBudget = Math.floor((await getSynthesisCharBudget()) * 0.65);
-  const selected: any[] = [];
-  let usedChars = 0;
-  const labelOrder = [...byLabel.keys()];
-  packing: while (true) {
-    let added = false;
-    for (const l of labelOrder) {
-      const g = byLabel.get(l)!;
-      if (g.length > 0) {
-        const c = g.shift();
-        if (usedChars + c.text.length > charBudget && selected.length > 0) break packing;
-        selected.push(c);
-        usedChars += c.text.length;
-        added = true;
-      }
-    }
-    if (!added) break;
-  }
+  const selected = packBalancedChunks(byLabel, charBudget);
 
   if (selected.length === 0) {
     crumb('brief', 'empty: retrieval returned no chunks', { stage, docs: stageDocIds.length, candidates: chunkMap.size });
@@ -3310,11 +3307,11 @@ export function normalizeSection(out: string, heading: string): string | null {
   // ### sub-heads), and eating that line loses real structure.
   const lead = /^##\s+([^\n]*)\n+/.exec(text);
   if (lead) text = text.slice(lead[0].length).trim();
-  text = `## ${heading}\n\n${text}`;
+  const formattedSection = ['## ' + heading, '', text].join('\n');
   // Generation can stop mid-structure — one section ended on a table header
   // with no delimiter row, which renders as a stray line of pipes. The cause is
   // an output cap upstream, but shipping the debris is a choice.
-  return trimTruncatedTail(stripModelBibliography(text));
+  return trimTruncatedTail(stripModelBibliography(formattedSection));
 }
 
 /**
@@ -4001,23 +3998,7 @@ async function runDeeperResearch(
       if (!byLabel.has(l)) byLabel.set(l, []);
       byLabel.get(l)!.push(c);
     }
-    const relevantChunks: any[] = [];
-    let usedChars = 0;
-    const labelOrder = [...byLabel.keys()];
-    packing: while (true) {
-      let added = false;
-      for (const l of labelOrder) {
-        const g = byLabel.get(l)!;
-        if (g.length > 0) {
-          const c = g.shift();
-          if (usedChars + c.text.length > charBudget && relevantChunks.length > 0) break packing;
-          relevantChunks.push(c);
-          usedChars += c.text.length;
-          added = true;
-        }
-      }
-      if (!added) break;
-    }
+    const relevantChunks = packBalancedChunks(byLabel, charBudget);
     const anchoredChunks = relevantChunks.map(c => ({
       ...c,
       heading: `[${labelByDoc.get(c.docId) || 'WEB'}] ${c.heading || ''}`.trim()
