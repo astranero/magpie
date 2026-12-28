@@ -8,9 +8,11 @@ import {
   saveDocument, listDocuments, updateDocumentSync,
   getUnsyncedDocuments, getChatHistory, clearChatHistory, truncateChatFrom, saveChatMessage,
   linkDocumentToProject, getProject, listProjects, createProject,
-  getChunkByAnchor, deleteOrphanDocuments, resetSyncStatus, getKnownDriveFileIds, getSyncStats,
+  getChunkByAnchor, getChunksForDoc, deleteOrphanDocuments, resetSyncStatus, getKnownDriveFileIds, getSyncStats,
   saveDocImages, getDocImage, listDocImages, isPrimaryCapture
 } from '../lib/db';
+import { assertSafeDriveFolderCreation } from '../lib/drive-guard';
+import { needsReembed } from '../lib/reindex-helper';
 import { chunkDocument, makeDocShortId } from '../lib/chunker';
 import { PROJECT_FOLDERS, folderForDocument, frontmatterType } from '../lib/vault-layout';
 import { selectHistory } from '../lib/chat-memory';
@@ -167,8 +169,8 @@ crumb('sw', 'service worker started', { build: __BUILD_STAMP__ });
 // does have storage). See offscreen.ts SET_INFERENCE_DEVICE / GET_INFERENCE_DEVICE.
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !('inferenceDevice' in changes)) return;
-  const device = changes.inferenceDevice.newValue === 'webgpu' ? 'webgpu' : 'wasm';
-  chrome.runtime.sendMessage({ action: 'SET_INFERENCE_DEVICE', device }).catch(() => { /* offscreen not open */ });
+  // WebGPU is disabled in offscreen workers (Chrome dynamic .mjs block / OOM); always pin WASM.
+  chrome.runtime.sendMessage({ action: 'SET_INFERENCE_DEVICE', device: 'wasm' }).catch(() => { /* offscreen not open */ });
 });
 
 // ─────────────────────────────────────────────
@@ -407,30 +409,29 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return false;
   }
   if (request.action === 'toggle_sidepanel') {
-    chrome.storage.local.get(['sidePanelOpen'], (res) => {
-      const isOpen = !!res.sidePanelOpen;
+    const toggleTab = (tabId: number) => {
+      const isOpen = sidePanelOpen.get(tabId) ?? false;
       if (isOpen) {
+        sidePanelOpen.set(tabId, false);
+        chrome.sidePanel?.setOptions({ tabId, enabled: false }).catch(() => {});
         chrome.runtime.sendMessage({ action: 'close_sidepanel' }).catch(() => {});
         sendResponse({ success: true });
       } else {
-        if (sender.tab && sender.tab.id) {
-          chrome.sidePanel.open({ tabId: sender.tab.id })
-            .then(() => sendResponse({ success: true }))
-            .catch((err) => sendResponse({ success: false, error: String(err) }));
-        } else {
-          chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-            const activeTab = tabs[0];
-            if (activeTab?.id) {
-              chrome.sidePanel.open({ tabId: activeTab.id })
-                .then(() => sendResponse({ success: true }))
-                .catch((err) => sendResponse({ success: false, error: String(err) }));
-            } else {
-              sendResponse({ success: false, error: 'No active tab found' });
-            }
-          });
-        }
+        chrome.sidePanel?.setOptions({ tabId, path: 'sidepanel.html', enabled: true });
+        chrome.sidePanel.open({ tabId })
+          .then(() => { sidePanelOpen.set(tabId, true); sendResponse({ success: true }); })
+          .catch((err) => sendResponse({ success: false, error: String(err) }));
       }
-    });
+    };
+    if (sender.tab && typeof sender.tab.id === 'number') {
+      toggleTab(sender.tab.id);
+    } else {
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const activeTab = tabs[0];
+        if (typeof activeTab?.id === 'number') toggleTab(activeTab.id);
+        else sendResponse({ success: false, error: 'No active tab found' });
+      });
+    }
     return true;
   }
 
@@ -558,8 +559,7 @@ const messageHandlers: Record<string, MessageHandler> = {
   },
   // Offscreen has no chrome.storage — it asks us for the inference device pref.
   GET_INFERENCE_DEVICE: async () => {
-    const r = await chrome.storage.local.get('inferenceDevice');
-    return { device: r?.inferenceDevice === 'webgpu' ? 'webgpu' : 'wasm' };
+    return { device: 'wasm' };
   },
   // ── Projects ──
   CREATE_PROJECT: handleCreateProject,
@@ -1387,51 +1387,69 @@ async function handleImportLocalImages(request: Record<string, unknown>): Promis
 }
 
 
-// ── Re-index library: re-chunk with the current chunker + embed everything ──
+// ── Re-index library: idempotent re-chunk + batched embedding ──
 let reindexRunning = false;
+const REINDEX_EMBED_BATCH = 64;
 
-async function handleReindexLibrary(): Promise<Record<string, unknown>> {
+async function embedRawChunksBatched(texts: string[]): Promise<(number[] | undefined)[]> {
+  const embeddings: (number[] | undefined)[] = [];
+  for (let i = 0; i < texts.length; i += REINDEX_EMBED_BATCH) {
+    const slice = texts.slice(i, i + REINDEX_EMBED_BATCH);
+    try {
+      const res: any = await sendToOffscreen({ action: 'OFFSCREEN_GET_EMBEDDINGS', texts: slice }, 90_000);
+      const batch = res?.ok && Array.isArray(res.embeddings) ? res.embeddings : [];
+      for (let j = 0; j < slice.length; j++) embeddings.push(batch[j]);
+    } catch {
+      for (let j = 0; j < slice.length; j++) embeddings.push(undefined);
+    }
+  }
+  return embeddings;
+}
+
+async function runReindexPass(forceReembed: boolean): Promise<{ done: number; skipped: number; total: number }> {
+  const ch = new BroadcastChannel('ai_research_assistant_import');
+  const keepAlive = setInterval(() => { chrome.runtime.getPlatformInfo?.().catch(() => {}); }, 20000);
+  try {
+    const docs = await listDocuments();
+    let done = 0;
+    let skipped = 0;
+    for (const doc of docs) {
+      try {
+        if (!doc.content) { done++; continue; }
+        const raw = chunkDocument({ docShortId: makeDocShortId(doc.id), content: doc.content });
+        const existing = await getChunksForDoc(doc.id);
+        if (!needsReembed(existing, raw, forceReembed)) {
+          skipped++;
+          done++;
+          ch.postMessage({ type: 'reindex-progress', done, total: docs.length, title: doc.title, skipped: true });
+          continue;
+        }
+        const embeddings = await embedRawChunksBatched(raw.map(c => c.text));
+        const withVecs = raw.map((c, i) => ({ ...c, embedding: embeddings[i] }));
+        await replaceChunksForDoc(doc.id, withVecs);
+        done++;
+        ch.postMessage({ type: 'reindex-progress', done, total: docs.length, title: doc.title });
+      } catch (e: any) {
+        ch.postMessage({ type: 'reindex-progress', done, total: docs.length, title: doc.title, error: e.message });
+      }
+      await new Promise(r => setTimeout(r, 0));
+    }
+    resetAllSessionIndexes();
+    ch.postMessage({ type: 'reindex-complete', done, skipped, total: docs.length });
+    return { done, skipped, total: docs.length };
+  } finally {
+    clearInterval(keepAlive);
+    reindexRunning = false;
+    ch.close();
+  }
+}
+
+async function handleReindexLibrary(request?: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (reindexRunning) return { success: false, error: 'Re-index already running' };
   reindexRunning = true;
-  // Fire-and-forget: progress streams over the import channel; the response
-  // returns immediately so the UI doesn't block on a long walk.
-  void (async () => {
-    const ch = new BroadcastChannel('ai_research_assistant_import');
-    // MV3 keep-alive — a large library takes minutes to re-embed
-    const keepAlive = setInterval(() => { chrome.runtime.getPlatformInfo?.().catch(() => {}); }, 20000);
-    try {
-      const docs = await listDocuments();
-      let done = 0;
-      for (const doc of docs) {
-        try {
-          if (!doc.content) { done++; continue; }
-          const raw = chunkDocument({ docShortId: makeDocShortId(doc.id), content: doc.content });
-          let embeddings: (number[] | undefined)[] = [];
-    try {
-            // Bound it: a cold/stalled ONNX embedder hangs rather than rejecting,
-            // and the default 3-min timeout would freeze the reindex per doc.
-            const res: any = await sendToOffscreen({ action: 'OFFSCREEN_GET_EMBEDDINGS', texts: raw.map(c => c.text) }, 90_000);
-            if (res?.ok && Array.isArray(res.embeddings)) embeddings = res.embeddings;
-          } catch { /* vectorless chunks are valid — BM25 still works */ }
-          const withVecs = raw.map((c, i) => ({ ...c, embedding: embeddings[i] }));
-          await replaceChunksForDoc(doc.id, withVecs);
-          done++;
-          ch.postMessage({ type: 'reindex-progress', done, total: docs.length, title: doc.title });
-        } catch (e: any) {
-          ch.postMessage({ type: 'reindex-progress', done, total: docs.length, title: doc.title, error: e.message });
-        }
-        await new Promise(r => setTimeout(r, 0)); // keep message handlers responsive
-      }
-      // Every in-memory index now holds stale chunk ids — drop them all;
-      // they rehydrate from IndexedDB on the next search.
-      resetAllSessionIndexes();
-      ch.postMessage({ type: 'reindex-complete', done, total: docs.length });
-    } finally {
-      clearInterval(keepAlive);
-      reindexRunning = false;
-      ch.close();
-    }
-  })();
+  const forceReembed = request?.force === true;
+  // Fire-and-forget: progress streams over the import channel so UI doesn't block.
+  void runReindexPass(forceReembed);
   return { success: true, started: true };
 }
 
@@ -4388,11 +4406,17 @@ setTimeout(() => {
       const s = await chrome.storage.local.get([EMBED_MODEL_STORAGE_KEY]);
       if (s[EMBED_MODEL_STORAGE_KEY] === CURRENT_EMBED_MODEL) return;
       const docs = await listDocuments();
-      await chrome.storage.local.set({ [EMBED_MODEL_STORAGE_KEY]: CURRENT_EMBED_MODEL });
-      if (docs.length === 0) return;
+      if (docs.length === 0) {
+        await chrome.storage.local.set({ [EMBED_MODEL_STORAGE_KEY]: CURRENT_EMBED_MODEL });
+        return;
+      }
       crumb('sw', 'embedding model changed — background re-index', { docs: docs.length });
       chrome.runtime.sendMessage({ action: 'DEEP_RESEARCH_LOG', status: '[INDEX] Upgrading the search index for multilingual support… (one-time, runs in background)' }).catch(() => {});
-      await handleReindexLibrary();
+      if (!reindexRunning) {
+        reindexRunning = true;
+        await runReindexPass(true);
+        await chrome.storage.local.set({ [EMBED_MODEL_STORAGE_KEY]: CURRENT_EMBED_MODEL });
+      }
     } catch (e) {
       console.warn('[SW] embedding-model migration check failed', e);
     }
@@ -4577,6 +4601,11 @@ async function ensureFolder(token: string): Promise<string> {
     await chrome.storage.local.set({ driveFolderId: id });
     return id;
   }
+
+  // Wrong-folder guard: never silently create a brand-new empty Drive folder
+  // when local documents already reference previously synced Drive files.
+  const knownDriveIds = await getKnownDriveFileIds();
+  assertSafeDriveFolderCreation(folderName, knownDriveIds.size);
 
   const createRes = await driveRequest('/drive/v3/files', token, {
     method: 'POST',

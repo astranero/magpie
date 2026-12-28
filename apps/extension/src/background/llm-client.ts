@@ -405,6 +405,25 @@ export async function chatWithTools(
   return { toolCalls, content: msg.content || '', assistantMessage: msg };
 }
 
+/**
+ * Extract model context window lengths from OpenRouter / OpenAI `/models` responses
+ * so Settings and synthesis budgeting don't discard metadata the provider already sent.
+ */
+export function extractModelContextLengths(rawModels: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!Array.isArray(rawModels)) return out;
+  for (const m of rawModels) {
+    if (!m || typeof m !== 'object') continue;
+    const entry = m as Record<string, any>;
+    const id = typeof entry.id === 'string' ? entry.id : '';
+    if (!id) continue;
+    const rawLen = entry.context_length ?? entry.max_context_length ?? entry.top_provider?.context_length;
+    const len = typeof rawLen === 'number' && Number.isFinite(rawLen) && rawLen >= 1024 ? Math.floor(rawLen) : 0;
+    if (len > 0) out[id] = len;
+  }
+  return out;
+}
+
 export async function handleFetchCustomModels(request: Record<string, unknown>): Promise<Record<string, unknown>> {
   const url = request.url as string;
   if (url === BUILTIN_GEMINI_SENTINEL) {
@@ -425,6 +444,8 @@ export async function handleFetchCustomModels(request: Record<string, unknown>):
   });
   if (!res.ok) throw new Error(`Custom provider error: ${res.status}`);
   const data = await res.json();
-  const models = data.data ? data.data.map((m: any) => m.id) : [];
-  return { models };
+  const items = Array.isArray(data.data) ? data.data : [];
+  const models = items.map((m: any) => m.id).filter(Boolean);
+  const modelContextLengths = extractModelContextLengths(items);
+  return { models, modelContextLengths };
 }

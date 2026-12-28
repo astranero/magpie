@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { stripCitations, buildCitationContext, CITATION_SYSTEM_PROMPT } from '../citations';
+import { stripCitations, buildCitationContext, CITATION_SYSTEM_PROMPT, normalizeCitations, stripCitationsForCopy } from '../citations';
 import type { Chunk } from '../db';
 
 // ─── helpers ────────────────────────────────────────────────────────────────
@@ -154,5 +154,34 @@ describe('CITATION_SYSTEM_PROMPT', () => {
   it('instructs the model to admit when information is not in sources', () => {
     // Language-independent sentinel (the refusal net works in any language).
     expect(CITATION_SYSTEM_PROMPT).toContain('NO_SOURCES_IN_WORKSPACE');
+  });
+});
+
+// ─── normalizeCitations & stripCitationsForCopy ──────────────────────────────
+
+describe('normalizeCitations', () => {
+  it('splits grouped anchor brackets into individual citation brackets', () => {
+    expect(normalizeCitations('Claim [d1.s0.p1, d2.s1.p3].')).toBe('Claim [d1.s0.p1][d2.s1.p3].');
+    expect(normalizeCitations('Subchunks [d3ab01.s0.p1.0, d3ab01.s0.p2.1, d9.s2.p0].'))
+      .toBe('Subchunks [d3ab01.s0.p1.0][d3ab01.s0.p2.1][d9.s2.p0].');
+  });
+
+  it('preserves ordinary numbers in prose such as Python 3, Section 5, and GPT 4', () => {
+    const prose = 'Python 3 and GPT 4 improved benchmarks in Section 5. See Table 2 and version 12 release.';
+    expect(normalizeCitations(prose)).toBe(prose);
+  });
+
+  it('leaves fenced code blocks and inline code untouched', () => {
+    const md = 'Use `arr[d1.s0.p1, d2.s0.p2]` in code:\n```\nconst x = [d1.s0.p1, d2.s0.p2];\n```\nAnd prose [d1.s0.p1, d2.s0.p2].';
+    expect(normalizeCitations(md)).toBe(
+      'Use `arr[d1.s0.p1, d2.s0.p2]` in code:\n```\nconst x = [d1.s0.p1, d2.s0.p2];\n```\nAnd prose [d1.s0.p1][d2.s0.p2].'
+    );
+  });
+});
+
+describe('stripCitationsForCopy', () => {
+  it('strips both raw anchor markers and pre-linkified #cite markdown links', () => {
+    const md = 'Finding one [d1.s0.p1] and finding two [[2]](#cite:d2.s1.p3) [3](#cite:d3.s0.p0).';
+    expect(stripCitationsForCopy(md)).toBe('Finding one and finding two.');
   });
 });

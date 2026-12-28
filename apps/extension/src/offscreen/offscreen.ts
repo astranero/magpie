@@ -71,8 +71,17 @@ let parseReqSeq = 0;
 const parsePending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
 let parseCount = 0;
 const PARSE_RECYCLE_EVERY = 5;
+let parseRecyclePending = false;
 let parseRespawns = 0;
 let parseRespawnWindowStart = Date.now();
+
+function flushDeferredParseRecycle(): void {
+  if (!parseRecyclePending || parsePending.size > 0) return;
+  parseRecyclePending = false;
+  try { parseWorker.terminate(); } catch { /* ignore */ }
+  spawnParseWorker();
+  crumb('offscreen', 'parse worker recycled', { after: parseCount });
+}
 
 function spawnParseWorker(): void {
   parseWorker = new Worker(new URL('./parse.worker.ts', import.meta.url), { type: 'module' });
@@ -82,11 +91,13 @@ function spawnParseWorker(): void {
     if (!p) return;
     parsePending.delete(id);
     ok ? p.resolve(rest) : p.reject(new Error(error || 'parse worker error'));
+    flushDeferredParseRecycle();
   };
   parseWorker.onerror = (e) => {
     crumb('offscreen', 'parse worker crashed', e.message || 'unknown');
     for (const [, p] of parsePending) p.reject(new Error(e.message || 'parse worker crashed'));
     parsePending.clear();
+    parseRecyclePending = false;
     try { parseWorker.terminate(); } catch { /* already gone */ }
     if (Date.now() - parseRespawnWindowStart > 60_000) { parseRespawns = 0; parseRespawnWindowStart = Date.now(); }
     if (++parseRespawns <= 5) spawnParseWorker();
@@ -99,7 +110,10 @@ function callParseWorker<T>(html: string, url: string): Promise<T> {
   const id = ++parseReqSeq;
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      if (parsePending.delete(id)) reject(new Error('parse worker timed out'));
+      if (parsePending.delete(id)) {
+        reject(new Error('parse worker timed out'));
+        flushDeferredParseRecycle();
+      }
     }, PARSE_CALL_TIMEOUT_MS);
     parsePending.set(id, {
       resolve: (v: any) => { clearTimeout(timer); resolve(v); },
@@ -109,13 +123,14 @@ function callParseWorker<T>(html: string, url: string): Promise<T> {
   });
 }
 
-/** Reset the parse worker's isolate heap every N parses (cheap — no model). */
+/**
+ * Reset the parse worker's isolate heap every N parses, deferring until all
+ * in-flight parses settle so concurrent batch calls are never orphaned.
+ */
 function maybeRecycleParseWorker(): void {
-  if (++parseCount % PARSE_RECYCLE_EVERY === 0) {
-    try { parseWorker.terminate(); } catch { /* ignore */ }
-    spawnParseWorker();
-    crumb('offscreen', 'parse worker recycled', { after: parseCount });
-  }
+  if (++parseCount % PARSE_RECYCLE_EVERY !== 0) return;
+  parseRecyclePending = true;
+  flushDeferredParseRecycle();
 }
 
 /**

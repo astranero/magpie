@@ -167,12 +167,9 @@ export default function App() {
     }
   }, [view]);
 
-  // Manage sidePanelOpen flag in chrome.storage.local for keyboard shortcut toggle
+  // Listen for close_sidepanel from the service worker toggle; tab open state is
+  // owned by the sidepanel-lifecycle port (single source of truth).
   useEffect(() => {
-    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-      chrome.storage.local.set({ sidePanelOpen: true });
-    }
-
     const handleMessage = (message: any) => {
       if (message.action === 'close_sidepanel') {
         window.close();
@@ -183,9 +180,6 @@ export default function App() {
     }
 
     return () => {
-      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-        chrome.storage.local.set({ sidePanelOpen: false });
-      }
       if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
         chrome.runtime.onMessage.removeListener(handleMessage);
       }
@@ -525,6 +519,24 @@ loadChatHistory(activeChatId).then(() => {
       return { ...prev, [chatId]: copy };
     });
   }, []);
+  /** Replace a streaming message's text cleanly (worker sent REPLACE / CHAT_REPLACE,
+   *  e.g. after post-stream citation linkification or footer cleanup). */
+  const replaceStreamingMessage = useCallback((chatId: string, assistantId: string, nextText: string) => {
+    if (deltaBufferRef.current && deltaBufferRef.current.chatId === chatId && deltaBufferRef.current.assistantId === assistantId) {
+      deltaBufferRef.current.text = '';
+    }
+    const stillStreaming = !finalizedIdsRef.current.has(`${chatId}::${assistantId}`);
+    setMessages(prev => {
+      const list = prev[chatId] || [];
+      const idx = list.findIndex(x => x.id === assistantId);
+      if (idx === -1) {
+        return { ...prev, [chatId]: [...list, { id: assistantId, role: 'assistant', text: nextText, streaming: stillStreaming }] };
+      }
+      const copy = [...list];
+      copy[idx] = { ...copy[idx], text: nextText, streaming: stillStreaming };
+      return { ...prev, [chatId]: copy };
+    });
+  }, []);
 
   /** Mark the streaming assistant message as done — flush + swap render mode. */
   const finalizeStreamingMessage = useCallback((chatId: string, assistantId: string) => {
@@ -724,6 +736,13 @@ loadChatHistory(activeChatId).then(() => {
         if (streamingChatsRef.current.has(m.chatId)) return;
         const aId = mirrorStreamRef.current[m.chatId];
         if (aId) resetStreamingMessage(m.chatId, aId);
+        return;
+      }
+      if (m.action === 'CHAT_REPLACE') {
+        if (streamingChatsRef.current.has(m.chatId)) return;
+        let aId = mirrorStreamRef.current[m.chatId];
+        if (!aId) { aId = uid(); mirrorStreamRef.current[m.chatId] = aId; }
+        replaceStreamingMessage(m.chatId, aId, (m.text as string) || '');
         return;
       }
       if (m.action === 'DEEP_RESEARCH_DELTA') {
@@ -1293,7 +1312,7 @@ loadChatHistory(activeChatId).then(() => {
   const loadSettings = () => {
     if (typeof chrome !== 'undefined' && chrome.storage) {
       chrome.storage.local.get(
-        ['driveFolderName', 'customUrl', 'customKey', 'customModel', 'customModels', 'visionModel', 'autoLinkCaptures', 'includePageContext', 'syncResearchSources', 'routeChatThroughCli', 'cliCommandTemplate', 'localMcpCompanionUrl', 'enterpriseGitHubUrl', 'activeProvider', 'copilotModels', 'copilotApiBase', 'byokModels', 'byokUrl', 'byokKey'],
+        ['driveFolderName', 'customUrl', 'customKey', 'customModel', 'customModels', 'visionModel', 'classificationModel', 'autoLinkCaptures', 'includePageContext', 'syncResearchSources', 'routeChatThroughCli', 'cliCommandTemplate', 'localMcpCompanionUrl', 'enterpriseGitHubUrl', 'activeProvider', 'copilotModels', 'copilotApiBase', 'byokModels', 'byokUrl', 'byokKey'],
         (r) => {
           if (r.driveFolderName) setFolderName(r.driveFolderName);
           if (r.customUrl) setCustomUrl(r.customUrl);
@@ -1315,6 +1334,7 @@ loadChatHistory(activeChatId).then(() => {
           if (!Array.isArray(r.byokModels) && r.customKey !== '__copilot_sso__' && Array.isArray(r.customModels)) setByokModels(r.customModels);
           if (r.activeProvider === 'copilot' || r.activeProvider === 'byok') setActiveProvider(r.activeProvider);
           if (r.visionModel) setVisionModel(r.visionModel);
+          if (r.classificationModel) setClassificationModel(r.classificationModel);
           setAutoLinkCaptures(r.autoLinkCaptures !== false); // default ON
           setIncludePageContext(r.includePageContext !== false); // default ON
           if (r.chatSourceMode) setSourceMode(r.chatSourceMode as any);
@@ -1795,6 +1815,11 @@ loadChatHistory(activeChatId).then(() => {
     port.onMessage.addListener((m: any) => {
       if (m.type === 'STATUS') {
         setThinkingStatus(prev => ({ ...prev, [currentChatId]: m.text || '' }));
+      } else if (m.type === 'RESET') {
+        resetStreamingMessage(currentChatId, assistantId);
+      } else if (m.type === 'REPLACE') {
+        setThinkingStatus(prev => prev[currentChatId] ? { ...prev, [currentChatId]: '' } : prev);
+        replaceStreamingMessage(currentChatId, assistantId, (m.text as string) || '');
       } else if (m.type === 'FOLLOWUPS') {
         setFollowUps(prev => ({ ...prev, [currentChatId]: (m.items as string[]) || [] }));
       } else if (m.type === 'REASONING') {
@@ -1805,12 +1830,14 @@ loadChatHistory(activeChatId).then(() => {
       } else if (m.type === 'DONE' || m.type === 'ERROR') {
         finalizeStreamingMessage(currentChatId, assistantId);
         if (m.type === 'ERROR') {
+          const rawErr = (m.error as string) || 'Error — check Settings.';
           setMessages(prev => ({
             ...prev,
             [currentChatId]: [...(prev[currentChatId] || []), {
               id: uid(),
               role: 'system' as const,
-              text: (m.error as string) || 'Error — check Settings.'
+              text: rawErr,
+              error: rawErr,
             }]
           }));
         }
@@ -2288,6 +2315,9 @@ loadChatHistory(activeChatId).then(() => {
       } else if (m?.type === 'RESET') {
         // Worker is replacing the answer (refusal → web-sourced answer).
         resetStreamingMessage(currentChatId, assistantId);
+      } else if (m?.type === 'REPLACE') {
+        setThinkingStatus(prev => prev[currentChatId] ? { ...prev, [currentChatId]: '' } : prev);
+        replaceStreamingMessage(currentChatId, assistantId, (m.text as string) || '');
       } else if (m?.type === 'FOLLOWUPS') {
         setFollowUps(prev => ({ ...prev, [currentChatId]: (m.items as string[]) || [] }));
       } else if (m?.type === 'SOURCES') {

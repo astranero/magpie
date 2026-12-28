@@ -28,11 +28,35 @@ export interface ParsedResponse {
 }
 
 // Matches [anchorId] patterns like [d3.s2.p4] or [d3ab01.s0.p1.0]
-const CITATION_REGEX = /\[([a-z]\w{1,8}\.s\d+\.p\d+(?:\.\d+)?)\]/g;
+export const ANCHOR_PATTERN_SOURCE = '[a-z]\\w{1,8}\\.s\\d+\\.p\\d+(?:\\.\\d+)?';
+export const CITATION_REGEX = /\[([a-z]\w{1,8}\.s\d+\.p\d+(?:\.\d+)?)\]/g;
+
+/**
+ * Models sometimes emit grouped citations like [a.s1.p2, b.s3.p4] instead of
+ * [a.s1.p2][b.s3.p4]. Split grouped anchor brackets into individual brackets
+ * while preserving fenced code blocks, inline code spans, and ordinary numbers
+ * in prose (e.g. "Python 3", "Section 5.").
+ */
+export function normalizeCitations(text: string): string {
+  if (!text) return '';
+  const groupRegex = new RegExp(
+    `\\[(${ANCHOR_PATTERN_SOURCE}(?:\\s*,\\s*${ANCHOR_PATTERN_SOURCE})+)\\]`,
+    'g'
+  );
+  const codeSpanOrFence = /(```[\s\S]*?```|`[^`]*`)/g;
+  const parts = text.split(codeSpanOrFence);
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) continue; // preserve code blocks and inline code
+    parts[i] = parts[i].replace(groupRegex, (_full, group: string) =>
+      group.split(',').map(a => `[${a.trim()}]`).join('')
+    );
+  }
+  return parts.join('');
+}
 
 /**
  * Parse an AI response to extract citation markers and resolve them
- * against the IndexedDB chunk store.
+ * against the IndexedDB chunk store in parallel (avoiding sequential N+1 reads).
  */
 export async function parseResponseCitations(responseText: string): Promise<ParsedResponse> {
   // Find all unique anchor IDs in the response
@@ -44,13 +68,23 @@ export async function parseResponseCitations(responseText: string): Promise<Pars
     anchorIds.add(match[1]);
   }
 
-  // Resolve all anchors to citations
+  // Resolve all unique anchors concurrently and deduplicate document lookups
   const citationMap = new Map<string, Citation>();
+  const docCache = new Map<string, Promise<Awaited<ReturnType<typeof getDocument>>>>();
+  const loadDoc = (docId: string) => {
+    let p = docCache.get(docId);
+    if (!p) {
+      p = getDocument(docId);
+      docCache.set(docId, p);
+    }
+    return p;
+  };
 
-  for (const anchorId of anchorIds) {
-    const chunk = await getChunkByAnchor(anchorId);
-    if (chunk) {
-      const doc = await getDocument(chunk.docId);
+  await Promise.all(
+    Array.from(anchorIds).map(async (anchorId) => {
+      const chunk = await getChunkByAnchor(anchorId);
+      if (!chunk) return;
+      const doc = await loadDoc(chunk.docId);
       citationMap.set(anchorId, {
         anchorId,
         docId: chunk.docId,
@@ -60,8 +94,8 @@ export async function parseResponseCitations(responseText: string): Promise<Pars
         sectionPath: chunk.sectionPath,
         heading: chunk.heading
       });
-    }
-  }
+    })
+  );
 
   // Split the response into segments (text + optional citation)
   const segments: ParsedSegment[] = [];
@@ -180,7 +214,18 @@ export const CITATION_SYSTEM_PROMPT =
  * Strip citation markers from text for plain display.
  */
 export function stripCitations(text: string): string {
-  // Replace the marker (e.g. [d1.s1.p1]) AND any leading space that might have been there
-  // Actually, keep it simple first.
   return text.replace(CITATION_REGEX, '').replace(/\s+\./g, '.').replace(/\s{2,}/g, ' ').trim();
+}
+
+/**
+ * Strip both raw [anchorId] markers and pre-linkified #cite markdown links
+ * so copied clipboard text stays clean and readable.
+ */
+export function stripCitationsForCopy(text: string): string {
+  return text
+    .replace(/\[(?:\[\d+\]|\d+)\]\(#cite:[^)]+\)/g, '')
+    .replace(CITATION_REGEX, '')
+    .replace(/[ \t]+([.,;:!?])/g, '$1')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
 }

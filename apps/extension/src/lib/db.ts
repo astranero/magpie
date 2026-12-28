@@ -483,16 +483,20 @@ export async function deleteOrphanDocuments(): Promise<number> {
   const orphanIds = (allDocIds as string[]).filter(id => !linkedIds.has(id));
   if (orphanIds.length === 0) return 0;
 
-  // Delete orphans + their chunks
-  const writeTx = tx(db, ['documents', 'chunks'], 'readwrite');
+  // Delete orphans + their chunks + their extracted image Blobs
+  const writeTx = tx(db, ['documents', 'chunks', 'docImages'], 'readwrite');
   const docStore = writeTx.objectStore('documents');
   const chunkStore = writeTx.objectStore('chunks');
   const chunkIdx = chunkStore.index('docId');
+  const imgStore = writeTx.objectStore('docImages');
+  const imgIdx = imgStore.index('docId');
 
   for (const id of orphanIds) {
     docStore.delete(id);
     const cKeys = await reqToPromise<IDBValidKey[]>(chunkIdx.getAllKeys(id));
     for (const cKey of cKeys) chunkStore.delete(cKey);
+    const iKeys = await reqToPromise<IDBValidKey[]>(imgIdx.getAllKeys(id));
+    for (const iKey of iKeys) imgStore.delete(iKey);
   }
 
   await txComplete(writeTx);

@@ -521,15 +521,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [webDataAgent, setWebDataAgent] = useState(false);
   const [jinaEnabled, setJinaEnabled] = useState(true);
   // How chat gathers extra detail from the open page (repo files / links).
-  const [pageCtxStrategy, setPageCtxStrategy] = useState<'semantic' | 'router' | 'agentic'>('semantic');
-  const [inferenceDevice, setInferenceDevice] = useState<'wasm' | 'webgpu'>('wasm');
+  // Matches service-worker.ts default ('agentic').
+  const [pageCtxStrategy, setPageCtxStrategy] = useState<'semantic' | 'router' | 'agentic'>('agentic');
   const [diagStatus, setDiagStatus] = useState('');
   const [userLocation, setUserLocation] = useState('');
   const tzGuess = (() => { try { return (Intl.DateTimeFormat().resolvedOptions().timeZone || '').split('/').pop()?.replace(/_/g, ' ') || ''; } catch { return ''; } })();
   useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.storage) return;
-    chrome.storage.local.get(['researchDepth', 'reportLength', 'contextTokens', 's2ApiKey', 'sourceQuality', 'academicDepth', 'chatWebFallback', 'webDataAgentEnabled', 'jinaReaderEnabled', 'pageContextStrategy', 'userLocation', 'inferenceDevice']).then(r => {
-      if (r.inferenceDevice === 'webgpu') setInferenceDevice('webgpu');
+    chrome.storage.local.get(['researchDepth', 'reportLength', 'contextTokens', 's2ApiKey', 'sourceQuality', 'academicDepth', 'chatWebFallback', 'webDataAgentEnabled', 'jinaReaderEnabled', 'pageContextStrategy', 'userLocation']).then(r => {
       if (r.researchDepth === 'deep' || r.researchDepth === 'exhaustive') setResearchDepth(r.researchDepth);
       if (r.reportLength === 'concise' || r.reportLength === 'comprehensive') setReportLength(r.reportLength);
       if (r.sourceQuality === 'high') setSourceQuality('high');
@@ -539,7 +538,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setWebFallback(r.chatWebFallback !== false);
       setWebDataAgent(r.webDataAgentEnabled === true);
       setJinaEnabled(r.jinaReaderEnabled !== false);
-      if (r.pageContextStrategy === 'router' || r.pageContextStrategy === 'agentic') setPageCtxStrategy(r.pageContextStrategy);
+      if (r.pageContextStrategy === 'semantic' || r.pageContextStrategy === 'router' || r.pageContextStrategy === 'agentic') {
+        setPageCtxStrategy(r.pageContextStrategy);
+      }
       if (typeof r.userLocation === 'string') setUserLocation(r.userLocation);
     });
   }, []);
@@ -1011,19 +1012,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </p>
         </div>
 
-        <div className="space-y-1.5">
-          <label className="text-xs font-medium">Inference acceleration</label>
-          <Select value={inferenceDevice} onValueChange={(v) => { setInferenceDevice(v as any); saveResearchSetting({ inferenceDevice: v }); }}>
-            <SelectTrigger className="w-full rounded-lg text-xs">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent className="border border-border rounded-lg shadow-card">
-              <SelectItem value="wasm" className="font-mono text-xs">WASM (CPU) — stable, recommended</SelectItem>
-              <SelectItem value="webgpu" className="font-mono text-xs">WebGPU (GPU) — faster, can crash on big runs</SelectItem>
-            </SelectContent>
-          </Select>
+        <div className="space-y-1">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium">Local ONNX inference</span>
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-muted text-foreground">WASM (CPU)</span>
+          </div>
           <p className="text-[10px] text-muted-foreground font-mono leading-normal">
-            ONNX execution device (WebGPU is faster; WASM is memory-stable).
+            Pinned to WASM for memory stability in Chrome offscreen workers.
           </p>
         </div>
 

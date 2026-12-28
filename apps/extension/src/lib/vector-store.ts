@@ -11,8 +11,12 @@ import { meaningfulTokens } from './unicode-text';
 // mid-gather (the confirmed crash: dies at ~source 30-40 regardless of URL). The
 // chunks remain in IndexedDB (keyword/vector searchable after a capped
 // rehydrate), so this only bounds the heap, matching the rehydrate cap below.
-const MAX_SESSION_CHUNKS = 3000;
+export const MAX_SESSION_CHUNKS = 3000;
 const sessionChunkCount = new Map<string, number>();
+
+export function getSessionChunkCount(sessionId: string): number {
+  return sessionChunkCount.get(sessionId) ?? 0;
+}
 
 // ─────────────────────────────────────────────
 // Session Vector Store (Orama BM25)
@@ -22,12 +26,14 @@ const sessionChunkCount = new Map<string, number>();
 // the index from the IndexedDB chunk store on the next search.
 
 const sessionVectorDBs = new Map<string, any>();
+const sessionInitPromises = new Map<string, Promise<any>>();
 // Tracks which docIds are already indexed per session, to avoid duplicate inserts.
 const indexedDocIds = new Map<string, Set<string>>();
 
 export function invalidateProjectVectorStore(sessionId: string): void {
   indexedDocIds.delete(sessionId);
   sessionVectorDBs.delete(sessionId);
+  sessionInitPromises.delete(sessionId);
   sessionChunkCount.delete(sessionId);
 }
 
@@ -57,10 +63,16 @@ async function initSessionDB(sessionId: string) {
 }
 
 export async function getSessionDB(sessionId: string) {
-  if (!sessionVectorDBs.has(sessionId)) {
-    await initSessionDB(sessionId);
+  const existing = sessionVectorDBs.get(sessionId);
+  if (existing) return existing;
+  let pending = sessionInitPromises.get(sessionId);
+  if (!pending) {
+    pending = initSessionDB(sessionId).finally(() => {
+      sessionInitPromises.delete(sessionId);
+    });
+    sessionInitPromises.set(sessionId, pending);
   }
-  return sessionVectorDBs.get(sessionId);
+  return pending;
 }
 
 function getIndexedSet(sessionId: string): Set<string> {
@@ -105,26 +117,47 @@ async function insertChunks(db: any, chunks: Chunk[]) {
 // Prevent concurrent rehydration (chat question + research both calling this)
 const rehydrating = new Map<string, Promise<void>>();
 
-export async function ensureProjectIndexed(projectId: string, maxChunks = 3000, priorityDocIds?: string[]): Promise<void> {
+export async function ensureProjectIndexed(
+  projectId: string,
+  maxChunks = MAX_SESSION_CHUNKS,
+  priorityDocIds?: string[],
+  requiredDocIds?: string[]
+): Promise<void> {
   // If already rehydrating this session, wait for it to finish
   const existing = rehydrating.get(projectId);
-  if (existing) return existing;
+  if (existing) {
+    await existing;
+    // If the caller requested specific docs that weren't covered by the earlier
+    // rehydration pass (e.g. research sources), run a quick targeted pass.
+    const indexed = getIndexedSet(projectId);
+    const needed = [...(priorityDocIds || []), ...(requiredDocIds || [])].filter(id => !indexed.has(id));
+    if (needed.length === 0) return;
+  }
 
-  const promise = _ensureProjectIndexedInner(projectId, maxChunks, priorityDocIds);
+  const promise = _ensureProjectIndexedInner(projectId, maxChunks, priorityDocIds, requiredDocIds);
   rehydrating.set(projectId, promise);
   try {
     await promise;
   } finally {
-    rehydrating.delete(projectId);
+    if (rehydrating.get(projectId) === promise) rehydrating.delete(projectId);
   }
 }
 
-async function _ensureProjectIndexedInner(projectId: string, maxChunks: number, priorityDocIds?: string[]): Promise<void> {
+async function _ensureProjectIndexedInner(
+  projectId: string,
+  maxChunks: number,
+  priorityDocIds?: string[],
+  requiredDocIds?: string[]
+): Promise<void> {
   const db = await getSessionDB(projectId);
   const indexed = getIndexedSet(projectId);
 
+  const explicitIds = new Set<string>([...(priorityDocIds || []), ...(requiredDocIds || [])]);
   const allDocs = await listDocuments(projectId);
-  const docs = allDocs.filter(d => isPrimaryCapture(d));
+  // Keep default chat rehydration limited to primary captures, while always
+  // honoring explicit research-stage filterDocIds / priorityDocIds (even when
+  // tagged isResearchSource) so cross-stage retrieval never wipes out.
+  const docs = allDocs.filter(d => isPrimaryCapture(d) || explicitIds.has(d.id));
   const missing = docs.filter(d => !indexed.has(d.id)).map(d => d.id);
   if (missing.length === 0) return;
 
@@ -142,11 +175,10 @@ async function _ensureProjectIndexedInner(projectId: string, maxChunks: number, 
   }
 
   const docLists = Array.from(chunksByDoc.values());
-  if (priorityDocIds?.length) {
-    const prioSet = new Set(priorityDocIds);
+  if (explicitIds.size > 0) {
     docLists.sort((a, b) => {
-      const aPrio = a.length > 0 && prioSet.has(a[0].docId) ? 1 : 0;
-      const bPrio = b.length > 0 && prioSet.has(b[0].docId) ? 1 : 0;
+      const aPrio = a.length > 0 && explicitIds.has(a[0].docId) ? 1 : 0;
+      const bPrio = b.length > 0 && explicitIds.has(b[0].docId) ? 1 : 0;
       return bPrio - aPrio;
     });
   }
@@ -165,11 +197,18 @@ async function _ensureProjectIndexedInner(projectId: string, maxChunks: number, 
     }
   }
 
-  // Index ALL chunks (interleaved), capped at maxChunks
+  // Reserve capacity atomically BEFORE awaiting async insertChunks so concurrent
+  // writers cannot double-allocate past maxChunks.
   const cur = sessionChunkCount.get(projectId) ?? 0;
   const toInsert = orderedChunks.slice(0, Math.max(0, maxChunks - cur));
-  await insertChunks(db, toInsert);
+  if (toInsert.length === 0) return;
   sessionChunkCount.set(projectId, cur + toInsert.length);
+  try {
+    await insertChunks(db, toInsert);
+  } catch (err) {
+    sessionChunkCount.set(projectId, Math.max(0, (sessionChunkCount.get(projectId) ?? 0) - toInsert.length));
+    throw err;
+  }
 
   const insertedDocs = new Set(toInsert.map(c => c.docId));
   missing.forEach(docId => { if (insertedDocs.has(docId)) indexed.add(docId); });
@@ -186,23 +225,34 @@ export async function addChunksToVectorStore(sessionId: string, chunks: Chunk[])
 
   // Skip docs already indexed (e.g. rehydrated before this call landed)
   const newChunks = chunks.filter(c => !c.docId || !indexed.has(c.docId));
+  if (newChunks.length === 0) return;
 
-  // Bound the in-memory heap: once the session index is full, stop inserting.
-  // The chunks are already persisted in IndexedDB by saveDocument, so they stay
-  // searchable (capped rehydrate); this just stops the OOM that killed the worker.
+  // Mark docs synchronously so concurrent calls for the same docId do not double-insert.
+  newChunks.forEach(c => { if (c.docId) indexed.add(c.docId); });
+
+  // Reserve capacity synchronously BEFORE awaiting insertChunks so concurrent
+  // workers (e.g. followReferences) cannot race and exceed MAX_SESSION_CHUNKS.
   const cur = sessionChunkCount.get(sessionId) ?? 0;
   const room = Math.max(0, MAX_SESSION_CHUNKS - cur);
   const toInsert = newChunks.slice(0, room);
-  await insertChunks(db, toInsert);
-  sessionChunkCount.set(sessionId, cur + toInsert.length);
-  // Mark ALL new docs indexed even if capped — don't retry them next call.
-  newChunks.forEach(c => { if (c.docId) indexed.add(c.docId); });
+  const nextTotal = cur + toInsert.length;
+  sessionChunkCount.set(sessionId, nextTotal);
+
+  if (toInsert.length > 0) {
+    try {
+      await insertChunks(db, toInsert);
+    } catch (err) {
+      sessionChunkCount.set(sessionId, Math.max(0, (sessionChunkCount.get(sessionId) ?? 0) - toInsert.length));
+      throw err;
+    }
+  }
+
   if (toInsert.length < newChunks.length) {
-    crumb('vector', 'session index full — capped', { at: cur + toInsert.length, dropped: newChunks.length - toInsert.length });
-  } else if ((cur >> 7) !== ((cur + toInsert.length) >> 7)) {
+    crumb('vector', 'session index full — capped', { at: nextTotal, dropped: newChunks.length - toInsert.length });
+  } else if ((cur >> 7) !== (nextTotal >> 7)) {
     // Log the running total every ~128 chunks so a crash shows how large the
     // in-memory store was (confirms/rules out the cumulative-memory cause).
-    crumb('vector', 'session chunks', { n: cur + toInsert.length });
+    crumb('vector', 'session chunks', { n: nextTotal });
   }
 }
 
@@ -222,7 +272,7 @@ export async function searchSessionChunks(
   // Rehydrate persisted chunks lost to a service worker restart. Pass the caller's
   // priority docs (e.g. the current research stage's fresh docs) so they're indexed
   // even when the session cap is already full of earlier docs.
-  await ensureProjectIndexed(sessionId, MAX_SESSION_CHUNKS, opts?.priorityDocIds);
+  await ensureProjectIndexed(sessionId, MAX_SESSION_CHUNKS, opts?.priorityDocIds, filterDocIds);
   const db = await getSessionDB(sessionId);
 
   let searchTerms = query;
@@ -440,15 +490,34 @@ export interface LibrarySearchHit {
   snippet: string;
 }
 
+let libraryRehydrating: Promise<void> | null = null;
+
 async function ensureLibraryIndexed(): Promise<void> {
-  const db = await getSessionDB(LIBRARY_SESSION);
-  const indexed = getIndexedSet(LIBRARY_SESSION);
-  const docs = await listDocuments(); // no projectId → all documents
-  const missing = docs.filter(d => !indexed.has(d.id)).map(d => d.id);
-  if (missing.length === 0) return;
-  const chunks = await getChunksForDocs(missing);
-  await insertChunks(db, chunks);
-  missing.forEach(id => indexed.add(id));
+  if (libraryRehydrating) return libraryRehydrating;
+  libraryRehydrating = (async () => {
+    const db = await getSessionDB(LIBRARY_SESSION);
+    const indexed = getIndexedSet(LIBRARY_SESSION);
+    const docs = await listDocuments(); // no projectId → all documents
+    const missing = docs.filter(d => !indexed.has(d.id)).map(d => d.id);
+    if (missing.length === 0) return;
+    const chunks = await getChunksForDocs(missing);
+    const cur = sessionChunkCount.get(LIBRARY_SESSION) ?? 0;
+    const room = Math.max(0, MAX_SESSION_CHUNKS - cur);
+    const toInsert = chunks.slice(0, room);
+    if (toInsert.length === 0) return;
+    sessionChunkCount.set(LIBRARY_SESSION, cur + toInsert.length);
+    try {
+      await insertChunks(db, toInsert);
+    } catch (err) {
+      sessionChunkCount.set(LIBRARY_SESSION, Math.max(0, (sessionChunkCount.get(LIBRARY_SESSION) ?? 0) - toInsert.length));
+      throw err;
+    }
+    const insertedDocs = new Set(toInsert.map(c => c.docId));
+    missing.forEach(id => { if (insertedDocs.has(id)) indexed.add(id); });
+  })().finally(() => {
+    libraryRehydrating = null;
+  });
+  return libraryRehydrating;
 }
 
 /**
@@ -474,6 +543,7 @@ export async function searchLibrary(query: string, limit: number = 8): Promise<L
 /** Drop every in-memory index (project sessions + library). */
 export function resetAllSessionIndexes(): void {
   sessionVectorDBs.clear();
+  sessionInitPromises.clear();
   indexedDocIds.clear();
   sessionChunkCount.clear();
 }
@@ -481,6 +551,7 @@ export function resetAllSessionIndexes(): void {
 /** New captures/deletions must invalidate the library-wide index too. */
 export function resetLibraryIndex(): void {
   sessionVectorDBs.delete(LIBRARY_SESSION);
+  sessionInitPromises.delete(LIBRARY_SESSION);
   indexedDocIds.delete(LIBRARY_SESSION);
   sessionChunkCount.delete(LIBRARY_SESSION);
 }
@@ -493,6 +564,7 @@ export function resetLibraryIndex(): void {
  */
 export function resetSessionIndex(sessionId: string): void {
   sessionVectorDBs.delete(sessionId);
+  sessionInitPromises.delete(sessionId);
   indexedDocIds.delete(sessionId);
   sessionChunkCount.delete(sessionId);
 }

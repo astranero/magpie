@@ -44,25 +44,29 @@ export const EMBED_MODEL_TAG = 'multilingual-e5-small'; // storage marker (SW re
 // `inferenceDevice` setting (init / set_device).
 let embedDevice: Device = 'wasm';
 let embedder: any = null;
+let embedderPromise: Promise<any> | null = null;
 async function getEmbedder() {
-  if (!embedder) {
-    // Default WASM, not WebGPU: a heavy deep-research run embeds thousands of
-    // chunks, and the WebGPU backend accumulates GPU buffers → the GPU/renderer
-    // process OOMs and dies SILENTLY (no JS exception — the reported crash). WASM
-    // keeps a bounded, GC'd heap on this worker thread; with the char + batch caps
-    // below, allocation stays bounded. WebGPU is faster and available as an opt-in
-    // (Settings → Inference acceleration); we fall back to WASM if it can't init.
-    try {
-      embedder = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: embedDevice });
-    } catch (e) {
-      if (embedDevice !== 'wasm') {
-        console.warn(`[worker] ${embedDevice} embedder init failed, falling back to wasm:`, e);
-        embedDevice = 'wasm';
-        embedder = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: 'wasm' });
-      } else throw e;
-    }
+  if (embedder) return embedder;
+  if (!embedderPromise) {
+    embedderPromise = (async () => {
+      try {
+        embedder = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: embedDevice });
+      } catch (e) {
+        if (embedDevice !== 'wasm') {
+          console.warn(`[worker] ${embedDevice} embedder init failed, falling back to wasm:`, e);
+          embedDevice = 'wasm';
+          embedder = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: 'wasm' });
+        } else {
+          throw e;
+        }
+      }
+      return embedder;
+    })().catch((e) => {
+      embedderPromise = null;
+      throw e;
+    });
   }
-  return embedder;
+  return embedderPromise;
 }
 
 // A std::bad_alloc from OrtRun leaves the WASM heap/session wedged — every
@@ -71,6 +75,7 @@ async function getEmbedder() {
 async function resetEmbedder(): Promise<void> {
   try { await embedder?.dispose?.(); } catch { /* best-effort */ }
   embedder = null;
+  embedderPromise = null;
 }
 
 // all-MiniLM context window is 256 tokens, but the tokenizer's model_max_length
@@ -170,24 +175,28 @@ async function generateEmbeddings(texts: string[], kind: 'query' | 'passage' = '
 
 let tokenizer: any = null;
 let rerankerModel: any = null;
-// Multilingual cross-encoder (100+ languages) — ms-marco-MiniLM scored
-// non-English pairs near-randomly, which poisoned the relevance gate AND the
-// faithfulness check for de/fi/ja content. Falls back to the old English model
-// if the big one can't load (memory-constrained renderers).
+let rerankerPromise: Promise<{ tokenizer: any; model: any }> | null = null;
 const RERANK_MODEL_PRIMARY = 'onnx-community/bge-reranker-v2-m3-ONNX';
 const RERANK_MODEL_FALLBACK = 'Xenova/ms-marco-MiniLM-L-6-v2';
 async function getReranker() {
-  if (!tokenizer || !rerankerModel) {
-    try {
-      tokenizer = await AutoTokenizer.from_pretrained(RERANK_MODEL_PRIMARY);
-      rerankerModel = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_PRIMARY);
-    } catch (e) {
-      console.warn(`[worker] ${RERANK_MODEL_PRIMARY} load failed, falling back to ${RERANK_MODEL_FALLBACK}:`, e);
-      tokenizer = await AutoTokenizer.from_pretrained(RERANK_MODEL_FALLBACK);
-      rerankerModel = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_FALLBACK);
-    }
+  if (tokenizer && rerankerModel) return { tokenizer, model: rerankerModel };
+  if (!rerankerPromise) {
+    rerankerPromise = (async () => {
+      try {
+        tokenizer = await AutoTokenizer.from_pretrained(RERANK_MODEL_PRIMARY);
+        rerankerModel = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_PRIMARY);
+      } catch (e) {
+        console.warn(`[worker] ${RERANK_MODEL_PRIMARY} load failed, falling back to ${RERANK_MODEL_FALLBACK}:`, e);
+        tokenizer = await AutoTokenizer.from_pretrained(RERANK_MODEL_FALLBACK);
+        rerankerModel = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_FALLBACK);
+      }
+      return { tokenizer, model: rerankerModel };
+    })().catch((e) => {
+      rerankerPromise = null;
+      throw e;
+    });
   }
-  return { tokenizer, model: rerankerModel };
+  return rerankerPromise;
 }
 
 // Bound peak allocation the same way the embedder does. Without this a single
@@ -204,6 +213,7 @@ async function resetReranker(): Promise<void> {
   try { await rerankerModel?.dispose?.(); } catch { /* best-effort */ }
   tokenizer = null;
   rerankerModel = null;
+  rerankerPromise = null;
 }
 
 async function rerank(query: string, passages: string[]): Promise<number[]> {
@@ -237,19 +247,28 @@ async function rerank(query: string, passages: string[]): Promise<number[]> {
  
 let nliTokenizer: any = null;
 let nliModel: any = null;
+let nliPromise: Promise<{ tokenizer: any; model: any }> | null = null;
 async function getNliModel() {
-  if (!nliTokenizer || !nliModel) {
-    const model_id = 'Xenova/nli-deberta-v3-small';
-    nliTokenizer = await AutoTokenizer.from_pretrained(model_id);
-    nliModel = await AutoModelForSequenceClassification.from_pretrained(model_id);
+  if (nliTokenizer && nliModel) return { tokenizer: nliTokenizer, model: nliModel };
+  if (!nliPromise) {
+    nliPromise = (async () => {
+      const model_id = 'Xenova/nli-deberta-v3-small';
+      nliTokenizer = await AutoTokenizer.from_pretrained(model_id);
+      nliModel = await AutoModelForSequenceClassification.from_pretrained(model_id);
+      return { tokenizer: nliTokenizer, model: nliModel };
+    })().catch((e) => {
+      nliPromise = null;
+      throw e;
+    });
   }
-  return { tokenizer: nliTokenizer, model: nliModel };
+  return nliPromise;
 }
  
 async function resetNliModel(): Promise<void> {
   try { await nliModel?.dispose?.(); } catch { /* best-effort */ }
   nliTokenizer = null;
   nliModel = null;
+  nliPromise = null;
 }
  
 const softmax = (logits: number[]) => {

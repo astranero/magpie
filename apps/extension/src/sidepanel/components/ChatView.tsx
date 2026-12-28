@@ -21,8 +21,7 @@ import { isImeComposing } from '../../lib/ime';
 import { stripInvisibleMathOps } from '../../lib/unicode-text';
 import { MagpieEmptyIllustration } from './BrandMark';
 import { ModelSelect } from './ModelSelect';
-
-const CITATION_REGEX = /\[([a-z]\w{1,8}\.s\d+\.p\d+(?:\.\d+)?)\]/g;
+import { CITATION_REGEX, normalizeCitations } from '../../lib/citations';
 
 interface ChatViewProps {
   messages: ChatMessage[];
@@ -526,26 +525,8 @@ interface MessageBodyProps {
 }
 
 // A single anchor, no surrounding brackets (used to normalize grouped citations)
-const ANCHOR_SOURCE = /[a-z]\w{1,8}\.s\d+\.p\d+(?:\.\d+)?/;
-
-/**
- * Models sometimes emit grouped citations like [a.s1.p2, b.s3.p4] instead of
- * [a.s1.p2][b.s3.p4]. The chip regex only matches one anchor per bracket, so
- * grouped ones leak as raw IDs. Split them into individual brackets first.
- */
-function normalizeCitations(text: string): string {
-  const groupRegex = new RegExp(
-    `\\[(${ANCHOR_SOURCE.source}(?:\\s*,\\s*${ANCHOR_SOURCE.source})+)\\]`,
-    'g'
-  );
-  let cleaned = text.replace(groupRegex, (_full, group: string) =>
-    group.split(',').map(a => `[${a.trim()}]`).join('')
-  );
-  // Models (e.g. flash-lite) sometimes emit bare trailing footnote numbers like "concept art 1."
-  // Strip the bare footnote numbers so the text stays clean while the Sources footer lists the documents.
-  cleaned = cleaned.replace(/([a-zA-Z0-9_]+)\s+(\d{1,2})([\.,\s]|$)/g, '$1$3');
-  return cleaned;
-}
+// normalizeCitations is imported from ../../lib/citations (code-block safe,
+// preserves ordinary prose numbers, and unit-tested in citations.test.ts).
 
 /**
  * Many LLMs emit LaTeX with \( \) / \[ \] delimiters (the "classic" TeX
