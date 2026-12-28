@@ -44,26 +44,27 @@ export const Navbar: React.FC<NavbarProps> = ({
           return (
             <button
               key={key}
-              className={`group flex flex-col items-center justify-center gap-1 py-1 px-3 text-[10px] font-semibold tracking-tight transition-all duration-300 rounded-xl relative flex-1 ${
+              type="button"
+              className={`group flex flex-col items-center justify-center gap-1 py-1 px-3 text-[10px] font-semibold tracking-tight transition-all duration-300 motion-reduce:transition-none rounded-xl relative flex-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                 isActive ? 'text-primary' : 'text-muted-foreground hover:text-foreground'
               }`}
               onClick={onClick}
               aria-current={isActive ? 'page' : undefined}
             >
               {/* Icon Container with subtle scale on hover/active */}
-              <div className={`p-1.5 rounded-lg transition-all duration-300 ${isActive ? 'bg-primary/10 scale-105' : 'group-hover:bg-accent group-hover:scale-105'}`}>
+              <div className={`p-1.5 rounded-lg transition-all duration-300 motion-reduce:transition-none ${isActive ? 'bg-primary/10 scale-105 motion-reduce:scale-100' : 'group-hover:bg-accent group-hover:scale-105 motion-reduce:group-hover:scale-100'}`}>
                 <Icon size={15} className={`transition-colors ${isActive ? 'stroke-[2.5px]' : 'stroke-[2px]'}`} aria-hidden="true" />
               </div>
               
-              <span className="font-display font-medium text-[10px] leading-none mt-0.5">{label}</span>
+              <span className="font-medium text-[10px] leading-none mt-0.5">{label}</span>
               
               {/* Active Indicator Underline */}
-              <span className={`absolute bottom-[-6px] left-1/2 -translate-x-1/2 w-8 h-[2px] rounded-full bg-primary transition-all duration-300 ${isActive ? 'opacity-100 scale-100' : 'opacity-0 scale-50'}`} />
+              <span className={`absolute bottom-[-6px] left-1/2 -translate-x-1/2 w-8 h-[2px] rounded-full bg-primary transition-all duration-300 motion-reduce:transition-none ${isActive ? 'opacity-100 scale-100' : 'opacity-0 scale-50'}`} />
 
               {/* Research Pulse Dot */}
               {key === 'chat' && activeProjectId && researching[activeProjectId] && (
-                <span className="absolute top-1.5 right-6 flex h-2 w-2">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary opacity-75"></span>
+                <span className="absolute top-1.5 right-6 flex h-2 w-2" aria-label="Research running">
+                  <span className="animate-ping motion-reduce:animate-none absolute inline-flex h-full w-full rounded-full bg-primary opacity-75"></span>
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-primary"></span>
                 </span>
               )}

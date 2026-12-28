@@ -904,7 +904,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <h2 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">How answers are made</h2>
         <p className="text-[10px] text-muted-foreground/80 mt-0.5 leading-snug">Where answers come from and how deeply they are researched.</p>
       </div>
-      <Section id="answering" title="Answering" subtitle="Configure response generation sources.">
+      <Section id="answering" title="Answering" subtitle="Configure response generation sources." defaultOpen={false}>
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <span className="text-xs font-medium">Search the web when nothing matches (chat)</span>
@@ -1050,7 +1050,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </p>
         </div>
       </Section>
-      <Section id="research" title="Research" subtitle="Configure deep research parameters.">
+      <Section id="research" title="Research" subtitle="Configure deep research parameters." defaultOpen={false}>
         <div className="space-y-1.5">
           <label className="text-xs font-medium">Research depth</label>
           <Select value={researchDepth} onValueChange={(v) => { setResearchDepth(v as any); saveResearchSetting({ researchDepth: v }); }}>
@@ -1347,7 +1347,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <h2 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">This workspace</h2>
         <p className="text-[10px] text-muted-foreground/80 mt-0.5 leading-snug">Applies only to the workspace you have open.</p>
       </div>
-      <Section id="workspace-rules" title="Workspace Instructions" subtitle={`Persistent context for "${workspaceName.length > 48 ? workspaceName.slice(0, 45) + '…' : workspaceName}" — added to every prompt.`}>
+      <Section id="workspace-rules" title="Workspace Instructions" subtitle={`Persistent context for "${workspaceName.length > 48 ? workspaceName.slice(0, 45) + '…' : workspaceName}" — added to every prompt.`} defaultOpen={false}>
           <textarea
             value={rulesDraft}
             onChange={e => setRulesDraft(e.target.value)}
@@ -1360,7 +1360,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             Applies only to this workspace. Saved automatically.
           </p>
       </Section>
-      <Section id="capture" title="Capture" subtitle="Configure page clipping settings.">
+      <Section id="capture" title="Capture" subtitle="Configure page clipping settings." defaultOpen={false}>
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <span className="text-xs font-medium">Auto-add to active workspace</span>
@@ -1391,7 +1391,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <h2 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Your library</h2>
         <p className="text-[10px] text-muted-foreground/80 mt-0.5 leading-snug">Where documents live and how they sync.</p>
       </div>
-      <Section id="storage" title="Storage" subtitle="Local library & cross-device sync.">
+      <Section id="storage" title="Storage" subtitle="Local library & cross-device sync." defaultOpen={false}>
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <span className="text-xs font-medium">Re-index library</span>
@@ -1547,7 +1547,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <Section id="appearance" title="Appearance" subtitle="Pick a palette. Village and Ghibli are illustrated light themes.">
         <AppearanceSection />
       </Section>
-      <Section id="shortcuts" title="Keyboard Shortcuts" subtitle="Quick access keyboard triggers.">
+      <Section id="shortcuts" title="Keyboard Shortcuts" subtitle="Quick access keyboard triggers." defaultOpen={false}>
         <div className="space-y-4">
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0 flex-1">

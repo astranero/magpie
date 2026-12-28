@@ -59,6 +59,24 @@ export const LoreView: React.FC<LoreViewProps> = ({
 }) => {
   const { t } = useTranslation();
   const [showLore, setShowLore] = useState(false);
+  const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
+  const deleteTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (deleteTimerRef.current) window.clearTimeout(deleteTimerRef.current);
+  }, []);
+
+  const handleDeleteClick = (docId: string) => {
+    if (confirmDeleteDocId === docId) {
+      if (deleteTimerRef.current) window.clearTimeout(deleteTimerRef.current);
+      setConfirmDeleteDocId(null);
+      deleteDoc(docId);
+    } else {
+      if (deleteTimerRef.current) window.clearTimeout(deleteTimerRef.current);
+      setConfirmDeleteDocId(docId);
+      deleteTimerRef.current = window.setTimeout(() => setConfirmDeleteDocId(null), 3500);
+    }
+  };
 
   // ── Library search: title filter (instant) + semantic search (debounced) ──
   interface SearchHit { id: string; title: string; snippet: string; anchorId: string; capturedAt: string }
@@ -110,7 +128,7 @@ export const LoreView: React.FC<LoreViewProps> = ({
   const researchSourceDocs = useMemo(() => docsToShow.filter(isResearchSource), [docsToShow]);
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-background">
+    <div className="flex-1 flex flex-col overflow-hidden bg-transparent">
       {/* Tab toggle — border-b-2 to match system standard */}
       <div className="flex gap-2 p-4 border-b border-border bg-card shrink-0">
         <Button
@@ -228,7 +246,17 @@ export const LoreView: React.FC<LoreViewProps> = ({
         {docsToShow.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-center p-8 space-y-4">
             <MagpieEmptyIllustration size={84} className="text-muted-foreground" />
-            {showLore ? (
+            {searchQuery.trim() ? (
+              <div className="space-y-2">
+                <div className="font-display text-lg text-foreground">No matching sources</div>
+                <p className="text-xs text-muted-foreground leading-relaxed max-w-[240px]">
+                  Nothing in {showLore ? 'Global Lore' : 'this workspace'} matched <span className="font-mono text-foreground">"{searchQuery.trim()}"</span>.
+                </p>
+                <Button variant="outline" size="sm" onClick={() => setSearchQuery('')} className="mt-1 text-xs">
+                  Clear search
+                </Button>
+              </div>
+            ) : showLore ? (
               <div className="space-y-1.5">
                 <div className="font-display text-lg text-foreground">Your Lore is empty</div>
                 <p className="text-xs text-muted-foreground leading-relaxed max-w-[240px]">
@@ -281,24 +309,25 @@ export const LoreView: React.FC<LoreViewProps> = ({
                       </button>
                     </div>
 
-                    {/* Custom Switch Toggle */}
+                    {/* Custom Switch Toggle — WCAG 2.1 AA contrast & focus ring */}
                     {!showLore && (
-                      <div className="flex items-center gap-1.5 shrink-0 self-center" title={doc.enabled !== false ? "Active in Chat" : "Muted in Chat"}>
-                        <span className={`text-[8px] font-bold uppercase tracking-wider ${doc.enabled !== false ? 'text-primary/75' : 'text-muted-foreground/50'}`}>
+                      <div className="flex items-center gap-1.5 shrink-0 self-center" title={doc.enabled !== false ? 'Active in Chat' : 'Muted in Chat'}>
+                        <span className={`text-[10px] font-semibold tracking-tight ${doc.enabled !== false ? 'text-primary' : 'text-muted-foreground'}`}>
                           {doc.enabled !== false ? 'Active' : 'Muted'}
                         </span>
                         <button
                           type="button"
                           role="switch"
                           aria-checked={doc.enabled !== false}
+                          aria-label={`${doc.enabled !== false ? 'Mute' : 'Activate'} ${doc.title} in chat`}
                           onClick={() => toggleDoc(doc.id, doc.enabled === false)}
-                          className={`relative inline-flex h-3.5 w-6 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-200 ease-in-out focus:outline-none ${
-                            doc.enabled !== false ? 'bg-primary' : 'bg-border'
+                          className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                            doc.enabled !== false ? 'bg-primary border-primary' : 'bg-muted border-muted-foreground/45'
                           }`}
                         >
                           <span
-                            className={`pointer-events-none block h-2.5 w-2.5 rounded-full bg-background shadow-sm transition-transform duration-200 ease-in-out ${
-                              doc.enabled !== false ? 'translate-x-3' : 'translate-x-0.5'
+                            className={`pointer-events-none block h-2.5 w-2.5 rounded-full bg-background shadow-sm transition-transform duration-200 ease-in-out motion-reduce:transition-none ${
+                              doc.enabled !== false ? 'translate-x-3.5' : 'translate-x-0.5'
                             }`}
                           />
                         </button>
@@ -307,10 +336,10 @@ export const LoreView: React.FC<LoreViewProps> = ({
                   </div>
 
                   {/* Bottom Line: Metadata OR Action buttons on hover */}
-                  <div className="flex items-center justify-between min-h-[20px] text-[10px] text-muted-foreground/75 font-mono">
+                  <div className="flex items-center justify-between min-h-[22px] text-[10px] text-muted-foreground font-mono">
                     {/* Left: Metadata */}
                     <div className="flex items-center gap-1.5 truncate mr-2">
-                      <span className="bg-muted px-1 py-0.5 rounded text-[8px] font-semibold uppercase tracking-wide">
+                      <span className="bg-muted px-1.5 py-0.5 rounded text-[10px] font-semibold text-foreground/80">
                         {doc.wordCount.toLocaleString()}w
                       </span>
                       <span>•</span>
@@ -325,8 +354,10 @@ export const LoreView: React.FC<LoreViewProps> = ({
                       )}
                     </div>
 
-                    {/* Right: Actions (Visible on group-hover OR focus-within for keyboard) */}
-                    <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-200 shrink-0">
+                    {/* Right: Actions (Visible on group-hover OR focus-within OR while delete armed) */}
+                    <div className={`flex items-center gap-1 transition-opacity duration-200 shrink-0 ${
+                      confirmDeleteDocId === doc.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                    }`}>
                       {showLore ? (
                         isLinked ? (
                           <button
@@ -383,11 +414,17 @@ export const LoreView: React.FC<LoreViewProps> = ({
 
                       {showLore && (
                         <button
-                          className="h-5 w-5 flex items-center justify-center text-destructive hover:text-destructive hover:bg-destructive/10 rounded transition-colors"
-                          onClick={() => deleteDoc(doc.id)}
-                          title="Permanently delete from library"
+                          type="button"
+                          className={`h-6 flex items-center justify-center rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                            confirmDeleteDocId === doc.id
+                              ? 'px-1.5 text-[10px] font-semibold bg-destructive text-destructive-foreground'
+                              : 'w-6 text-destructive hover:bg-destructive/10'
+                          }`}
+                          onClick={() => handleDeleteClick(doc.id)}
+                          title={confirmDeleteDocId === doc.id ? 'Click again to permanently delete' : 'Permanently delete from library'}
+                          aria-label={confirmDeleteDocId === doc.id ? `Confirm delete ${doc.title}` : `Delete ${doc.title}`}
                         >
-                          <Trash2 size={10} />
+                          {confirmDeleteDocId === doc.id ? 'Delete?' : <Trash2 size={11} />}
                         </button>
                       )}
                   </div>

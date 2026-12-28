@@ -3,6 +3,7 @@ import { Edit2, Trash2, PanelRightClose } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Project, View } from '../../types';
 import { isImeComposing } from '../../../lib/ime';
+import { MagpieMark } from '../BrandMark';
 
 interface HeaderProps {
   view: View;
@@ -29,10 +30,29 @@ export const Header: React.FC<HeaderProps> = ({
   createNewProject,
   deleteProject
 }) => {
-  if (view === 'settings') return null;
+  if (view === 'settings') {
+    return (
+      <header className="card-rule flex items-center justify-between px-3.5 py-2.5 bg-card gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <MagpieMark size={18} className="shrink-0" />
+          <span className="text-sm font-semibold text-foreground truncate">Settings</span>
+        </div>
+        <button
+          type="button"
+          onClick={() => window.close()}
+          className="p-1.5 text-muted-foreground hover:text-foreground hover:bg-accent rounded-lg transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          title="Collapse side panel"
+          aria-label="Collapse side panel"
+        >
+          <PanelRightClose size={15} />
+        </button>
+      </header>
+    );
+  }
 
   return (
     <header className="card-rule flex items-center px-3.5 py-2.5 bg-card gap-2 shrink-0">
+      <MagpieMark size={18} className="shrink-0" />
       {editingProjectId ? (
         <input
           autoFocus
@@ -73,13 +93,20 @@ export const Header: React.FC<HeaderProps> = ({
             </SelectContent>
           </Select>
           {activeProjectId && (
-            <button className="text-muted-foreground hover:text-primary shrink-0 p-2" onClick={() => setEditingProjectId(activeProjectId)} title="Rename Workspace">
+            <button
+              type="button"
+              className="text-muted-foreground hover:text-primary shrink-0 p-2 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => setEditingProjectId(activeProjectId)}
+              title="Rename Workspace"
+              aria-label="Rename workspace"
+            >
               <Edit2 size={14} />
             </button>
           )}
           {activeProjectId && projects.length > 1 && (
             <button
-              className={`shrink-0 px-2 py-1 text-xs font-medium rounded-md transition-colors ${
+              type="button"
+              className={`shrink-0 px-2 py-1 text-xs font-medium rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                 confirmDeleteProjectId === activeProjectId
                   ? 'text-destructive bg-destructive/10 hover:bg-destructive hover:text-destructive-foreground'
                   : 'text-muted-foreground hover:text-destructive'
@@ -95,8 +122,9 @@ export const Header: React.FC<HeaderProps> = ({
       )}
       {!editingProjectId && (
         <button
+          type="button"
           onClick={() => window.close()}
-          className="p-1.5 text-muted-foreground hover:text-foreground hover:bg-accent rounded-lg transition-colors shrink-0"
+          className="p-1.5 text-muted-foreground hover:text-foreground hover:bg-accent rounded-lg transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           title="Collapse side panel"
           aria-label="Collapse side panel"
         >

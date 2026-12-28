@@ -2670,7 +2670,7 @@ loadChatHistory(activeChatId).then(() => {
   // Render
   // ══════════════════════════════════════════════
   return (
-    <div className="h-screen w-full flex flex-col bg-background text-foreground overflow-hidden">
+    <div className="h-screen w-full flex flex-col bg-transparent text-foreground overflow-hidden">
       
       {/* ── Functional Header (Workspace Navigation) ── */}
       <Header
@@ -2687,21 +2687,21 @@ loadChatHistory(activeChatId).then(() => {
       />
 
       {/* ── Main Content Area ── */}
-      <main className="flex-1 flex flex-col overflow-hidden relative bg-background">
+      <main className="flex-1 flex flex-col overflow-hidden relative bg-transparent">
         {toast && (
           <div
             role="status"
             aria-live="polite"
-            className={`absolute top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2 text-xs font-medium rounded-lg animate-in slide-in-from-top-2 shadow-card ${
+            className={`absolute top-3 left-1/2 -translate-x-1/2 z-50 w-max max-w-[calc(100%-1.5rem)] flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg animate-in slide-in-from-top-2 motion-reduce:animate-none shadow-card ${
             toast.type === 'error' ? 'bg-destructive text-destructive-foreground'
               : toast.type === 'info' ? 'ink-panel'
               : 'bg-primary text-primary-foreground'
           }`}>
-            {toast.text}
+            <span className="leading-snug">{toast.text}</span>
             <button
               type="button"
               aria-label="Dismiss notification"
-              className="ml-2 opacity-70 hover:opacity-100"
+              className="shrink-0 opacity-75 hover:opacity-100 rounded p-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onClick={() => { if (toastTimerRef.current) clearTimeout(toastTimerRef.current); setToast(null); }}
             >✕</button>
           </div>

@@ -517,9 +517,9 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-background">
+    <div className="flex-1 flex flex-col overflow-hidden bg-transparent">
       {/* Header */}
-      <div className="flex items-center gap-2 p-4 border-b border-border bg-card shrink-0">
+      <div className="flex items-center gap-2 px-3.5 py-2.5 border-b border-border bg-card shrink-0">
         <Button variant="outline" size="sm" onClick={onBack} className="border border-primary/50 rounded-lg">
           <ArrowLeft className="w-4 h-4 mr-2" />
           Back
@@ -567,16 +567,17 @@ export const DocumentView: React.FC<DocumentViewProps> = ({
             href={document.url}
             target="_blank"
             rel="noreferrer"
-            className="p-2 hover:bg-muted transition-colors rounded-lg border-transparent hover:border-primary"
+            className="p-2 hover:bg-muted transition-colors rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             title="Open original URL"
+            aria-label="Open original URL"
           >
-            <ExternalLink className="w-5 h-5 text-muted-foreground" />
+            <ExternalLink className="w-4 h-4 text-muted-foreground" />
           </a>
         )}
       </div>
 
       {/* Content */}
-      <div ref={contentRef} className="flex-1 overflow-y-auto p-6 bg-background">
+      <div ref={contentRef} className="flex-1 overflow-y-auto p-5 bg-transparent">
         <div className="prose prose-sm dark:prose-invert max-w-none prose-img:rounded-md prose-img:border prose-img:border-border prose-headings:font-bold prose-a:text-primary prose-code:text-foreground prose-pre:bg-muted/80 prose-pre:text-foreground prose-pre:rounded-md prose-pre:border prose-pre:border-border">
            <>
              {metadataCard}

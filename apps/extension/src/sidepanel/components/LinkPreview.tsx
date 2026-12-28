@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { sanitizeMarkdownUrl } from '../../lib/markdown-safety';
 import remarkGfm from 'remark-gfm';
@@ -32,8 +32,24 @@ interface LinkPreviewProps {
  * never leaves the side panel. Nothing is stored unless they hit Capture.
  */
 export const LinkPreview: React.FC<LinkPreviewProps> = ({ preview, onClose, onCapture, onFollow }) => {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
   return (
-    <div className="absolute inset-0 z-50 flex flex-col bg-background animate-in fade-in slide-in-from-bottom-4 motion-reduce:animate-none">
+    <div
+      className="absolute inset-0 z-50 flex flex-col bg-background animate-in fade-in slide-in-from-bottom-4 motion-reduce:animate-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Link preview"
+    >
       {/* Header — catalog card rule under the fetched page's identity */}
       <div className="card-rule-thin shrink-0 bg-card px-3.5 pt-2.5 pb-2">
         <div className="flex items-center gap-2">

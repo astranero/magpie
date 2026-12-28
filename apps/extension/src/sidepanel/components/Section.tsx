@@ -41,7 +41,7 @@ export const Section: React.FC<{
         onClick={toggle}
         // Sticky: on a long settings list the section you're inside stays named
         // at the top of the viewport instead of scrolling away.
-        className="sticky top-0 z-10 w-full flex items-start gap-2 px-4 py-3 text-left bg-background hover:bg-accent/50 transition-colors"
+        className="sticky top-0 z-10 w-full flex items-start gap-2 px-4 py-3 text-left bg-background hover:bg-muted transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         aria-expanded={open}
       >
         <ChevronDown

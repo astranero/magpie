@@ -21,7 +21,44 @@ import { isImeComposing } from '../../lib/ime';
 import { stripInvisibleMathOps } from '../../lib/unicode-text';
 import { MagpieEmptyIllustration } from './BrandMark';
 import { ModelSelect } from './ModelSelect';
-import { CITATION_REGEX, normalizeCitations } from '../../lib/citations';
+import { CITATION_REGEX, normalizeCitations, stripCitationsForCopy } from '../../lib/citations';
+
+// Hoisted module-level plugin arrays so ReactMarkdown never sees fresh array
+// identities on every re-render (avoids needless unified pipeline rebuilds).
+const MARKDOWN_REMARK_PLUGINS = [remarkGfm, remarkMath];
+const MARKDOWN_REHYPE_PLUGINS: any[] = [[rehypeKatex, { strict: false, throwOnError: false }]];
+
+/** Fenced code block wrapper with one-click Copy button. */
+const CodeBlockPre: React.FC<React.HTMLAttributes<HTMLPreElement>> = ({ children, className, ...props }) => {
+  const preRef = useRef<HTMLPreElement>(null);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyCode = () => {
+    const raw = preRef.current?.innerText ?? '';
+    if (!raw) return;
+    navigator.clipboard?.writeText(raw).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    }).catch(() => {});
+  };
+
+  return (
+    <div className="relative group/code">
+      <pre ref={preRef} className={className} {...props}>
+        {children}
+      </pre>
+      <button
+        type="button"
+        onClick={handleCopyCode}
+        aria-label={copied ? 'Code copied' : 'Copy code block'}
+        title={copied ? 'Copied!' : 'Copy code'}
+        className="absolute top-1.5 right-1.5 inline-flex items-center gap-1 rounded-md border border-border bg-card/95 px-1.5 py-0.5 text-[10px] font-mono text-muted-foreground opacity-0 group-hover/code:opacity-100 focus-visible:opacity-100 hover:text-foreground transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {copied ? <><Check size={10} className="text-emerald-600 dark:text-emerald-400" /> Copied</> : <><Copy size={10} /> Copy</>}
+      </button>
+    </div>
+  );
+};
 
 interface ChatViewProps {
   messages: ChatMessage[];
@@ -664,10 +701,11 @@ const MessageBody: React.FC<MessageBodyProps> = React.memo(({ text: rawText, com
       <span className="sr-only" aria-live="polite">{announce}</span>
       <div dir="auto" className={`prose prose-sm dark:prose-invert max-w-none leading-relaxed prose-p:text-foreground prose-li:text-foreground prose-headings:text-foreground prose-strong:text-foreground prose-strong:font-semibold prose-img:rounded-md prose-headings-display prose-a:text-primary prose-a:font-medium prose-code:text-foreground prose-pre:bg-muted/80 prose-pre:text-foreground prose-pre:rounded-md prose-pre:border prose-pre:border-border prose-p:my-2 prose-headings:mt-4 prose-headings:mb-1.5 prose-h2:text-[13px] prose-h3:text-xs prose-ul:my-2 prose-ol:my-2 prose-li:my-0.5 prose-ul:pl-4 prose-ol:pl-4 marker:text-muted-foreground prose-hr:my-3 prose-hr:border-border prose-table:my-2 prose-th:px-2 prose-th:py-1 prose-th:text-foreground prose-td:px-2 prose-td:py-1 prose-td:border-border prose-th:border-border first:prose-headings:mt-0 ${compact ? 'text-xs' : ''}`}>
         <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkMath]}
-          rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
+          remarkPlugins={MARKDOWN_REMARK_PLUGINS}
+          rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
           urlTransform={sanitizeMarkdownUrl}
           components={{
+            pre: CodeBlockPre,
             a: ({ href, children, ...props }) => {
               if (href?.startsWith('#cite:')) {
                 const anchor = href.slice(6);
@@ -982,7 +1020,7 @@ const CopyButton: React.FC<{ text: string }> = ({ text }) => {
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(stripCitationsForCopy(text));
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch (e) {
@@ -1361,8 +1399,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
   // Two-step clear confirmation
   const [confirmClear, setConfirmClear] = useState(false);
   const { t } = useTranslation();
-  // Slash-command palette keyboard navigation
+  // Slash-command palette keyboard navigation + non-destructive Escape dismiss
   const [paletteIdx, setPaletteIdx] = useState(0);
+  const [paletteDismissed, setPaletteDismissed] = useState(false);
+  // Smart auto-scroll: stay pinned while near the bottom, pause when user scrolls up
+  const isNearBottomRef = useRef(true);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  // Collapsible reasoning trace kept accessible after answer tokens start arriving
+  const [showPostReasoning, setShowPostReasoning] = useState(false);
 
   // Panel reopened from scratch: put the reader back where they were rather
   // than at the bottom. (The visibility-change case — returning from a cited
@@ -1412,18 +1456,32 @@ export const ChatView: React.FC<ChatViewProps> = ({
   // Register imperative scrollToBottom so parent can call it on nav clicks
   useEffect(() => {
     if (scrollToBottomRef) {
-      scrollToBottomRef.current = () => msgEnd.current?.scrollIntoView({ behavior: 'instant' });
+      scrollToBottomRef.current = () => {
+        isNearBottomRef.current = true;
+        setShowJumpToBottom(false);
+        msgEnd.current?.scrollIntoView({ behavior: 'instant' });
+      };
     }
     return () => { if (scrollToBottomRef) scrollToBottomRef.current = null; };
   }, [scrollToBottomRef]);
 
   useEffect(() => {
     if (restoredScroll.current) { restoredScroll.current = false; return; }
-    // F4: smooth-scroll animations contend with layout during streaming.
-    // Use instant scroll while tokens are still arriving; smooth when idle.
-    const behavior: ScrollBehavior = generating[activeChatId] || researching[activeProjectId] ? 'auto' : 'smooth';
+    // Respect user reading position: only auto-scroll when pinned near the bottom.
+    if (!isNearBottomRef.current) return;
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const behavior: ScrollBehavior = reduced || generating[activeChatId] || researching[activeProjectId] ? 'auto' : 'smooth';
     msgEnd.current?.scrollIntoView({ behavior });
   }, [messages, generating, researching, activeChatId, activeProjectId]);
+
+  // Keep active slash-palette option scrolled into view during arrow navigation
+  useEffect(() => {
+    if (!input.startsWith('/') || input.includes(' ') || paletteDismissed) return;
+    document.getElementById(`cmd-opt-${paletteIdx}`)?.scrollIntoView({ block: 'nearest' });
+  }, [paletteIdx, input, paletteDismissed]);
+
+  // Reset post-stream reasoning drawer when switching chats
+  useEffect(() => { setShowPostReasoning(false); }, [activeChatId]);
 
 
 
@@ -1461,7 +1519,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   ) : null;
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-background overflow-hidden relative">
+    <div className="flex-1 flex flex-col h-full bg-transparent overflow-hidden relative">
       {/* Image lightbox — full-size in the panel. A data: URL can't be opened
           as a new tab (Chrome blocks it), so images are viewed here. */}
       {zoomImage && (
@@ -1545,7 +1603,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
       {/* Messages */}
       <div
         ref={scrollBox}
-        onScroll={(e) => { if (scrollPosRef) scrollPosRef.current = e.currentTarget.scrollTop; }}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          if (scrollPosRef) scrollPosRef.current = el.scrollTop;
+          const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+          const nearBottom = distFromBottom <= 90;
+          isNearBottomRef.current = nearBottom;
+          setShowJumpToBottom(prev => (prev === !nearBottom ? prev : !nearBottom));
+        }}
         className="flex-1 overflow-y-auto no-scrollbar p-4 space-y-6"
       >
         {/* Command hint card — shown in empty state to surface slash commands */}
@@ -1808,6 +1873,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
             reasoning={reasoning?.[activeChatId] || ''}
           />
         )}
+        {/* Preserve reasoning trace access after answer tokens arrive */}
+        {!!reasoning?.[activeChatId]?.trim() && messages[messages.length - 1]?.role === 'assistant' && !!messages[messages.length - 1]?.text && (
+          <div className="rounded-lg border border-border/70 bg-card/70 px-3 py-1.5 text-[11px] text-muted-foreground">
+            <button
+              type="button"
+              onClick={() => setShowPostReasoning(v => !v)}
+              aria-expanded={showPostReasoning}
+              className="flex items-center gap-1.5 font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
+            >
+              {showPostReasoning ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+              <span>{showPostReasoning ? 'Hide reasoning trace' : 'Show reasoning trace'}</span>
+            </button>
+            {showPostReasoning && (
+              <div className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap font-mono text-[10px] leading-relaxed text-muted-foreground border-t border-border/60 pt-2">
+                {reasoning[activeChatId]}
+              </div>
+            )}
+          </div>
+        )}
         {/* Suggested next questions. Rendered OUTSIDE the message list on
             purpose: they belong to the conversation's current state, not to a
             saved turn, and must never be mistaken for part of the reply. */}
@@ -1828,6 +1912,26 @@ export const ChatView: React.FC<ChatViewProps> = ({
         )}
         <div ref={msgEnd} />
       </div>
+
+      {/* Floating jump-to-latest pill when user scrolls up */}
+      {showJumpToBottom && !isEmpty && (
+        <div className="pointer-events-none absolute bottom-[122px] left-1/2 -translate-x-1/2 z-30">
+          <button
+            type="button"
+            onClick={() => {
+              isNearBottomRef.current = true;
+              setShowJumpToBottom(false);
+              const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+              msgEnd.current?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth' });
+            }}
+            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-border bg-card/95 backdrop-blur px-3 py-1 text-[11px] font-medium text-foreground shadow-card hover:bg-accent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label="Jump to latest message"
+          >
+            <ChevronDown size={13} aria-hidden="true" />
+            <span>{generating[activeChatId] ? 'Streaming · Jump to latest' : 'Jump to latest'}</span>
+          </button>
+        </div>
+      )}
 
       {/* Input */}
       <div className="p-3 bg-background border-t border-border shrink-0 flex flex-col gap-2">
@@ -1925,7 +2029,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         )}
 
         <div className="relative flex items-end w-full rounded-xl border border-input bg-card shadow-card focus-within:border-primary/70 focus-within:ring-2 focus-within:ring-primary/15 transition-all">
-          {input.startsWith('/') && !input.includes(' ') && (() => {
+          {input.startsWith('/') && !input.includes(' ') && !paletteDismissed && (() => {
             const matches = paletteEntries(input, customCommands);
             if (matches.length === 0) return null;
             return (
@@ -1933,7 +2037,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 role="listbox"
                 aria-label="Command suggestions"
                 aria-activedescendant={`cmd-opt-${paletteIdx}`}
-                className="absolute bottom-full left-0 mb-2 w-full bg-popover rounded-lg border border-border shadow-card p-1 z-50 animate-in fade-in slide-in-from-bottom-2 max-h-72 overflow-y-auto no-scrollbar"
+                className="absolute bottom-full left-0 mb-2 w-full bg-popover rounded-lg border border-border shadow-card p-1 z-50 animate-in fade-in slide-in-from-bottom-2 motion-reduce:animate-none max-h-72 overflow-y-auto no-scrollbar"
               >
                 {matches.map((c, i) => {
                   const argHint = c.takesArg ? '<topic>' : c.cmd === '/analyze' ? '[focus]' : '';
@@ -1945,7 +2049,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       role="option"
                       aria-selected={i === paletteIdx}
                       className={`flex items-center gap-2.5 px-2.5 py-1.5 cursor-pointer rounded-md transition-colors ${i === paletteIdx ? 'bg-accent' : 'hover:bg-accent/60'}`}
-                      onClick={() => { setInput(c.cmd + (c.takesArg ? ' ' : '')); setPaletteIdx(0); document.getElementById('chat-input')?.focus(); }}
+                      onMouseEnter={() => setPaletteIdx(i)}
+                      onClick={() => { setInput(c.cmd + (c.takesArg ? ' ' : '')); setPaletteIdx(0); setPaletteDismissed(false); document.getElementById('chat-input')?.focus(); }}
                     >
                       <div className="flex items-baseline gap-1.5 shrink-0 min-w-[128px]">
                         <span className="font-mono font-semibold text-sm text-foreground">{c.cmd}</span>
@@ -1982,6 +2087,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             onChange={e => {
               setInput(e.target.value);
               setPaletteIdx(0); // reset palette selection on any input change
+              setPaletteDismissed(false);
               // Auto-grow up to max-h; shrink back when cleared
               const el = e.currentTarget;
               el.style.height = 'auto';
@@ -2001,11 +2107,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
               // setting isComposing.
               if (isImeComposing(e)) return;
               // Slash palette keyboard navigation
-              if (input.startsWith('/') && !input.includes(' ')) {
+              if (input.startsWith('/') && !input.includes(' ') && !paletteDismissed) {
                 const matches = paletteEntries(input, customCommands);
                 if (matches.length > 0) {
                   if (e.key === 'ArrowDown') { e.preventDefault(); setPaletteIdx(i => (i + 1) % matches.length); return; }
                   if (e.key === 'ArrowUp') { e.preventDefault(); setPaletteIdx(i => (i - 1 + matches.length) % matches.length); return; }
+                  if (e.key === 'Tab') {
+                    e.preventDefault();
+                    const sel = matches[paletteIdx];
+                    if (sel) { setInput(sel.cmd + (sel.takesArg ? ' ' : '')); setPaletteIdx(0); }
+                    return;
+                  }
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     const sel = matches[paletteIdx];
@@ -2015,7 +2127,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     if (sel && !sel.takesArg) requestAnimationFrame(() => send());
                     return;
                   }
-                  if (e.key === 'Escape') { setInput(''); setPaletteIdx(0); return; }
+                  if (e.key === 'Escape') { e.preventDefault(); setPaletteDismissed(true); setPaletteIdx(0); return; }
                 }
               }
               // Cmd/Ctrl+Enter always sends — the escape hatch for sending a

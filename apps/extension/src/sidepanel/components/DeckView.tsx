@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { ArrowLeft, RotateCcw, Shuffle, Check, RefreshCw, ChevronLeft, ChevronRight, Lightbulb } from 'lucide-react';
+import { ArrowLeft, RotateCcw, Shuffle, Check, RefreshCw, ChevronLeft, ChevronRight, Lightbulb, CheckCircle2 } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { Flashcard } from '../types';
 
 // ─────────────────────────────────────────────
@@ -63,12 +64,18 @@ export const DeckView: React.FC<DeckViewProps> = ({ title, cards, onBack }) => {
     setShowHint(false);
   }, []);
 
-  // Keyboard: Space/Enter flip, ←/→ navigate, 1=Again 2=Got it.
+  // Keyboard: Space/Enter flip (when not on an interactive control), ←/→ navigate, 1=Again 2=Got it.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); setFlipped(f => !f); }
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+      const isControl = tag === 'BUTTON' || tag === 'A' || target?.getAttribute('role') === 'button';
+      if (e.key === ' ' || e.key === 'Enter') {
+        if (isControl) return; // let focused button/link activate natively
+        e.preventDefault();
+        setFlipped(f => !f);
+      }
       else if (e.key === 'ArrowRight') { e.preventDefault(); flipped ? advance(true) : step(1); }
       else if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); }
       else if (e.key === '1' && flipped) { e.preventDefault(); advance(false); }
@@ -82,12 +89,12 @@ export const DeckView: React.FC<DeckViewProps> = ({ title, cards, onBack }) => {
   const pct = cards.length ? Math.round((known.size / cards.length) * 100) : 0;
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col bg-background">
+    <div className="flex-1 min-h-0 flex flex-col bg-transparent">
       {/* Header */}
-      <div className="flex items-center gap-2 px-3 py-2 border-b border-border shrink-0">
+      <div className="flex items-center gap-2 px-3 py-2 border-b border-border bg-card shrink-0">
         <button
           type="button" onClick={onBack}
-          className="flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground rounded-lg px-2 py-1 hover:bg-accent transition-colors"
+          className="flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground rounded-lg px-2 py-1 hover:bg-accent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           title="Back to chat (Esc)"
         >
           <ArrowLeft size={14} /> Back
@@ -95,7 +102,7 @@ export const DeckView: React.FC<DeckViewProps> = ({ title, cards, onBack }) => {
         <div className="flex-1 min-w-0">
           <div className="text-sm font-semibold truncate" title={title}>{title}</div>
           <div className="h-1 mt-1 rounded-full bg-muted overflow-hidden">
-            <div className="h-full bg-primary transition-all" style={{ width: `${pct}%` }} />
+            <div className="h-full bg-primary transition-all motion-reduce:transition-none" style={{ width: `${pct}%` }} />
           </div>
         </div>
         <span className="text-[11px] text-muted-foreground tabular-nums shrink-0">{known.size}/{cards.length}</span>
@@ -105,23 +112,25 @@ export const DeckView: React.FC<DeckViewProps> = ({ title, cards, onBack }) => {
       <div className="flex-1 min-h-0 flex flex-col items-center justify-center p-4 gap-4">
         {done ? (
           <div className="text-center space-y-3">
-            <div className="text-4xl">🎉</div>
-            <div className="text-lg font-semibold">Deck complete</div>
+            <div className="inline-flex h-12 w-12 items-center justify-center rounded-full bg-emerald-600/15 text-emerald-700 dark:text-emerald-400">
+              <CheckCircle2 size={26} aria-hidden="true" />
+            </div>
+            <div className="font-display text-lg font-semibold">Deck complete</div>
             <div className="text-sm text-muted-foreground">You got through all {cards.length} cards.</div>
             <div className="flex gap-2 justify-center pt-2">
-              <button type="button" onClick={() => reset(false)} className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-full bg-primary text-primary-foreground">
+              <Button type="button" size="sm" onClick={() => reset(false)}>
                 <RotateCcw size={13} /> Study again
-              </button>
-              <button type="button" onClick={() => reset(true)} className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-full border border-border hover:bg-accent">
+              </Button>
+              <Button type="button" variant="outline" size="sm" onClick={() => reset(true)}>
                 <Shuffle size={13} /> Shuffle
-              </button>
+              </Button>
             </div>
           </div>
         ) : card && (
           <>
             <button
               type="button" onClick={() => setFlipped(f => !f)}
-              className="w-full max-w-md min-h-[220px] rounded-2xl border border-border bg-card shadow-card p-6 flex flex-col items-center justify-center text-center transition-transform active:scale-[0.99] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="w-full max-w-md min-h-[220px] rounded-2xl border border-border bg-card shadow-card p-6 flex flex-col items-center justify-center text-center transition-transform motion-reduce:transition-none active:scale-[0.99] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               aria-label={flipped ? 'Answer — click to see the question' : 'Question — click to reveal the answer'}
             >
               <span className="text-[10px] uppercase tracking-wide text-muted-foreground mb-2">{flipped ? 'Answer' : 'Question'}</span>
@@ -129,7 +138,10 @@ export const DeckView: React.FC<DeckViewProps> = ({ title, cards, onBack }) => {
                 {flipped ? card.back : card.front}
               </span>
               {!flipped && showHint && card.hint && (
-                <span className="mt-3 text-xs text-muted-foreground italic">💡 {card.hint}</span>
+                <span className="mt-3 inline-flex items-center gap-1.5 text-xs text-muted-foreground italic">
+                  <Lightbulb size={12} className="shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                  {card.hint}
+                </span>
               )}
             </button>
 
@@ -137,22 +149,33 @@ export const DeckView: React.FC<DeckViewProps> = ({ title, cards, onBack }) => {
             {!flipped ? (
               <div className="flex items-center gap-2">
                 {card.hint && !showHint && (
-                  <button type="button" onClick={() => setShowHint(true)} className="inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded-full border border-border text-muted-foreground hover:text-foreground hover:bg-accent">
+                  <Button type="button" variant="outline" size="sm" onClick={() => setShowHint(true)}>
                     <Lightbulb size={12} /> Hint
-                  </button>
+                  </Button>
                 )}
-                <button type="button" onClick={() => setFlipped(true)} className="text-[11px] font-medium px-3 py-1.5 rounded-full bg-primary text-primary-foreground">
+                <Button type="button" size="sm" onClick={() => setFlipped(true)}>
                   Show answer
-                </button>
+                </Button>
               </div>
             ) : (
               <div className="flex items-center gap-2">
-                <button type="button" onClick={() => advance(false)} className="inline-flex items-center gap-1.5 text-xs font-medium px-3.5 py-1.5 rounded-full border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => advance(false)}
+                  className="border-amber-600/50 text-amber-800 dark:text-amber-300 hover:bg-amber-500/15"
+                >
                   <RefreshCw size={13} /> Again
-                </button>
-                <button type="button" onClick={() => advance(true)} className="inline-flex items-center gap-1.5 text-xs font-medium px-3.5 py-1.5 rounded-full bg-emerald-600 text-white hover:bg-emerald-700">
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => advance(true)}
+                  className="bg-emerald-700 border-emerald-700 text-white hover:bg-emerald-800"
+                >
                   <Check size={13} /> Got it
-                </button>
+                </Button>
               </div>
             )}
           </>
@@ -161,12 +184,12 @@ export const DeckView: React.FC<DeckViewProps> = ({ title, cards, onBack }) => {
 
       {/* Footer nav */}
       {!done && (
-        <div className="flex items-center justify-between px-3 py-2 border-t border-border shrink-0">
-          <button type="button" onClick={() => step(-1)} disabled={queue.length < 2} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-30 px-2 py-1 rounded-lg hover:bg-accent">
+        <div className="flex items-center justify-between px-3 py-2 border-t border-border bg-card shrink-0">
+          <button type="button" onClick={() => step(-1)} disabled={queue.length < 2} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-30 px-2 py-1 rounded-lg hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
             <ChevronLeft size={14} /> Prev
           </button>
           <span className="text-[11px] text-muted-foreground tabular-nums">{queue.length} left</span>
-          <button type="button" onClick={() => step(1)} disabled={queue.length < 2} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-30 px-2 py-1 rounded-lg hover:bg-accent">
+          <button type="button" onClick={() => step(1)} disabled={queue.length < 2} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-30 px-2 py-1 rounded-lg hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
             Next <ChevronRight size={14} />
           </button>
         </div>
