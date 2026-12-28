@@ -1,4 +1,4 @@
-import { saveDocument, linkDocumentToProject, listDocuments, getChunkByAnchor } from '../lib/db';
+import { saveDocument, linkDocumentToProject, listDocuments, getChunkByAnchor, findExistingDocumentByUrl } from '../lib/db';
 import { verifyFaithfulness } from '../lib/faithfulness';
 import { checkFigures } from '../lib/figure-check';
 import { sendToOffscreen } from '../lib/offscreen-client';
@@ -23,6 +23,13 @@ import { openAlexWorkToPaper, parsePubMedArticles, parsePubMedIds } from '../lib
 import { semaphore } from '../lib/semaphore';
 import { crumb } from '../lib/crash-log';
 import { assertFetchOk, packBalancedChunks, sanitizeHostFilter } from '../lib/prompt-guard';
+import {
+  runSlidingWindow,
+  parseRetryAfterMs,
+  selectSearchCandidates,
+  computeRemainingSourceBudget,
+  type SearchCandidate,
+} from '../lib/research-perf';
 import {
   parseReflect, mergeOutlines, trimOutline, formatOutlineSkeleton, formatHandoff,
   selectBriefExcerpts, sectionQueriesFallback,
@@ -1189,79 +1196,105 @@ interface AgentOutcome {
 const yieldToEventLoop = () => new Promise<void>(r => setTimeout(r, 0));
 
 
-/** Scrape+index a list of URLs under an agent label. */
+/** Scrape+index a list of URLs under an agent label using a sliding-window pool. */
 async function scrapeUrlList(
   projectId: string,
   urls: Iterable<string>,
   onProgress: (s: string) => void,
   signal: AbortSignal | undefined,
-  label: AgentLabel
+  label: AgentLabel,
+  maxSources?: number
 ): Promise<AgentOutcome> {
-  // Per-STAGE source cap. Raised 12 → 20 now that HTML parsing runs in its OWN
-  // worker isolate (parse.worker.ts) — the ~40-90 MB/source DOM no longer grows the
-  // offscreen MAIN thread, which was the isolate that OOM-crashed the renderer. So a
-  // stage can index more sources without the main heap climbing. The mid-stage +
-  // stage-top heap guards still backstop: if the parse worker ever fails and falls
-  // back to inline main-thread parsing, they cut the stage / reload before the
-  // ceiling. 20 × 6 stages ≈ 120 web sources over a deep run, plus followed refs.
-  const cap = Math.min(20, activeLimits.totalSourcesCap);
-  const urlList = [...new Set(urls)].filter(u => !isJunkUrl(u)).slice(0, cap);
+  const stageCap = Math.min(20, activeLimits.totalSourcesCap, maxSources ?? 20);
+  if (stageCap <= 0) return { label, sources: [], docIds: [] };
+  const urlList = [...new Set(urls)].filter(u => !isJunkUrl(u)).slice(0, stageCap);
   const sources: SourceRecord[] = [];
   const docIds: string[] = [];
 
-  // Parallelize the scrape: fetch + cache all URLs in parallel, then index them
-  // sequentially (heap guard stays ordered). The network fetch is the bottleneck,
-  // so running up to 5 concurrent fetches cuts stage time by 3-4x without
-  // overwhelming the network or the renderer.
+  // Sliding-window pool (concurrency=5): fast URLs immediately start the next
+  // fetch instead of waiting behind one slow dead URL, while indexing remains
+  // serialized via indexingSem with a per-source heap guard.
   const CONCURRENT = 5;
-  for (let batch = 0; batch < urlList.length; batch += CONCURRENT) {
-    const chunk = urlList.slice(batch, batch + CONCURRENT);
-    if (signal?.aborted) throwIfAborted(signal);
+  let heapTripped = false;
+  let indexedCount = 0;
 
-    // Fetch this batch of URLs in parallel
-    const fetched = await Promise.all(chunk.map(async (url, idx) => {
+  await runSlidingWindow(
+    urlList,
+    CONCURRENT,
+    async (url, idx) => {
       if (signal?.aborted) throwIfAborted(signal);
-      const i = batch + idx + 1;
+      if (heapTripped) return;
+      const i = idx + 1;
       try {
         const cached = await getPage(url).catch(() => null);
+        let title: string | undefined;
+        let markdown: string | undefined;
+        let fromCache = false;
+
         if (cached) {
-          return { url, i, title: cached.title, markdown: cached.markdown, cached: true };
+          title = cached.title;
+          markdown = cached.markdown;
+          fromCache = true;
+        } else {
+          onProgress(`[${label}] Reading ${i}/${urlList.length}: ${url}`);
+          const scraped = await scrapeUrl(url, signal);
+          if (scraped?.markdown) {
+            title = scraped.title;
+            markdown = scraped.markdown;
+            await savePage({ url, title: scraped.title, markdown: scraped.markdown, label }).catch(() => {});
+          }
         }
-        onProgress(`[${label}] Reading ${i}/${urlList.length}: ${url}`);
-        const scraped = await scrapeUrl(url, signal);
-        if (scraped?.markdown) {
-          await savePage({ url, title: scraped.title, markdown: scraped.markdown, label }).catch(() => {});
-          return { url, i, title: scraped.title, markdown: scraped.markdown, cached: false };
+
+        if (signal?.aborted) throwIfAborted(signal);
+        if (heapTripped) return;
+
+        if (markdown) {
+          const docId = await indexResearchDoc(projectId, title || url, url, markdown, label);
+          docIds.push(docId);
+          sources.push({ url, title: title || url, label, docId, tier: sourceTier(url) });
+          indexedCount++;
+          onProgress(`[${label}] ✓ Captured "${title || url}"${fromCache ? ' (cached)' : ''}`);
+          const heapMB = await getOffscreenHeap();
+          if (heapMB !== undefined && heapMB >= 2100 && !heapTripped) {
+            heapTripped = true;
+            crumb('research', 'stage cut short — heap high', { heapMB, got: indexedCount, of: urlList.length });
+            onProgress(`[${label}] Memory high (${heapMB} MB) — ending this stage early with ${indexedCount} source(s)`);
+          }
+          await yieldToEventLoop();
+        } else {
+          onProgress(`[${label}] ✗ Failed: ${url}`);
         }
-        return { url, i, title: undefined, markdown: undefined, cached: false };
-      } catch {
-        return { url, i, title: undefined, markdown: undefined, cached: false };
+      } catch (err: any) {
+        if (signal?.aborted || err?.name === 'AbortError') throw err;
+        onProgress(`[${label}] ✗ Failed: ${url}`);
       }
-    }));
+    },
+    { signal, shouldStop: () => heapTripped }
+  );
 
-    // Index sequentially with heap check between batches
-    for (const f of fetched) {
-      if (signal?.aborted) throwIfAborted(signal);
-      if (f.markdown) {
-        const docId = await indexResearchDoc(projectId, f.title || f.url, f.url, f.markdown, label);
-        docIds.push(docId);
-        sources.push({ url: f.url, title: f.title || f.url, label, docId, tier: sourceTier(f.url) });
-        onProgress(`[${label}] ✓ Captured "${f.title}"${f.cached ? ' (cached)' : ''}`);
-      } else {
-        onProgress(`[${label}] ✗ Failed: ${f.url}`);
-      }
-    }
-
-    // Heap guard after each batch — same threshold as before
-    const heapMB = await getOffscreenHeap();
-    if (heapMB !== undefined && heapMB >= 2100) {
-      crumb('research', 'stage cut short — heap high', { heapMB, got: sources.length, of: urlList.length });
-      onProgress(`[${label}] Memory high (${heapMB} MB) — ending this stage early with ${sources.length} source(s)`);
-      break;
-    }
-    await yieldToEventLoop();
-  }
   return { label, sources, docIds };
+}
+
+/** Pre-rank search candidates by title+snippet relevance before scraping. */
+async function rankWebCandidates(topic: string, candidates: SearchCandidate[]): Promise<string[]> {
+  const usable = candidates.filter(c => !isJunkUrl(c.url));
+  if (usable.length <= 20) return usable.map(c => c.url);
+  const withMeta = usable.filter(c => (c.title.length + c.snippet.length) > 15);
+  if (withMeta.length < 10) return usable.map(c => c.url);
+  try {
+    const res: any = await sendToOffscreen({
+      action: 'OFFSCREEN_RERANK',
+      query: topic,
+      passages: usable.map(c => `${c.title}\n${c.snippet}`.trim() || c.url),
+    }, 20_000);
+    if (res?.ok && Array.isArray(res.scores) && res.scores.length === usable.length) {
+      return usable
+        .map((c, idx) => ({ url: c.url, score: Number(res.scores[idx] ?? -99) }))
+        .sort((a, b) => b.score - a.score)
+        .map(x => x.url);
+    }
+  } catch { /* fall back to provider order */ }
+  return usable.map(c => c.url);
 }
 
 /** One search+fetch cycle over the open web. */
@@ -1270,25 +1303,28 @@ async function runWebAgent(
   queries: string[],
   onProgress: (s: string) => void,
   signal: AbortSignal | undefined,
-  label: AgentLabel
+  label: AgentLabel,
+  maxSources?: number,
+  topicForRanking?: string
 ): Promise<AgentOutcome> {
-  const allUrls = new Set<string>();
+  const rawHits: Array<{ url: string; title?: string; snippet?: string }> = [];
   // Parallelize query searches — each is an independent network call.
   // Keep small stagger (250ms) to avoid triggering rate limits.
   await Promise.all(queries.map((q, i) =>
     (async () => {
       if (signal?.aborted) throwIfAborted(signal);
       onProgress(`[${label}] Searching: "${q}"`);
-      // Stagger starts slightly to avoid burst-blocking
       if (i > 0) await new Promise(r => setTimeout(r, i * 250));
       const found = await performWebSearch(q, signal);
-      found.forEach(h => allUrls.add(h.url));
+      rawHits.push(...found);
       onProgress(`[${label}] → ${found.length} result(s) for "${q}"`);
       return found;
     })()
   ));
-  if (allUrls.size === 0) onProgress(`[${label}] Search returned no results (engine may be blocking)`);
-  return scrapeUrlList(projectId, allUrls, onProgress, signal, label);
+  const candidates = selectSearchCandidates(rawHits, 80);
+  if (candidates.length === 0) onProgress(`[${label}] Search returned no results (engine may be blocking)`);
+  const rankedUrls = await rankWebCandidates(topicForRanking || queries[0] || '', candidates);
+  return scrapeUrlList(projectId, rankedUrls, onProgress, signal, label, maxSources);
 }
 
 /** News agent: Google News RSS (keyless, no scraping of search pages). */
@@ -1333,15 +1369,24 @@ function apiSignal(signal?: AbortSignal): AbortSignal {
  */
 async function s2Fetch(url: string, signal?: AbortSignal): Promise<any> {
   const headers: Record<string, string> = { 'Accept': 'application/json' };
+  let hasApiKey = false;
   try {
     const s = await chrome.storage.local.get(['s2ApiKey']);
-    if (s.s2ApiKey) headers['x-api-key'] = s.s2ApiKey;
+    if (s.s2ApiKey) {
+      headers['x-api-key'] = s.s2ApiKey;
+      hasApiKey = true;
+    }
   } catch { /* storage unavailable in tests */ }
 
-  const delays = [0, 2000, 8000];
+  // With an authenticated API key skip the long keyless sleep ladder (just 1 quick retry).
+  const delays = hasApiKey ? [0, 1000] : [0, 2000, 8000];
   let response: Response | null = null;
   for (let attempt = 0; attempt < delays.length; attempt++) {
-    if (delays[attempt] > 0) await new Promise(r => setTimeout(r, delays[attempt]));
+    if (attempt > 0) {
+      const retryHeaderMs = parseRetryAfterMs(response?.headers?.get('retry-after'), 12_000);
+      const waitMs = retryHeaderMs !== null ? retryHeaderMs : delays[attempt];
+      if (waitMs > 0) await new Promise(r => setTimeout(r, waitMs));
+    }
     if (signal?.aborted) throwIfAborted(signal);
     response = await fetch(url, { signal: apiSignal(signal), headers });
     if (response.status !== 429) break;
@@ -1610,6 +1655,11 @@ async function fetchArxivFullText(
   signal?: AbortSignal,
   llmChatFn?: LlmChatFn
 ): Promise<string | null> {
+  const absUrl = `https://arxiv.org/abs/${arxivId}`;
+  const cached = await getPage(absUrl).catch(() => null);
+  if (cached?.markdown && cached.markdown.includes('## Full Paper')) {
+    return cached.markdown;
+  }
   const pdfUrl = `https://arxiv.org/pdf/${arxivId}`;
   try {
     if (signal?.aborted) throwIfAborted(signal);
@@ -1648,6 +1698,8 @@ async function runAcademicAgent(
      *  run (stage 1 already restored it; restoring again would re-count old
      *  papers as this stage's new docs). Default true. */
     restoreCache?: boolean;
+    /** Max additional papers this invocation may index (run-scoped budget). */
+    maxSources?: number;
   }
 ): Promise<AgentOutcome> {
   const papers: AcademicPaper[] = [];
@@ -1706,56 +1758,42 @@ async function runAcademicAgent(
   } catch { /* cache is best-effort */ }
 
   const searchQueries = (opts?.queries?.length ? opts.queries : [topic]).slice(0, 3);
-  for (const q of searchQueries) {
-    const qLabel = searchQueries.length > 1 ? `: "${q.slice(0, 70)}"` : '…';
-    if (signal?.aborted) throwIfAborted(signal);
-    onProgress(`[ACADEMIC] Searching Semantic Scholar${qLabel}`);
-    try {
-      papers.push(...await searchSemanticScholar(q, signal));
-    } catch (e: any) {
-      onProgress(`[ACADEMIC] Semantic Scholar unavailable (${e.message}) — continuing`);
-    }
-
-    if (signal?.aborted) throwIfAborted(signal);
-    onProgress(`[ACADEMIC] Searching HuggingFace papers${qLabel}`);
-    try {
-      papers.push(...await searchHuggingFacePapers(q, signal));
-    } catch (e: any) {
-      onProgress(`[ACADEMIC] HuggingFace papers unavailable (${e.message}) — continuing`);
-    }
-
-    if (activeLimits.crossrefRows > 0) {
-      if (signal?.aborted) throwIfAborted(signal);
-      onProgress(`[ACADEMIC] Searching CrossRef${qLabel}`);
-      try {
-        papers.push(...await searchCrossRef(q, activeLimits.crossrefRows, signal));
-      } catch (e: any) {
-        onProgress(`[ACADEMIC] CrossRef unavailable (${e.message}) — continuing`);
+  // Parallelize provider queries per search string (with 250ms stagger across
+  // queries to protect Semantic Scholar's keyless pool) instead of 15 serial waits.
+  await Promise.allSettled(
+    searchQueries.map(async (q, qIdx) => {
+      if (qIdx > 0) await new Promise(r => setTimeout(r, qIdx * 250));
+      if (signal?.aborted) return;
+      const qLabel = searchQueries.length > 1 ? `: "${q.slice(0, 70)}"` : '…';
+      onProgress(`[ACADEMIC] Querying academic indexes${qLabel}`);
+      const tasks: Array<Promise<void>> = [
+        searchSemanticScholar(q, signal)
+          .then(res => { papers.push(...res); })
+          .catch((e: any) => onProgress(`[ACADEMIC] Semantic Scholar unavailable (${e.message}) — continuing`)),
+        searchHuggingFacePapers(q, signal)
+          .then(res => { papers.push(...res); })
+          .catch((e: any) => onProgress(`[ACADEMIC] HuggingFace papers unavailable (${e.message}) — continuing`)),
+        searchOpenAlex(q, Math.max(activeLimits.crossrefRows, 6), signal)
+          .then(res => { papers.push(...res); })
+          .catch((e: any) => onProgress(`[ACADEMIC] OpenAlex unavailable (${e.message}) — continuing`)),
+        searchPubMed(q, Math.max(activeLimits.crossrefRows, 8), signal)
+          .then(pm => {
+            if (pm.length) onProgress(`[ACADEMIC] PubMed: ${pm.length} biomedical result(s)`);
+            papers.push(...pm);
+          })
+          .catch((e: any) => onProgress(`[ACADEMIC] PubMed unavailable (${e.message}) — continuing`)),
+      ];
+      if (activeLimits.crossrefRows > 0) {
+        tasks.push(
+          searchCrossRef(q, activeLimits.crossrefRows, signal)
+            .then(res => { papers.push(...res); })
+            .catch((e: any) => onProgress(`[ACADEMIC] CrossRef unavailable (${e.message}) — continuing`))
+        );
       }
-    }
-
-    // OpenAlex — broadest coverage, always on with a small budget even in quick
-    // mode; deeper modes get the fuller CrossRef budget.
-    if (signal?.aborted) throwIfAborted(signal);
-    onProgress(`[ACADEMIC] Searching OpenAlex${qLabel}`);
-    try {
-      papers.push(...await searchOpenAlex(q, Math.max(activeLimits.crossrefRows, 6), signal));
-    } catch (e: any) {
-      onProgress(`[ACADEMIC] OpenAlex unavailable (${e.message}) — continuing`);
-    }
-
-    // PubMed — biomedical only, and naturally returns nothing for other topics,
-    // so it is safe to always try; costs one cheap esearch on a miss.
-    if (signal?.aborted) throwIfAborted(signal);
-    onProgress(`[ACADEMIC] Searching PubMed${qLabel}`);
-    try {
-      const pm = await searchPubMed(q, Math.max(activeLimits.crossrefRows, 8), signal);
-      if (pm.length) onProgress(`[ACADEMIC] PubMed: ${pm.length} biomedical result(s)`);
-      papers.push(...pm);
-    } catch (e: any) {
-      onProgress(`[ACADEMIC] PubMed unavailable (${e.message}) — continuing`);
-    }
-  }
+      await Promise.allSettled(tasks);
+    })
+  );
+  if (signal?.aborted) throwIfAborted(signal);
 
   const sources: SourceRecord[] = [...cachedSources];
   const docIds: string[] = [...cachedDocIds];
@@ -1778,8 +1816,10 @@ async function runAcademicAgent(
   // keeping a fair share (half) for academic to leave room for web/news.
   const academicCap = Math.min(
     activeLimits.s2Limit + activeLimits.hfLimit,
-    Math.floor(activeLimits.totalSourcesCap / 2)
+    Math.floor(activeLimits.totalSourcesCap / 2),
+    opts?.maxSources ?? activeLimits.totalSourcesCap
   );
+  if (academicCap <= 0) return { label: 'ACADEMIC', sources, docIds };
   // Always drop retracted/withdrawn papers (quality guard, any mode).
   const retracted = deduped.filter(p => isRetractedTitle(p.title));
   if (retracted.length > 0) {
@@ -1829,6 +1869,21 @@ async function runAcademicAgent(
     let md = `${headerLine}\n\n${abstractSection}`;
 
     const arxivId = extractArxivId(p.url);
+    const sourceUrl = arxivId ? `https://arxiv.org/abs/${arxivId}` : (p.url || '');
+
+    // Pre-PDF dedup: if this paper is already indexed in the library, reuse it
+    // instead of downloading and parsing a multi-MB PDF again.
+    if (sourceUrl) {
+      const existingDoc = await findExistingDocumentByUrl(sourceUrl).catch(() => undefined);
+      if (existingDoc) {
+        await linkDocumentToProject(projectId, existingDoc.id).catch(() => {});
+        docIds.push(existingDoc.id);
+        sources.push({ url: sourceUrl, title: existingDoc.title || p.title, label: 'ACADEMIC', docId: existingDoc.id, tier: sourceTier(sourceUrl, p.citations), citations: p.citations });
+        onProgress(`[ACADEMIC] ✓ Reused indexed paper: "${p.title.slice(0, 60)}"`);
+        continue;
+      }
+    }
+
     if (arxivId && activeAcademicDepth === 'full') {
       onProgress(`[ACADEMIC] Fetching full text: "${p.title.slice(0, 60)}"`);
       const fullText = await fetchArxivFullText(arxivId, signal, llmChatFn);
@@ -1865,8 +1920,6 @@ async function runAcademicAgent(
       }
     }
 
-    // Use arXiv abs URL as canonical source when available
-    const sourceUrl = arxivId ? `https://arxiv.org/abs/${arxivId}` : (p.url || '');
     const bibtex = generateBibtex({ title: p.title, authors: p.authors, year: p.year, doi: p.doi, venue: p.venue, url: sourceUrl || undefined });
     const paperDocId = await indexResearchDoc(projectId, p.title, sourceUrl, md, 'ACADEMIC', bibtex);
     docIds.push(paperDocId);
@@ -2321,40 +2374,53 @@ async function followReferences(
 
   onProgress(`[REFS] Following ${chosen.length} reference(s) from sources (${citations.length} arXiv/DOI, ${scoredWeb.length} web)`);
 
-  // Parallel fetch refs with bounded concurrency — the sequential loop was
-  // too slow for large reference sets (each URL scrape takes ~10-20s).
+  // Parallel fetch refs with bounded concurrency, page cache reuse, and heap guard.
   const CONCURRENCY = 4;
   const results: Array<{ docId?: string; source?: SourceRecord; ref: HarvestedRef; ok: boolean }> = [];
-  let idx = 0;
-  const worker = async (): Promise<void> => {
-    while (idx < chosen.length) {
-      const ref = chosen[idx++];
+  let heapTripped = false;
+  await runSlidingWindow(
+    chosen,
+    CONCURRENCY,
+    async (ref) => {
       if (signal?.aborted) throwIfAborted(signal);
+      if (heapTripped) return;
       try {
         const arxivId = extractArxivId(ref.url);
         if (arxivId) {
+          const url = `https://arxiv.org/abs/${arxivId}`;
           const fullText = await fetchArxivFullText(arxivId, signal);
           if (fullText) {
-            const url = `https://arxiv.org/abs/${arxivId}`;
+            await savePage({ url, title: `arXiv:${arxivId}`, markdown: fullText, label: 'ACADEMIC' }).catch(() => {});
             const refDocId = await indexResearchDoc(projectId, `arXiv:${arxivId}`, url, fullText, 'ACADEMIC');
             results.push({ docId: refDocId, source: { url, title: `arXiv:${arxivId}`, label: 'ACADEMIC', docId: refDocId, tier: 'high' }, ref, ok: true });
-            continue;
+            const heapMB = await getOffscreenHeap();
+            if (heapMB !== undefined && heapMB >= 2100) heapTripped = true;
+            await yieldToEventLoop();
+            return;
           }
         }
-        const scraped = await scrapeUrl(ref.url, signal);
+        const cached = await getPage(ref.url).catch(() => null);
+        const scraped = cached
+          ? { title: cached.title, markdown: cached.markdown }
+          : await scrapeUrl(ref.url, signal);
         if (scraped?.markdown) {
+          if (!cached) {
+            await savePage({ url: ref.url, title: scraped.title || ref.url, markdown: scraped.markdown, label: outcomeLabel }).catch(() => {});
+          }
           const refDocId = await indexResearchDoc(projectId, scraped.title || ref.url, ref.url, scraped.markdown, outcomeLabel);
           results.push({ docId: refDocId, source: { url: ref.url, title: scraped.title || ref.url, label: outcomeLabel, docId: refDocId, tier: sourceTier(ref.url) }, ref, ok: true });
+          const heapMB = await getOffscreenHeap();
+          if (heapMB !== undefined && heapMB >= 2100) heapTripped = true;
+          await yieldToEventLoop();
         } else {
           results.push({ ref, ok: false });
         }
       } catch {
         results.push({ ref, ok: false });
       }
-    }
-  };
-  const workers = Array.from({ length: Math.min(CONCURRENCY, chosen.length) }, () => worker());
-  await Promise.allSettled(workers);
+    },
+    { signal, shouldStop: () => heapTripped }
+  );
 
   for (const r of results) {
     if (r.ok && r.docId) {
@@ -3379,7 +3445,9 @@ async function synthesizeSectionedPaper(
     // interaction-mode table appeared in two sections, and in the second the
     // engagement column had been written into the usability column. So a
     // table-bearing chunk is allowed exactly once.
-    const chunks = (await searchSessionChunks(projectId, query, 12, allDocIds, { qualityBoost, hyde: true, llmChatFn }).catch(() => []))
+    // Per-section HyDE dropped (§3.2): `heading + keyTerms` is already a dense
+    // lexical + vector query; removing 4-10 serial HyDE calls cuts synthesis wall time.
+    const chunks = (await searchSessionChunks(projectId, query, 12, allDocIds, { qualityBoost }).catch(() => []))
       .filter(c => (chunkUse.get(c.anchorId) ?? 0) < (/^\s*\|.*\|/m.test(c.text || '') ? 1 : 2));
     chunks.forEach(c => chunkUse.set(c.anchorId, (chunkUse.get(c.anchorId) ?? 0) + 1));
     const evidence = buildAnchoredContext(chunks, titles).trim();
@@ -3664,22 +3732,28 @@ async function runDeeperResearch(
     // Agent routing is pure (planStageAgents): auto = web every stage +
     // academic/news/MCP on stage 1; academic mode = the academic agent every
     // stage, steered by the reflect queries, with everything else off.
+    const stageStartedAt = Date.now();
+    const remainingRunBudget = computeRemainingSourceBudget(
+      activeLimits.totalSourcesCap,
+      gatheredDocIds.size,
+      activeLimits.totalSourcesCap
+    );
     const agentPlan = planStageAgents(stage, activeSourceMode, isAcademicQuery(topic));
     const stageJobs: Promise<AgentOutcome>[] = [];
-    if (agentPlan.web) stageJobs.push(runWebAgent(projectId, stageQueries, onProgress, signal, 'WEB'));
-    if (agentPlan.mcp) stageJobs.push(runMcpAgent(projectId, topic, onProgress, signal));
-    if (agentPlan.news) stageJobs.push(runNewsAgent(projectId, topic, onProgress, signal));
-    if (agentPlan.academic) {
-      // Auto mode keeps the classic single topic query (stage 1 only).
-      // Academic mode fans out: stage 1 anchors on the topic + first queries,
-      // later stages chase whatever the reflect step says the outline needs.
+    if (agentPlan.web && remainingRunBudget > 0) {
+      stageJobs.push(runWebAgent(projectId, stageQueries, onProgress, signal, 'WEB', Math.min(20, remainingRunBudget), topic));
+    }
+    if (agentPlan.mcp && remainingRunBudget > 0) stageJobs.push(runMcpAgent(projectId, topic, onProgress, signal));
+    if (agentPlan.news && remainingRunBudget > 0) stageJobs.push(runNewsAgent(projectId, topic, onProgress, signal));
+    if (agentPlan.academic && remainingRunBudget > 0) {
       stageJobs.push(runAcademicAgent(projectId, topic, onProgress, signal, llmChatFn,
         activeSourceMode === 'academic'
           ? {
               queries: stage === 1 ? [topic, ...stageQueries] : stageQueries,
-              restoreCache: stage === 1
+              restoreCache: stage === 1,
+              maxSources: remainingRunBudget,
             }
-          : undefined
+          : { maxSources: remainingRunBudget }
       ));
     } else if (stage === 1 && activeSourceMode === 'auto') {
       // Academic papers only for genuinely scholarly topics — on practical or
@@ -3693,6 +3767,7 @@ async function runDeeperResearch(
       onProgress,
       30_000
     );
+    crumb('stage-timing', 'gather done', { stage, gatherMs: Date.now() - stageStartedAt, remainingRunBudget });
     if (signal?.aborted) throwIfAborted(signal);
 
     const stageDocIds: string[] = [];   // NEW docs from THIS stage only

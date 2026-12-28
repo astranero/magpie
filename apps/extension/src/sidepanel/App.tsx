@@ -22,11 +22,11 @@ const sanitizeSegment = (name: string): string =>
     .slice(0, 100);
 import { FileText } from 'lucide-react';
 import { LocalDocument, Project, Chat, ChatMessage, ResearchPlan, ResolvedCitation, TabInfo, View, Flashcard } from './types';
-import { LinkPreview, LinkPreviewState } from './components/LinkPreview';
+import type { LinkPreviewState } from './components/LinkPreview';
 import { Header } from './components/layout/Header';
 import { Navbar } from './components/layout/Navbar';
 import { Button } from '@/components/ui/button';
-import { DriveImportDialog, DriveFile } from '@/sidepanel/components/DriveImportDialog';
+import type { DriveFile } from '@/sidepanel/components/DriveImportDialog';
 
 // Lazy-load view components — they're heavy (markdown renderer, KaTeX, icons)
 // and only one view is visible at a time. Code-splitting shaves ~600 KB from
@@ -63,6 +63,8 @@ function reloadableImport<T>(factory: () => Promise<T>): Promise<T> {
 }
 
 const LoreView = lazy(() => reloadableImport(() => import('./components/LoreView').then(m => ({ default: m.LoreView }))));
+const LinkPreview = lazy(() => reloadableImport(() => import('./components/LinkPreview').then(m => ({ default: m.LinkPreview }))));
+const DriveImportDialog = lazy(() => reloadableImport(() => import('./components/DriveImportDialog').then(m => ({ default: m.DriveImportDialog }))));
 const ChatView = lazy(() => reloadableImport(() => import('./components/ChatView').then(m => ({ default: m.ChatView }))));
 const SettingsView = lazy(() => reloadableImport(() => import('./components/SettingsView').then(m => ({ default: m.SettingsView }))));
 const DocumentView = lazy(() => reloadableImport(() => import('./components/DocumentView').then(m => ({ default: m.DocumentView }))));
@@ -3017,22 +3019,26 @@ onOpenDocument={(docId, anchorId) => openDocById(docId, anchorId, 'chat')}
 
       {/* ── Pick what to import from Drive ── */}
       {driveFiles && (
-        <DriveImportDialog
-          files={driveFiles}
-          onCancel={() => setDriveFiles(null)}
-          onImport={runDriveImport}
-        />
+        <Suspense fallback={null}>
+          <DriveImportDialog
+            files={driveFiles}
+            onCancel={() => setDriveFiles(null)}
+            onImport={runDriveImport}
+          />
+        </Suspense>
       )}
 
       {/* ── Link preview overlay — follow links without leaving the panel ── */}
       {linkPreview && (
-        <LinkPreview
-          preview={linkPreview}
-          onClose={() => setLinkPreview(null)}
-          onCapture={captureLinkPreview}
-          onFollow={openLinkPreview}
+        <Suspense fallback={null}>
+          <LinkPreview
+            preview={linkPreview}
+            onClose={() => setLinkPreview(null)}
+            onCapture={captureLinkPreview}
+            onFollow={openLinkPreview}
           />
-          )}
+        </Suspense>
+      )}
 
       {/* ── Bottom Navigation Bar ── */}
       <Navbar

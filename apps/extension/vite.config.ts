@@ -1,42 +1,11 @@
-import { defineConfig, Plugin } from 'vite';
+import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { resolve } from 'path';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
 
-/**
- * Patch the Vite modulepreload polyfill in the service worker bundle.
- * The polyfill references `document` and `window` which don't exist
- * in service workers, causing "window is not defined" crashes.
- */
-function patchServiceWorkerPolyfill(): Plugin {
-  return {
-    name: 'patch-sw-polyfill',
-    renderChunk(code, chunk) {
-      if (chunk.fileName === 'background.js') {
-        // Replace `window.dispatchEvent(...)` with `self.dispatchEvent(...)`
-        code = code.replace(/\bwindow\.dispatchEvent\b/g, 'self.dispatchEvent');
-        // Guard `document` references in the polyfill (they're in an IIFE that
-        // checks `typeof document` first, but the outer const still evaluates)
-        code = code.replace(
-          /typeof document<"u"&&document\.createElement\("link"\)\.relList/g,
-          'typeof document!="undefined"&&document.createElement("link").relList'
-        );
-        return { code, map: null };
-      }
-      return null;
-    }
-  };
-}
-
 // Main build: HTML entries (sidepanel, offscreen) + module service worker.
-// Content scripts (content.js, inject.js) are built by vite.content.config.ts
-// as self-contained IIFE bundles, because content scripts cannot use ES module
-// imports — sharing chunks with these entries would break them.
-// Build stamp. "Did my change take effect?" was unanswerable from inside the
-// running extension: an unpacked build looks identical whether Chrome picked up
-// the new files or is still running the previous service worker. Baking the
-// build time in makes it checkable in one glance instead of inferred from
-// behaviour.
+// Content scripts (content.js, inject.js, net-observer.js) are built by
+// vite.content.config.ts as self-contained bundles.
 const BUILD_STAMP = new Date().toISOString().replace('T', ' ').slice(0, 19) + 'Z';
 
 export default defineConfig({
@@ -45,27 +14,32 @@ export default defineConfig({
   },
   plugins: [
     react(),
-    patchServiceWorkerPolyfill(),
     viteStaticCopy({
       targets: [
         {
           src: 'src/manifest.json',
-          dest: '.'
+          dest: '.',
         },
         {
           src: 'src/icons/**/*',
-          dest: 'icons'
+          dest: 'icons',
+        },
+        // Copy only the WASM/MJS runtime variants actually used by WASM inference
+        // (excludes unused ~39 MB .jsep WebGPU and .jspi experimental builds).
+        {
+          src: '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.{mjs,wasm}',
+          dest: 'transformers',
         },
         {
-          src: '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded*',
-          dest: 'transformers'
-        }
-      ]
-    })
+          src: '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.asyncify.{mjs,wasm}',
+          dest: 'transformers',
+        },
+      ],
+    }),
   ],
   resolve: {
     alias: {
-      "@": resolve(__dirname, "./src"),
+      '@': resolve(__dirname, './src'),
     },
   },
   build: {
@@ -74,7 +48,7 @@ export default defineConfig({
       input: {
         sidepanel: resolve(__dirname, 'sidepanel.html'),
         offscreen: resolve(__dirname, 'offscreen.html'),
-        background: resolve(__dirname, 'src/background/service-worker.ts')
+        background: resolve(__dirname, 'src/background/service-worker.ts'),
       },
       output: {
         entryFileNames: (chunkInfo) => {
@@ -84,8 +58,26 @@ export default defineConfig({
           return 'assets/[name]-[hash].js';
         },
         chunkFileNames: 'assets/[name]-[hash].js',
-        assetFileNames: 'assets/[name]-[hash].[ext]'
-      }
-    }
-  }
+        assetFileNames: 'assets/[name]-[hash].[ext]',
+        manualChunks(id) {
+          if (id.includes('node_modules/katex') || id.includes('node_modules/rehype-katex')) {
+            return 'vendor-katex';
+          }
+          if (
+            id.includes('node_modules/react-markdown') ||
+            id.includes('node_modules/remark-') ||
+            id.includes('node_modules/rehype-') ||
+            id.includes('node_modules/unified') ||
+            id.includes('node_modules/mdast-') ||
+            id.includes('node_modules/micromark')
+          ) {
+            return 'vendor-markdown';
+          }
+          if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) {
+            return 'vendor-react';
+          }
+        },
+      },
+    },
+  },
 });
