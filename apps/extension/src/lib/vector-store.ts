@@ -123,12 +123,10 @@ export async function ensureProjectIndexed(
   priorityDocIds?: string[],
   requiredDocIds?: string[]
 ): Promise<void> {
-  // If already rehydrating this session, wait for it to finish
-  const existing = rehydrating.get(projectId);
-  if (existing) {
-    await existing;
-    // If the caller requested specific docs that weren't covered by the earlier
-    // rehydration pass (e.g. research sources), run a quick targeted pass.
+  // Drain any in-flight rehydration in a loop so multiple concurrent waiters
+  // cannot all wake in the same turn and launch overlapping rehydrations.
+  while (rehydrating.has(projectId)) {
+    await rehydrating.get(projectId);
     const indexed = getIndexedSet(projectId);
     const needed = [...(priorityDocIds || []), ...(requiredDocIds || [])].filter(id => !indexed.has(id));
     if (needed.length === 0) return;
@@ -163,9 +161,11 @@ async function _ensureProjectIndexedInner(
 
   const rawChunks = await getChunksForDocs(missing);
 
-  // Group chunks by docId so we can interleave them round-robin across documents
+  // Re-filter synchronously AFTER async IDB reads so any doc inserted concurrently
+  // via addChunksToVectorStore is never double-inserted into Orama.
   const chunksByDoc = new Map<string, Chunk[]>();
   for (const c of rawChunks) {
+    if (c.docId && indexed.has(c.docId)) continue;
     let list = chunksByDoc.get(c.docId);
     if (!list) {
       list = [];
@@ -197,21 +197,21 @@ async function _ensureProjectIndexedInner(
     }
   }
 
-  // Reserve capacity atomically BEFORE awaiting async insertChunks so concurrent
-  // writers cannot double-allocate past maxChunks.
+  // Reserve capacity AND mark docIds synchronously BEFORE awaiting insertChunks
+  // so concurrent addChunksToVectorStore calls cannot duplicate Orama chunk IDs.
   const cur = sessionChunkCount.get(projectId) ?? 0;
   const toInsert = orderedChunks.slice(0, Math.max(0, maxChunks - cur));
   if (toInsert.length === 0) return;
+  const claimedDocs = new Set(toInsert.map(c => c.docId).filter(Boolean));
+  claimedDocs.forEach(docId => indexed.add(docId));
   sessionChunkCount.set(projectId, cur + toInsert.length);
   try {
     await insertChunks(db, toInsert);
   } catch (err) {
+    claimedDocs.forEach(docId => indexed.delete(docId));
     sessionChunkCount.set(projectId, Math.max(0, (sessionChunkCount.get(projectId) ?? 0) - toInsert.length));
     throw err;
   }
-
-  const insertedDocs = new Set(toInsert.map(c => c.docId));
-  missing.forEach(docId => { if (insertedDocs.has(docId)) indexed.add(docId); });
 }
 
 /**

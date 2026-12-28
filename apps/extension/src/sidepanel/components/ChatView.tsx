@@ -1037,8 +1037,8 @@ const CopyButton: React.FC<{ text: string }> = ({ text }) => {
     >
       {copied ? (
         <>
-          <Check size={10} className="text-emerald-500" />
-          <span className="text-emerald-500 font-medium">Copied</span>
+          <Check size={10} className="text-emerald-700 dark:text-emerald-400" />
+          <span className="text-emerald-700 dark:text-emerald-400 font-medium">Copied</span>
         </>
       ) : (
         <>
@@ -1235,9 +1235,9 @@ const QuizCard: React.FC<{
   };
 
   const verdictTone = (v?: string) =>
-    v === 'correct' ? 'text-emerald-600 dark:text-emerald-400'
+    v === 'correct' ? 'text-emerald-700 dark:text-emerald-400'
       : v === 'incorrect' ? 'text-red-600 dark:text-red-400'
-        : 'text-amber-600 dark:text-amber-400';
+        : 'text-amber-700 dark:text-amber-300';
 
   return (
     <div className="mt-3 rounded-xl border border-border bg-card/60 p-3">
@@ -1396,8 +1396,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   // Re-running while a turn is in flight would race two streams into the same
   // chat, so both controls are inert until the current one settles.
   const busy = !!generating[activeChatId];
-  // Two-step clear confirmation
+  // Two-step clear confirmation with ref-tracked timer cleanup
   const [confirmClear, setConfirmClear] = useState(false);
+  const clearTimerRef = useRef<number | null>(null);
   const { t } = useTranslation();
   // Slash-command palette keyboard navigation + non-destructive Escape dismiss
   const [paletteIdx, setPaletteIdx] = useState(0);
@@ -1405,6 +1406,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   // Smart auto-scroll: stay pinned while near the bottom, pause when user scrolls up
   const isNearBottomRef = useRef(true);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const lastUserMsgIdRef = useRef<string | null>(null);
   // Collapsible reasoning trace kept accessible after answer tokens start arriving
   const [showPostReasoning, setShowPostReasoning] = useState(false);
 
@@ -1467,7 +1469,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   useEffect(() => {
     if (restoredScroll.current) { restoredScroll.current = false; return; }
-    // Respect user reading position: only auto-scroll when pinned near the bottom.
+    // When the user sends a new message, always re-engage bottom pin so the
+    // newly sent prompt + reply are immediately visible even if scrolled up.
+    const latestUser = [...messages].reverse().find(m => m.role === 'user');
+    const sentNewUserMsg = !!latestUser && latestUser.id !== lastUserMsgIdRef.current;
+    if (latestUser) lastUserMsgIdRef.current = latestUser.id;
+    if (sentNewUserMsg) {
+      isNearBottomRef.current = true;
+      setShowJumpToBottom(false);
+    }
     if (!isNearBottomRef.current) return;
     const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     const behavior: ScrollBehavior = reduced || generating[activeChatId] || researching[activeProjectId] ? 'auto' : 'smooth';
@@ -1480,19 +1490,33 @@ export const ChatView: React.FC<ChatViewProps> = ({
     document.getElementById(`cmd-opt-${paletteIdx}`)?.scrollIntoView({ block: 'nearest' });
   }, [paletteIdx, input, paletteDismissed]);
 
-  // Reset post-stream reasoning drawer when switching chats
-  useEffect(() => { setShowPostReasoning(false); }, [activeChatId]);
+  // Reset per-chat scroll pin & reasoning drawer when switching chats or starting a new turn
+  useEffect(() => {
+    setShowPostReasoning(false);
+    isNearBottomRef.current = true;
+    setShowJumpToBottom(false);
+    lastUserMsgIdRef.current = null;
+  }, [activeChatId]);
 
+  useEffect(() => {
+    if (generating[activeChatId] || !reasoning?.[activeChatId]?.trim()) {
+      setShowPostReasoning(false);
+    }
+  }, [generating, reasoning, activeChatId]);
 
+  useEffect(() => () => {
+    if (clearTimerRef.current) window.clearTimeout(clearTimerRef.current);
+  }, []);
 
   const handleClearClick = () => {
     if (confirmClear) {
+      if (clearTimerRef.current) window.clearTimeout(clearTimerRef.current);
       setConfirmClear(false);
       clearChat();
     } else {
+      if (clearTimerRef.current) window.clearTimeout(clearTimerRef.current);
       setConfirmClear(true);
-      // Auto-cancel the confirm state after 3s if user doesn't act
-      setTimeout(() => setConfirmClear(false), 3000);
+      clearTimerRef.current = window.setTimeout(() => setConfirmClear(false), 3000);
     }
   };
 
@@ -1551,8 +1575,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <span
             className={`flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded-full border normal-case tracking-normal ${
               llmEndpointLocal
-                ? 'border-emerald-500/40 text-emerald-600 dark:text-emerald-400'
-                : 'border-amber-500/40 text-amber-600 dark:text-amber-400'
+                ? 'border-emerald-600/40 text-emerald-700 dark:text-emerald-400'
+                : 'border-amber-600/40 text-amber-800 dark:text-amber-300'
             }`}
             title={llmEndpointLocal
               ? 'Answers are generated by a local model on this device. Nothing leaves your machine.'
@@ -1600,7 +1624,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </Button>
       </div>
 
-      {/* Messages */}
+      {/* Messages + anchored Jump-to-latest wrapper (never overlaps composer) */}
+      <div className="relative flex-1 min-h-0 flex flex-col">
       <div
         ref={scrollBox}
         onScroll={(e) => {
@@ -1913,9 +1938,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         <div ref={msgEnd} />
       </div>
 
-      {/* Floating jump-to-latest pill when user scrolls up */}
+      {/* Floating jump-to-latest pill anchored to scroll region bottom */}
       {showJumpToBottom && !isEmpty && (
-        <div className="pointer-events-none absolute bottom-[122px] left-1/2 -translate-x-1/2 z-30">
+        <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-30">
           <button
             type="button"
             onClick={() => {
@@ -1932,6 +1957,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </button>
         </div>
       )}
+      </div>
 
       {/* Input */}
       <div className="p-3 bg-background border-t border-border shrink-0 flex flex-col gap-2">
@@ -2001,7 +2027,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   : 'Off: replies are text only. Click to let the model generate images (needs an image-capable model).'}
                 onClick={() => onImageOutputChange(!imageOutput)}
                 className={`ml-auto flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full transition-colors ${
-                  imageOutput ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground hover:text-foreground hover:bg-accent'
+                  imageOutput ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground hover:text-foreground hover:bg-accent'
                 }`}
               >
                 <ImageIcon size={11} /> {imageOutput ? 'Image reply: on' : 'Image reply'}
@@ -2028,18 +2054,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         )}
 
+        {(() => {
+          const paletteMatches = (input.startsWith('/') && !input.includes(' ') && !paletteDismissed)
+            ? paletteEntries(input, customCommands)
+            : [];
+          const paletteOpen = paletteMatches.length > 0;
+          return (
         <div className="relative flex items-end w-full rounded-xl border border-input bg-card shadow-card focus-within:border-primary/70 focus-within:ring-2 focus-within:ring-primary/15 transition-all">
-          {input.startsWith('/') && !input.includes(' ') && !paletteDismissed && (() => {
-            const matches = paletteEntries(input, customCommands);
-            if (matches.length === 0) return null;
-            return (
+          {paletteOpen && (
               <div
+                id="cmd-palette"
                 role="listbox"
                 aria-label="Command suggestions"
-                aria-activedescendant={`cmd-opt-${paletteIdx}`}
                 className="absolute bottom-full left-0 mb-2 w-full bg-popover rounded-lg border border-border shadow-card p-1 z-50 animate-in fade-in slide-in-from-bottom-2 motion-reduce:animate-none max-h-72 overflow-y-auto no-scrollbar"
               >
-                {matches.map((c, i) => {
+                {paletteMatches.map((c, i) => {
                   const argHint = c.takesArg ? '<topic>' : c.cmd === '/analyze' ? '[focus]' : '';
                   const kind = c.kind === 'research' ? 'research' : c.kind === 'prompt' ? 'lens' : '';
                   return (
@@ -2066,8 +2095,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   );
                 })}
               </div>
-            );
-          })()}
+          )}
 
           {/* Add Context Button (+ Button) */}
           <AddContextButton
@@ -2079,6 +2107,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <textarea
             id="chat-input"
             rows={1}
+            aria-controls={paletteOpen ? 'cmd-palette' : undefined}
+            aria-expanded={paletteOpen}
+            aria-activedescendant={paletteOpen ? `cmd-opt-${paletteIdx}` : undefined}
             className="flex-1 w-full max-h-40 resize-none bg-transparent px-3 py-2.5 text-sm leading-relaxed placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 font-sans no-scrollbar"
             placeholder={hasDraftPlan
               ? t('chat.placeholderPlan')
@@ -2202,6 +2233,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
             )}
           </div>
         </div>
+          );
+        })()}
       </div>
     </div>
   );

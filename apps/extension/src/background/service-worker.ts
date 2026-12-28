@@ -740,19 +740,37 @@ const messageHandlers: Record<string, MessageHandler> = {
 
 interface FetchedLinkPage { title: string; url: string; markdown: string; wordCount: number; isPdf: boolean }
 
+// Short-lived cache so clicking "Capture to workspace" right after previewing
+// a link reuses the fetched/parsed markdown instead of re-scraping from scratch.
+const linkPreviewCache = new Map<string, { page: FetchedLinkPage; ts: number }>();
+const LINK_PREVIEW_TTL_MS = 5 * 60 * 1000;
+
 async function fetchLinkPage(rawUrl: string): Promise<FetchedLinkPage> {
   const url = (rawUrl || '').trim();
   if (!/^https?:\/\//i.test(url)) throw new Error('Only http/https links can be previewed.');
 
+  const cached = linkPreviewCache.get(url);
+  if (cached && Date.now() - cached.ts < LINK_PREVIEW_TTL_MS) {
+    return cached.page;
+  }
+
+  let page: FetchedLinkPage;
   if (/\.pdf($|\?)/i.test(url) || await urlIsPdf(url).catch(() => false)) {
     const markdown = await pdfUrlToBody(url);
     const title = decodeURIComponent(url.split('/').pop() || url).replace(/\.pdf.*$/i, '') || url;
-    return { title, url, markdown, wordCount: markdown.split(/\s+/).filter(Boolean).length, isPdf: true };
+    page = { title, url, markdown, wordCount: markdown.split(/\s+/).filter(Boolean).length, isPdf: true };
+  } else {
+    const scraped = await scrapeUrl(url);
+    if (!scraped?.markdown) throw new Error('Could not extract readable content from that link (blocked or empty page).');
+    page = { title: scraped.title || url, url, markdown: scraped.markdown, wordCount: scraped.wordCount, isPdf: false };
   }
 
-  const scraped = await scrapeUrl(url);
-  if (!scraped?.markdown) throw new Error('Could not extract readable content from that link (blocked or empty page).');
-  return { title: scraped.title || url, url, markdown: scraped.markdown, wordCount: scraped.wordCount, isPdf: false };
+  if (linkPreviewCache.size >= 20) {
+    const oldest = linkPreviewCache.keys().next().value;
+    if (oldest) linkPreviewCache.delete(oldest);
+  }
+  linkPreviewCache.set(url, { page, ts: Date.now() });
+  return page;
 }
 
 async function handleFetchUrlPreview(request: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -777,6 +795,8 @@ async function handleCaptureUrl(request: Record<string, unknown>): Promise<Recor
   const docShortId = makeDocShortId(crypto.randomUUID?.() ?? `${Date.now()}`);
   const chunks = chunkDocument({ docShortId, content: fullMarkdown });
 
+  // Save vector-less first so Capture returns immediately (BM25-searchable right
+  // away), then backfill embeddings in the background (matching captureTab).
   const { id: docId, chunks: savedChunks, isDuplicate } = await saveDocument({
     title: page.title,
     url: page.url,
@@ -785,7 +805,7 @@ async function handleCaptureUrl(request: Record<string, unknown>): Promise<Recor
     favicon: '',
     wordCount: page.wordCount,
     syncedToDrive: false
-  }, chunks);
+  }, chunks, { deferEmbed: true });
 
   if (!isDuplicate && linkTarget) {
     await linkDocumentToProject(linkTarget, docId);
@@ -793,6 +813,12 @@ async function handleCaptureUrl(request: Record<string, unknown>): Promise<Recor
   } else if (isDuplicate && linkTarget) {
     // Already in the library from an earlier capture/run — just link it here
     await linkDocumentToProject(linkTarget, docId);
+  }
+
+  if (!isDuplicate) {
+    void embedChunksForDoc(docId).then(() => {
+      if (linkTarget) invalidateDocInVectorStore(linkTarget, docId);
+    }).catch(() => {});
   }
 
   return { docId, title: page.title, chunkCount: chunks.length, linkedTo: linkTarget, isDuplicate: !!isDuplicate };
@@ -1391,28 +1417,32 @@ async function handleImportLocalImages(request: Record<string, unknown>): Promis
 let reindexRunning = false;
 const REINDEX_EMBED_BATCH = 64;
 
-async function embedRawChunksBatched(texts: string[]): Promise<(number[] | undefined)[]> {
+async function embedRawChunksBatched(texts: string[]): Promise<{ embeddings: (number[] | undefined)[]; hadFailure: boolean }> {
   const embeddings: (number[] | undefined)[] = [];
+  let hadFailure = false;
   for (let i = 0; i < texts.length; i += REINDEX_EMBED_BATCH) {
     const slice = texts.slice(i, i + REINDEX_EMBED_BATCH);
     try {
       const res: any = await sendToOffscreen({ action: 'OFFSCREEN_GET_EMBEDDINGS', texts: slice }, 90_000);
       const batch = res?.ok && Array.isArray(res.embeddings) ? res.embeddings : [];
+      if (!res?.ok || batch.length < slice.length) hadFailure = true;
       for (let j = 0; j < slice.length; j++) embeddings.push(batch[j]);
     } catch {
+      hadFailure = true;
       for (let j = 0; j < slice.length; j++) embeddings.push(undefined);
     }
   }
-  return embeddings;
+  return { embeddings, hadFailure };
 }
 
-async function runReindexPass(forceReembed: boolean): Promise<{ done: number; skipped: number; total: number }> {
+async function runReindexPass(forceReembed: boolean): Promise<{ done: number; skipped: number; failed: number; total: number }> {
   const ch = new BroadcastChannel('ai_research_assistant_import');
   const keepAlive = setInterval(() => { chrome.runtime.getPlatformInfo?.().catch(() => {}); }, 20000);
   try {
     const docs = await listDocuments();
     let done = 0;
     let skipped = 0;
+    let failed = 0;
     for (const doc of docs) {
       try {
         if (!doc.content) { done++; continue; }
@@ -1424,19 +1454,26 @@ async function runReindexPass(forceReembed: boolean): Promise<{ done: number; sk
           ch.postMessage({ type: 'reindex-progress', done, total: docs.length, title: doc.title, skipped: true });
           continue;
         }
-        const embeddings = await embedRawChunksBatched(raw.map(c => c.text));
-        const withVecs = raw.map((c, i) => ({ ...c, embedding: embeddings[i] }));
-        await replaceChunksForDoc(doc.id, withVecs);
+        const { embeddings, hadFailure } = await embedRawChunksBatched(raw.map(c => c.text));
+        if (hadFailure) failed++;
+        // If every embedding failed on a forced migration and existing chunks exist,
+        // avoid wiping existing vectors on an offline startup; retry on next launch.
+        const hasAnyVec = embeddings.some(e => Array.isArray(e) && e.length === 384);
+        if (!hadFailure || hasAnyVec || existing.length === 0) {
+          const withVecs = raw.map((c, i) => ({ ...c, embedding: embeddings[i] }));
+          await replaceChunksForDoc(doc.id, withVecs);
+        }
         done++;
         ch.postMessage({ type: 'reindex-progress', done, total: docs.length, title: doc.title });
       } catch (e: any) {
+        failed++;
         ch.postMessage({ type: 'reindex-progress', done, total: docs.length, title: doc.title, error: e.message });
       }
       await new Promise(r => setTimeout(r, 0));
     }
     resetAllSessionIndexes();
-    ch.postMessage({ type: 'reindex-complete', done, skipped, total: docs.length });
-    return { done, skipped, total: docs.length };
+    ch.postMessage({ type: 'reindex-complete', done, skipped, failed, total: docs.length });
+    return { done, skipped, failed, total: docs.length };
   } finally {
     clearInterval(keepAlive);
     reindexRunning = false;
@@ -4414,8 +4451,10 @@ setTimeout(() => {
       chrome.runtime.sendMessage({ action: 'DEEP_RESEARCH_LOG', status: '[INDEX] Upgrading the search index for multilingual support… (one-time, runs in background)' }).catch(() => {});
       if (!reindexRunning) {
         reindexRunning = true;
-        await runReindexPass(true);
-        await chrome.storage.local.set({ [EMBED_MODEL_STORAGE_KEY]: CURRENT_EMBED_MODEL });
+        const result = await runReindexPass(true);
+        if (result.failed === 0) {
+          await chrome.storage.local.set({ [EMBED_MODEL_STORAGE_KEY]: CURRENT_EMBED_MODEL });
+        }
       }
     } catch (e) {
       console.warn('[SW] embedding-model migration check failed', e);

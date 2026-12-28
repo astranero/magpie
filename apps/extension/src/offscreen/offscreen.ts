@@ -10,6 +10,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { buildPageMarkdown, TextBlock } from '../lib/pdf-layout';
 import { crumb, installCrashHandlers } from '../lib/crash-log';
+import { isExtensionOriginSender } from '../lib/sender-guard';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 installCrashHandlers('offscreen');
@@ -507,10 +508,7 @@ setInterval(() => {
 }, 30_000);
 
 chrome.runtime.onMessage.addListener((request, sender, rawSendResponse) => {
-  if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) {
-    return false;
-  }
-  if (sender?.tab && !(typeof sender.url === 'string' && sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`))) {
+  if (!isExtensionOriginSender(sender, chrome.runtime?.id || '')) {
     return false;
   }
   lastActivity = Date.now();

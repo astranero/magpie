@@ -110,6 +110,7 @@ function readJsonBody(req, res, onParsed) {
       chunks.length = 0;
       res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
       res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32600, message: 'Payload too large (max 2 MB)' } }));
+      req.resume();
       return;
     }
     chunks.push(chunk);
@@ -140,21 +141,28 @@ const EXECUTE_COMMAND_TOOL = {
   },
 };
 
-function handleToolCall(params, id, res) {
-  const safeParams = params && typeof params === 'object' ? params : {};
-  const { name, arguments: args } = safeParams;
-  if (name !== 'execute_command') {
-    sendJson(res, 400, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Unknown tool' } });
-    return;
-  }
+function extractCommandArgs(params) {
+  if (!params || typeof params !== 'object') return { errorCode: -32601, errorMessage: 'Unknown tool' };
+  if (params.name !== 'execute_command') return { errorCode: -32601, errorMessage: 'Unknown tool' };
+  const args = params.arguments;
   const command = args && typeof args === 'object' && typeof args.command === 'string' ? args.command : '';
   if (!command.trim()) {
-    sendJson(res, 400, { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid params: arguments.command must be a non-empty string' } });
+    return { errorCode: -32602, errorMessage: 'Invalid params: arguments.command must be a non-empty string' };
+  }
+  return {
+    command,
+    stdinData: typeof args.stdin === 'string' ? args.stdin : '',
+    timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 300_000,
+  };
+}
+
+function handleToolCall(params, id, res) {
+  const parsed = extractCommandArgs(params);
+  if (parsed.errorCode) {
+    sendJson(res, 400, { jsonrpc: '2.0', id, error: { code: parsed.errorCode, message: parsed.errorMessage } });
     return;
   }
-  const stdinData = typeof args.stdin === 'string' ? args.stdin : '';
-  const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : 300_000;
-  runCommand(command, stdinData, timeoutMs, (error, stdout, stderr, code) => {
+  runCommand(parsed.command, parsed.stdinData, parsed.timeoutMs, (error, stdout, stderr, code) => {
     const failed = !!error || code !== 0;
     const text = stdout.trim() || (failed ? stderr.trim() : '');
     sendJson(res, 200, {
@@ -223,6 +231,29 @@ function handleMcpPost(req, res, origin, authToken, capabilities) {
   readJsonBody(req, res, (payload) => handleRpcPayload(payload, res, capabilities));
 }
 
+function routeRequest(req, res, authToken, capabilities) {
+  const origin = applyCorsHeaders(req, res);
+  if (!isAllowedHostHeader(req.headers['host'])) {
+    sendJson(res, 403, { jsonrpc: '2.0', error: { code: -32002, message: 'Forbidden: invalid Host header' } });
+    return;
+  }
+  if (req.method === 'OPTIONS') {
+    res.writeHead(isAllowedOriginHeader(origin) ? 204 : 403);
+    res.end();
+    return;
+  }
+  if (req.method === 'GET' && req.url === '/health') {
+    sendJson(res, 200, { status: 'ok', capabilities });
+    return;
+  }
+  if (req.method === 'POST' && (req.url === '/mcp' || req.url === '/')) {
+    handleMcpPost(req, res, origin, authToken, capabilities);
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+}
+
 function createCompanionServer(options = {}) {
   const allowUnauthenticated = !!options.allowUnauthenticated;
   const rawToken = typeof options.authToken === 'string' ? options.authToken.trim() : '';
@@ -230,29 +261,7 @@ function createCompanionServer(options = {}) {
   const authToken = generatedToken ? crypto.randomBytes(24).toString('hex') : rawToken;
   const capabilities = { stdin: true, auth: !!authToken, version: SERVER_VERSION };
 
-  const server = http.createServer((req, res) => {
-    const origin = applyCorsHeaders(req, res);
-    if (!isAllowedHostHeader(req.headers['host'])) {
-      sendJson(res, 403, { jsonrpc: '2.0', error: { code: -32002, message: 'Forbidden: invalid Host header' } });
-      return;
-    }
-    if (req.method === 'OPTIONS') {
-      res.writeHead(isAllowedOriginHeader(origin) ? 204 : 403);
-      res.end();
-      return;
-    }
-    if (req.method === 'GET' && req.url === '/health') {
-      sendJson(res, 200, { status: 'ok', capabilities });
-      return;
-    }
-    if (req.method === 'POST' && (req.url === '/mcp' || req.url === '/')) {
-      handleMcpPost(req, res, origin, authToken, capabilities);
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-
+  const server = http.createServer((req, res) => routeRequest(req, res, authToken, capabilities));
   return { server, authToken, generatedToken, capabilities, bindHost: BIND_HOST };
 }
 

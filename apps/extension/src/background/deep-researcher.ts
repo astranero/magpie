@@ -1207,7 +1207,9 @@ async function scrapeUrlList(
 ): Promise<AgentOutcome> {
   const stageCap = Math.min(20, activeLimits.totalSourcesCap, maxSources ?? 20);
   if (stageCap <= 0) return { label, sources: [], docIds: [] };
-  const urlList = [...new Set(urls)].filter(u => !isJunkUrl(u)).slice(0, stageCap);
+  // Keep extra ranked candidates so failed scrapes don't starve the stage cap;
+  // stop launching once `indexedCount >= stageCap`.
+  const urlList = [...new Set(urls)].filter(u => !isJunkUrl(u)).slice(0, Math.max(stageCap * 2, 20));
   const sources: SourceRecord[] = [];
   const docIds: string[] = [];
 
@@ -1223,7 +1225,7 @@ async function scrapeUrlList(
     CONCURRENT,
     async (url, idx) => {
       if (signal?.aborted) throwIfAborted(signal);
-      if (heapTripped) return;
+      if (heapTripped || indexedCount >= stageCap) return;
       const i = idx + 1;
       try {
         const cached = await getPage(url).catch(() => null);
@@ -1246,7 +1248,7 @@ async function scrapeUrlList(
         }
 
         if (signal?.aborted) throwIfAborted(signal);
-        if (heapTripped) return;
+        if (heapTripped || indexedCount >= stageCap) return;
 
         if (markdown) {
           const docId = await indexResearchDoc(projectId, title || url, url, markdown, label);
@@ -1269,7 +1271,7 @@ async function scrapeUrlList(
         onProgress(`[${label}] ✗ Failed: ${url}`);
       }
     },
-    { signal, shouldStop: () => heapTripped }
+    { signal, shouldStop: () => heapTripped || indexedCount >= stageCap }
   );
 
   return { label, sources, docIds };
@@ -1286,7 +1288,7 @@ async function rankWebCandidates(topic: string, candidates: SearchCandidate[]): 
       action: 'OFFSCREEN_RERANK',
       query: topic,
       passages: usable.map(c => `${c.title}\n${c.snippet}`.trim() || c.url),
-    }, 20_000);
+    }, 45_000);
     if (res?.ok && Array.isArray(res.scores) && res.scores.length === usable.length) {
       return usable
         .map((c, idx) => ({ url: c.url, score: Number(res.scores[idx] ?? -99) }))
@@ -1332,12 +1334,13 @@ async function runNewsAgent(
   projectId: string,
   topic: string,
   onProgress: (s: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  maxSources?: number
 ): Promise<AgentOutcome> {
   onProgress(`[NEWS] Fetching Google News for: "${topic}"`);
   const urls = await searchGoogleNewsRss(topic, signal);
   if (urls.length === 0) onProgress('[NEWS] No news items found');
-  return scrapeUrlList(projectId, urls, onProgress, signal, 'NEWS');
+  return scrapeUrlList(projectId, urls, onProgress, signal, 'NEWS', maxSources);
 }
 
 interface AcademicPaper {
@@ -1657,8 +1660,17 @@ async function fetchArxivFullText(
 ): Promise<string | null> {
   const absUrl = `https://arxiv.org/abs/${arxivId}`;
   const cached = await getPage(absUrl).catch(() => null);
-  if (cached?.markdown && cached.markdown.includes('## Full Paper')) {
-    return cached.markdown;
+  if (cached?.markdown) {
+    // Strip the wrapper added by runAcademicAgent (# Title / ## Abstract / ## Full Paper)
+    // so callers receive ONLY the raw PDF body and never duplicate headers.
+    const marker = /\n## Full Paper\n+/;
+    const match = marker.exec(cached.markdown);
+    if (match) {
+      const bodyOnly = cached.markdown.slice(match.index + match[0].length).trim();
+      if (bodyOnly.length >= 100) return bodyOnly;
+    } else if (cached.markdown.length >= 400 && !cached.markdown.startsWith('# ')) {
+      return cached.markdown;
+    }
   }
   const pdfUrl = `https://arxiv.org/pdf/${arxivId}`;
   try {
@@ -2388,11 +2400,15 @@ async function followReferences(
         const arxivId = extractArxivId(ref.url);
         if (arxivId) {
           const url = `https://arxiv.org/abs/${arxivId}`;
+          const existingCache = await getPage(url).catch(() => null);
           const fullText = await fetchArxivFullText(arxivId, signal);
           if (fullText) {
-            await savePage({ url, title: `arXiv:${arxivId}`, markdown: fullText, label: 'ACADEMIC' }).catch(() => {});
-            const refDocId = await indexResearchDoc(projectId, `arXiv:${arxivId}`, url, fullText, 'ACADEMIC');
-            results.push({ docId: refDocId, source: { url, title: `arXiv:${arxivId}`, label: 'ACADEMIC', docId: refDocId, tier: 'high' }, ref, ok: true });
+            const title = existingCache?.title || `arXiv:${arxivId}`;
+            if (!existingCache) {
+              await savePage({ url, title, markdown: fullText, label: 'ACADEMIC' }).catch(() => {});
+            }
+            const refDocId = await indexResearchDoc(projectId, title, url, fullText, 'ACADEMIC');
+            results.push({ docId: refDocId, source: { url, title, label: 'ACADEMIC', docId: refDocId, tier: 'high' }, ref, ok: true });
             const heapMB = await getOffscreenHeap();
             if (heapMB !== undefined && heapMB >= 2100) heapTripped = true;
             await yieldToEventLoop();
@@ -2415,12 +2431,14 @@ async function followReferences(
         } else {
           results.push({ ref, ok: false });
         }
-      } catch {
+      } catch (err: any) {
+        if (signal?.aborted || err?.name === 'AbortError') throw err;
         results.push({ ref, ok: false });
       }
     },
     { signal, shouldStop: () => heapTripped }
   );
+  if (signal?.aborted) throwIfAborted(signal);
 
   for (const r of results) {
     if (r.ok && r.docId) {
@@ -3739,21 +3757,28 @@ async function runDeeperResearch(
       activeLimits.totalSourcesCap
     );
     const agentPlan = planStageAgents(stage, activeSourceMode, isAcademicQuery(topic));
+    // Allocate the remaining run budget cleanly across concurrent agents so
+    // Stage 1 (web + academic + news) stays within totalSourcesCap.
+    const newsCap = agentPlan.news ? Math.min(6, Math.max(0, Math.floor(remainingRunBudget * 0.15))) : 0;
+    const acadCap = agentPlan.academic
+      ? (agentPlan.web ? Math.floor((remainingRunBudget - newsCap) / 2) : remainingRunBudget - newsCap)
+      : 0;
+    const webCap = agentPlan.web ? Math.min(20, Math.max(0, remainingRunBudget - newsCap - acadCap)) : 0;
     const stageJobs: Promise<AgentOutcome>[] = [];
-    if (agentPlan.web && remainingRunBudget > 0) {
-      stageJobs.push(runWebAgent(projectId, stageQueries, onProgress, signal, 'WEB', Math.min(20, remainingRunBudget), topic));
+    if (agentPlan.web && webCap > 0) {
+      stageJobs.push(runWebAgent(projectId, stageQueries, onProgress, signal, 'WEB', webCap, topic));
     }
     if (agentPlan.mcp && remainingRunBudget > 0) stageJobs.push(runMcpAgent(projectId, topic, onProgress, signal));
-    if (agentPlan.news && remainingRunBudget > 0) stageJobs.push(runNewsAgent(projectId, topic, onProgress, signal));
-    if (agentPlan.academic && remainingRunBudget > 0) {
+    if (agentPlan.news && newsCap > 0) stageJobs.push(runNewsAgent(projectId, topic, onProgress, signal, newsCap));
+    if (agentPlan.academic && acadCap > 0) {
       stageJobs.push(runAcademicAgent(projectId, topic, onProgress, signal, llmChatFn,
         activeSourceMode === 'academic'
           ? {
               queries: stage === 1 ? [topic, ...stageQueries] : stageQueries,
               restoreCache: stage === 1,
-              maxSources: remainingRunBudget,
+              maxSources: acadCap,
             }
-          : { maxSources: remainingRunBudget }
+          : { maxSources: acadCap }
       ));
     } else if (stage === 1 && activeSourceMode === 'auto') {
       // Academic papers only for genuinely scholarly topics — on practical or
@@ -3805,12 +3830,16 @@ async function runDeeperResearch(
       );
       const seenUrls = new Set((await listPages().catch(() => [])).map(p => p.url));
       const refs = harvestReferences(evidenceChunks.map(c => c.text), { seenUrls, isJunk: isJunkUrl });
-      if (refs.length > 0) {
-        const refBudget = Math.max(2, Math.floor(activeLimits.urlsPerQuery / 3));
+      const refRemaining = computeRemainingSourceBudget(
+        activeLimits.totalSourcesCap,
+        gatheredDocIds.size + new Set(stageDocIds).size,
+        Math.max(2, Math.floor(activeLimits.urlsPerQuery / 3))
+      );
+      if (refs.length > 0 && refRemaining > 0) {
         const refOutcome = await withKeepAlive(
           `[STAGE ${stage}/${rounds}] Following references`,
           followReferences(
-            projectId, topic, refs, refBudget, onProgress, signal,
+            projectId, topic, refs, refRemaining, onProgress, signal,
             activeSourceMode === 'academic' // papers-only: arXiv/DOI refs, no web links
           ),
           onProgress,

@@ -100,5 +100,16 @@ describe('vector-store concurrency & research-source rehydration', () => {
       priorityDocIds: ['research-1'],
     });
     expect(researchHits.some(c => c.docId === 'research-1')).toBe(true);
+
+    // Concurrent rehydration callers requesting the same research doc must NOT throw duplicate Orama ID errors
+    resetSessionIndex('proj-rehydrate');
+    const [h1, h2, h3] = await Promise.all([
+      searchSessionChunks('proj-rehydrate', 'zetaspectrum', 5),
+      searchSessionChunks('proj-rehydrate', 'zetaspectrum', 5, ['research-1'], { priorityDocIds: ['research-1'] }),
+      searchSessionChunks('proj-rehydrate', 'zetaspectrum', 5, ['research-1'], { priorityDocIds: ['research-1'] }),
+    ]);
+    expect(h1).toBeDefined();
+    expect(h2.some(c => c.docId === 'research-1')).toBe(true);
+    expect(h3.some(c => c.docId === 'research-1')).toBe(true);
   });
 });

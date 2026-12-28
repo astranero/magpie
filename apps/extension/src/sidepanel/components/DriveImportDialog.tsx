@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Search, X, Check, FolderDown } from 'lucide-react';
 
@@ -33,8 +33,11 @@ export const DriveImportDialog: React.FC<{
   // default they never made. "Select all" is one click away for the bulk case.
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [query, setQuery] = useState('');
+  const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    const prevFocus = document.activeElement as HTMLElement | null;
+    searchRef.current?.focus();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -42,7 +45,10 @@ export const DriveImportDialog: React.FC<{
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      prevFocus?.focus?.();
+    };
   }, [onCancel]);
 
   const shown = useMemo(() => {
@@ -98,6 +104,7 @@ export const DriveImportDialog: React.FC<{
         <div className="relative">
           <Search size={13} className="absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <input
+            ref={searchRef}
             value={query}
             onChange={e => setQuery(e.target.value)}
             placeholder="Filter by name…"

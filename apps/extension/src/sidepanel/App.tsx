@@ -2480,9 +2480,11 @@ loadChatHistory(activeChatId).then(() => {
   const clearChat = async () => {
     if (!activeChatId) return;
     await msg('CLEAR_CHAT_HISTORY', { chatId: activeChatId });
-    // Empty the array so ChatView shows its onboarding card; a persistent
-    // "chat cleared" system message would linger above the next reply.
+    // Empty the array so ChatView shows its onboarding card; also clear stale
+    // follow-up chips and reasoning traces from the cleared conversation.
     setMessages(prev => ({ ...prev, [activeChatId]: [] }));
+    setFollowUps(prev => (prev[activeChatId]?.length ? { ...prev, [activeChatId]: [] } : prev));
+    setReasoning(prev => (prev[activeChatId] ? { ...prev, [activeChatId]: '' } : prev));
     showToast('success', 'Chat cleared');
   };
 

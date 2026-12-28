@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { sanitizeMarkdownUrl } from '../../lib/markdown-safety';
 import remarkGfm from 'remark-gfm';
@@ -32,7 +32,11 @@ interface LinkPreviewProps {
  * never leaves the side panel. Nothing is stored unless they hit Capture.
  */
 export const LinkPreview: React.FC<LinkPreviewProps> = ({ preview, onClose, onCapture, onFollow }) => {
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+
   useEffect(() => {
+    const prevFocus = document.activeElement as HTMLElement | null;
+    closeBtnRef.current?.focus();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -40,7 +44,10 @@ export const LinkPreview: React.FC<LinkPreviewProps> = ({ preview, onClose, onCa
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      prevFocus?.focus?.();
+    };
   }, [onClose]);
 
   return (
@@ -66,9 +73,10 @@ export const LinkPreview: React.FC<LinkPreviewProps> = ({ preview, onClose, onCa
             <ExternalLink size={13} />
           </button>
           <button
+            ref={closeBtnRef}
             type="button"
             onClick={onClose}
-            className="text-muted-foreground hover:text-foreground shrink-0"
+            className="text-muted-foreground hover:text-foreground shrink-0 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             title="Close preview"
             aria-label="Close preview"
           >
