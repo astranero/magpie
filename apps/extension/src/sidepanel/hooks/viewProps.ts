@@ -1,0 +1,172 @@
+import { timeAgo } from '../../lib/format';
+import type { ChatViewProps } from '../components/ChatView';
+import type { QuizQuestion } from '../types';
+import { downscaleImage, isLocalLlmEndpoint, msg, resolveCitations } from './sidepanelUtils';
+import type { SidepanelController } from './useSidepanelController';
+
+async function gradeQuizAnswer(
+  q: QuizQuestion,
+  answer: string
+): Promise<{ verdict: 'correct' | 'partial' | 'incorrect'; feedback: string }> {
+  const r = await msg('GRADE_ANSWER', { prompt: q.prompt, modelAnswer: q.modelAnswer || '', userAnswer: answer });
+  const verdict = (r?.verdict as 'correct' | 'partial' | 'incorrect' | undefined) || 'partial';
+  return { verdict, feedback: String(r?.feedback || '') };
+}
+
+export function buildHeaderProps(ctrl: SidepanelController) {
+  return {
+    view: ctrl.panel.view,
+    editingProjectId: ctrl.workspace.editingProjectId,
+    activeProjectId: ctrl.workspace.activeProjectId,
+    projects: ctrl.workspace.projects,
+    confirmDeleteProjectId: ctrl.workspace.confirmDeleteProjectId,
+    setEditingProjectId: ctrl.workspace.setEditingProjectId,
+    setActiveProjectId: ctrl.workspace.setActiveProjectId,
+    handleProjectRenameSubmit: ctrl.workspace.handleProjectRenameSubmit,
+    createNewProject: ctrl.workspace.createNewProject,
+    deleteProject: ctrl.workspace.deleteProject,
+  };
+}
+
+export function buildLoreViewProps(ctrl: SidepanelController) {
+  return {
+    documents: ctrl.workspace.documents,
+    globalDocuments: ctrl.workspace.globalDocuments,
+    authed: ctrl.drive.authed,
+    syncing: ctrl.drive.syncing,
+    syncStatus: ctrl.drive.syncStatus,
+    toggleDoc: ctrl.workspace.toggleDoc,
+    downloadDoc: ctrl.workspace.downloadDoc,
+    deleteDoc: ctrl.workspace.deleteDoc,
+    linkDocument: ctrl.workspace.linkDocument,
+    unlinkDocument: ctrl.workspace.unlinkDocument,
+    syncToDrive: ctrl.drive.syncToDrive,
+    importFromDrive: ctrl.drive.importFromDrive,
+    importing: ctrl.importing,
+    importMarkdownFiles: ctrl.io.importMarkdownFiles,
+    importMarkdownFolder: ctrl.io.importMarkdownFolder,
+    importPdfFiles: ctrl.io.importPdfFiles,
+    timeAgo,
+    onDocumentClick: (id: string, anchorId?: string) => ctrl.workspace.openDocById(id, anchorId, 'lore'),
+    searchQuery: ctrl.workspace.loreSearchQuery,
+    setSearchQuery: ctrl.workspace.setLoreSearchQuery,
+  };
+}
+
+export function buildChatViewProps(ctrl: SidepanelController): Omit<ChatViewProps, 'modelEntries' | 'onRefreshModels'> {
+  return {
+    messages: ctrl.messages[ctrl.workspace.activeChatId] || [],
+    input: ctrl.chat.input,
+    setInput: ctrl.chat.setInput,
+    send: ctrl.sendFlow.send,
+    clearChat: ctrl.chat.clearChat,
+    cancelTask: ctrl.chat.cancelTask,
+    activeChatId: ctrl.workspace.activeChatId,
+    activeProjectId: ctrl.workspace.activeProjectId,
+    generating: ctrl.chat.generating,
+    thinkingStatus: ctrl.chat.thinkingStatus,
+    reasoning: ctrl.chat.reasoning,
+    followUps: ctrl.chat.followUps,
+    sourceMode: ctrl.settings.sourceMode,
+    onSourceModeChange: ctrl.settings.setSourceModePersisted,
+    onRegenerate: ctrl.chat.regenerateAnswer,
+    onEditAndRerun: ctrl.chat.editAndRerun,
+    onCancelAndEdit: ctrl.chat.cancelAndEdit,
+    onGradeAnswer: gradeQuizAnswer,
+    onOpenDeck: (title, cards) => { ctrl.panel.setActiveDeck({ title, cards }); ctrl.panel.setView('flashcards'); },
+    onRunCommand: ctrl.sendFlow.runCommand,
+    onOpenSettings: () => ctrl.panel.setView('settings'),
+    onRetryLast: ctrl.chat.retryLast,
+    onUnqueue: ctrl.chat.unqueueMessage,
+    pendingImage: ctrl.chat.pendingImage,
+    onAttachImage: async (file) => {
+      try { ctrl.chat.setPendingImage(await downscaleImage(file)); }
+      catch { ctrl.panel.showToast('error', 'Could not read that image.'); }
+    },
+    onClearImage: () => ctrl.chat.setPendingImage(null),
+    imageOutput: ctrl.settings.imageOutput,
+    onImageOutputChange: ctrl.settings.setImageOutputPersisted,
+    researching: ctrl.research.researching,
+    isActive: ctrl.panel.view === 'chat',
+    llmEndpointLocal: isLocalLlmEndpoint(ctrl.settings.customUrl),
+    researchLogs: ctrl.research.researchLogs,
+    documents: ctrl.workspace.documents,
+    resolveCitations,
+    pageContextEnabled: ctrl.settings.includePageContext,
+    pageContextTitle: ctrl.panel.tabInfo?.title ?? null,
+    onTogglePageContext: ctrl.settings.togglePageContext,
+    scrollPosRef: ctrl.panel.chatScrollTopRef,
+    scrollToBottomRef: ctrl.panel.chatScrollToBottomRef,
+    customCommands: ctrl.settings.customCommands,
+    onStartPlan: (msgId, plan) => ctrl.research.executeDeepResearch(msgId, plan),
+    onCancelPlan: ctrl.research.cancelResearchPlan,
+    onOpenExternalLink: ctrl.preview.openLinkInTab,
+    onOpenDocument: (docId, anchorId) => ctrl.workspace.openDocById(docId, anchorId, 'chat'),
+    customModel: ctrl.settings.customModel,
+    onSelectModel: ctrl.settings.selectChatModel,
+    customUrl: ctrl.settings.customUrl,
+    toggleDoc: ctrl.workspace.toggleDoc,
+    onUploadMarkdown: ctrl.io.importMarkdownFiles,
+    onUploadPdf: ctrl.io.importPdfFiles,
+  };
+}
+
+export function buildSettingsViewProps(ctrl: SidepanelController) {
+  const activeProject = ctrl.workspace.projects.find((p) => p.id === ctrl.workspace.activeProjectId);
+  return {
+    customUrl: ctrl.settings.customUrl,
+    setCustomUrl: ctrl.settings.setCustomUrl,
+    customKey: ctrl.settings.customKey,
+    setCustomKey: ctrl.settings.setCustomKey,
+    customModel: ctrl.settings.customModel,
+    setCustomModel: ctrl.settings.setCustomModel,
+    visionModel: ctrl.settings.visionModel,
+    setVisionModel: ctrl.settings.setVisionModel,
+    classificationModel: ctrl.settings.classificationModel,
+    setClassificationModel: ctrl.settings.setClassificationModel,
+    customModels: ctrl.settings.customModels,
+    copilotModels: ctrl.settings.copilotModels,
+    byokModels: ctrl.settings.byokModels,
+    activateProviderModel: ctrl.settings.activateProviderModel,
+    fetchCustomModels: ctrl.settings.fetchCustomModels,
+    docCount: ctrl.workspace.docCount,
+    globalDocCount: ctrl.workspace.globalDocuments.length,
+    onCleanupOrphans: ctrl.workspace.cleanupOrphans,
+    authed: ctrl.drive.authed,
+    profile: ctrl.drive.profile,
+    login: ctrl.drive.login,
+    logout: ctrl.drive.logout,
+    folderName: ctrl.settings.folderName,
+    setFolderName: ctrl.settings.setFolderName,
+    exportWorkspace: ctrl.io.exportWorkspaceToFolder,
+    autoLinkCaptures: ctrl.settings.autoLinkCaptures,
+    setAutoLinkCaptures: ctrl.settings.setAutoLinkCapturesPersisted,
+    saveSettings: ctrl.settings.saveSettings,
+    syncResearchSources: ctrl.settings.syncResearchSources,
+    setSyncResearchSources: ctrl.settings.setSyncResearchSourcesPersisted,
+    forceResync: ctrl.drive.forceResync,
+    reconcileFromDrive: ctrl.drive.reconcileFromDrive,
+    routeChatThroughCli: ctrl.settings.routeChatThroughCli,
+    setRouteChatThroughCli: ctrl.settings.setRouteChatThroughCliPersisted,
+    cliCommandTemplate: ctrl.settings.cliCommandTemplate,
+    setCliCommandTemplate: ctrl.settings.setCliCommandTemplatePersisted,
+    localMcpCompanionUrl: ctrl.settings.localMcpCompanionUrl,
+    setLocalMcpCompanionUrl: ctrl.settings.setLocalMcpCompanionUrlPersisted,
+    enterpriseGitHubUrl: ctrl.settings.enterpriseGitHubUrl,
+    setEnterpriseGitHubUrl: ctrl.settings.setEnterpriseGitHubUrlPersisted,
+    workspaceName: activeProject?.title || 'this workspace',
+    workspaceRules: activeProject?.rules || '',
+    saveWorkspaceRules: ctrl.workspace.saveWorkspaceRules,
+  };
+}
+
+export function buildNavbarProps(ctrl: SidepanelController) {
+  return {
+    view: ctrl.panel.view,
+    setView: ctrl.panel.setView,
+    activeProjectId: ctrl.workspace.activeProjectId,
+    researching: ctrl.research.researching,
+    chatScrollTopRef: ctrl.panel.chatScrollTopRef,
+    chatScrollToBottomRef: ctrl.panel.chatScrollToBottomRef,
+  };
+}

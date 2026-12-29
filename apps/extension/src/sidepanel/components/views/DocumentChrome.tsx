@@ -1,0 +1,234 @@
+import React, { RefObject, useEffect, useState } from 'react';
+import { ArrowLeft, ExternalLink, FileText, Check, Tag } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { LocalDocument, ResolvedCitation } from '../../types';
+import {
+  ChunkHighlight,
+  formatBibtex,
+  formatFmKey,
+  locateChunkInBody,
+  prettyFmValue,
+  stripFrontmatter,
+} from './documentHighlight';
+
+interface ChunkResponse {
+  success?: boolean;
+  chunk?: { text?: string };
+}
+
+/** Fetches the highlighted chunk for `highlightAnchorId` and scrolls it into view. */
+export function useChunkHighlight(
+  highlightAnchorId: string | null | undefined,
+  document: LocalDocument | null,
+  highlightRef: RefObject<HTMLDivElement>,
+): ChunkHighlight | null {
+  const [highlight, setHighlight] = useState<ChunkHighlight | null>(null);
+
+  useEffect(() => {
+    if (!highlightAnchorId || typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+      setHighlight(null);
+      return;
+    }
+    chrome.runtime.sendMessage(
+      { action: 'GET_CHUNK_BY_ANCHOR', anchorId: highlightAnchorId },
+      (res: ChunkResponse) => {
+        if (chrome.runtime.lastError) return;
+        if (!res?.success || !res.chunk) {
+          setHighlight(null);
+          return;
+        }
+        const fullText = stripFrontmatter(document?.content || '');
+        setHighlight(locateChunkInBody(fullText, res.chunk.text || ''));
+      },
+    );
+  }, [highlightAnchorId, document]);
+
+  useEffect(() => {
+    if (!highlight || !highlightRef.current) return;
+    setTimeout(() => {
+      highlightRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 100);
+  }, [highlight, highlightRef]);
+
+  return highlight;
+}
+
+/** Resolves inline `[anchor]` markers to source doc/chunk records (debounced). */
+export function useDocumentCitations(
+  citeBody: string,
+  anchorOrder: string[],
+  resolveCitations?: (text: string) => Promise<ResolvedCitation[]>,
+): Map<string, ResolvedCitation> {
+  const [citations, setCitations] = useState<Map<string, ResolvedCitation>>(new Map());
+
+  useEffect(() => {
+    if (!resolveCitations || anchorOrder.length === 0) {
+      setCitations(new Map());
+      return;
+    }
+    let alive = true;
+    const timer = setTimeout(() => {
+      // parseResponseCitations only scans raw [anchor] markers; anchors that
+      // arrive inside #cite links are appended as raw markers so they resolve.
+      const resolveText = citeBody + '\n' + anchorOrder.map(a => `[${a}]`).join(' ');
+      resolveCitations(resolveText)
+        .then(list => {
+          if (alive) setCitations(new Map(list.map(c => [c.anchorId, c])));
+        })
+        .catch(() => {});
+    }, 150);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [citeBody, anchorOrder, resolveCitations]);
+
+  return citations;
+}
+
+const MetadataFieldValue: React.FC<{ fieldKey: string; value: string }> = ({ fieldKey, value }) => {
+  if (/^https?:\/\//.test(value)) {
+    return (
+      <a
+        href={value}
+        target="_blank"
+        rel="noreferrer"
+        className="text-primary hover:underline break-all inline-flex items-center gap-1 group"
+      >
+        {value}
+        <ExternalLink size={10} className="opacity-0 group-hover:opacity-100 transition-opacity" />
+      </a>
+    );
+  }
+  return <span className="break-words font-medium">{prettyFmValue(fieldKey, value)}</span>;
+};
+
+export const DocumentMetadataCard: React.FC<{
+  fmFields: Array<[string, string]>;
+  fmTags: string[];
+  showRaw: boolean;
+  onToggleRaw: () => void;
+  onTagClick?: (tag: string) => void;
+}> = ({ fmFields, fmTags, showRaw, onToggleRaw, onTagClick }) => {
+  // `created` duplicates `captured`'s date; skip it in the card
+  const cardFields = fmFields.filter(([k]) => k !== 'title' && k !== 'created');
+  return (
+    <div className="mb-6 rounded-xl border border-border bg-card/60 backdrop-blur-sm shadow-sm p-4 animate-in fade-in slide-in-from-top-1 duration-200">
+      <div className="flex items-center justify-between border-b border-border/60 pb-2 mb-3">
+        <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+          <FileText size={14} className="text-muted-foreground" />
+          Document Metadata
+        </div>
+        <button
+          type="button"
+          onClick={onToggleRaw}
+          className="text-[10px] font-medium text-muted-foreground/60 hover:text-primary hover:bg-accent px-1.5 py-0.5 rounded transition-all"
+          title="Toggle raw markdown (with YAML frontmatter)"
+        >
+          {showRaw ? 'Rendered view' : 'Raw Markdown'}
+        </button>
+      </div>
+
+      <dl className="grid grid-cols-[6.5rem_1fr] gap-x-4 gap-y-2 text-xs items-center">
+        {cardFields.map(([k, v]) => (
+          <React.Fragment key={k}>
+            <dt className="text-muted-foreground font-medium truncate">{formatFmKey(k)}</dt>
+            <dd className="min-w-0 font-sans text-foreground">
+              <MetadataFieldValue fieldKey={k} value={v} />
+            </dd>
+          </React.Fragment>
+        ))}
+
+        {fmTags.length > 0 && (
+          <>
+            <dt className="text-muted-foreground font-medium">Tags</dt>
+            <dd className="min-w-0 flex flex-wrap gap-1.5">
+              {fmTags.map(t => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => onTagClick?.(t)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-primary/20 bg-primary/5 hover:bg-primary/10 text-primary text-[10px] font-semibold transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer shadow-sm"
+                  title={`Filter by tag "${t}"`}
+                >
+                  <Tag size={9} />
+                  {t}
+                </button>
+              ))}
+            </dd>
+          </>
+        )}
+      </dl>
+    </div>
+  );
+};
+
+const CiteButton: React.FC<{ document: LocalDocument }> = ({ document }) => {
+  const [citeCopied, setCiteCopied] = useState(false);
+
+  const handleCopy = () => {
+    navigator.clipboard.writeText(formatBibtex(document)).then(
+      () => setCiteCopied(true),
+      () => {},
+    );
+    setTimeout(() => setCiteCopied(false), 2000);
+  };
+
+  return (
+    <Button
+      variant="outline"
+      size="sm"
+      className="shrink-0 font-mono text-xs rounded-lg"
+      title="Copy BibTeX citation to clipboard"
+      onClick={handleCopy}
+    >
+      {citeCopied ? (
+        <><Check size={13} className="mr-1" aria-hidden="true" /> Copied</>
+      ) : (
+        <><FileText size={13} className="mr-1" aria-hidden="true" /> Cite</>
+      )}
+    </Button>
+  );
+};
+
+export const DocumentHeader: React.FC<{
+  document: LocalDocument;
+  hostname: string | null;
+  timeAgo: (iso: string) => string;
+  onBack: () => void;
+}> = ({ document, hostname, timeAgo, onBack }) => (
+  <div className="flex items-center gap-2 px-3.5 py-2.5 border-b border-border bg-card shrink-0">
+    <Button variant="outline" size="sm" onClick={onBack} className="border border-primary/50 rounded-lg">
+      <ArrowLeft className="w-4 h-4 mr-2" />
+      Back
+    </Button>
+    {(document.bibtex || document.title) && <CiteButton document={document} />}
+    <div className="flex-1 min-w-0">
+      <h2 className="font-bold text-lg truncate" title={document.title}>
+        {document.title}
+      </h2>
+      <div className="text-xs text-muted-foreground flex gap-2 items-center mt-1">
+        {document.favicon && <img src={document.favicon} alt="" className="w-3 h-3 rounded-md" />}
+        {hostname ? (
+          <span className="truncate">{hostname}</span>
+        ) : (
+          <span className="truncate font-mono text-[10px]">Local</span>
+        )}
+        <span>•</span>
+        <span>{timeAgo(document.capturedAt)}</span>
+      </div>
+    </div>
+    {hostname && (
+      <a
+        href={document.url}
+        target="_blank"
+        rel="noreferrer"
+        className="p-2 hover:bg-muted transition-colors rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        title="Open original URL"
+        aria-label="Open original URL"
+      >
+        <ExternalLink className="w-4 h-4 text-muted-foreground" />
+      </a>
+    )}
+  </div>
+);

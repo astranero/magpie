@@ -1,0 +1,299 @@
+import React, { RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, Search, Check } from 'lucide-react';
+import { isImeComposing } from '../../../lib/ime';
+
+export interface ModelEntry {
+  model: string;
+  /** Group header, e.g. "GitHub Copilot" or "openrouter.ai · your API key". */
+  group?: string;
+  /** Carried through to onSelect untouched (e.g. provider discriminator). */
+  meta?: unknown;
+}
+
+/** Pure so it's unit-testable: case-insensitive substring on model AND group. */
+export function filterModelEntries(entries: ModelEntry[], query: string): ModelEntry[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return entries;
+  return entries.filter(e =>
+    e.model.toLowerCase().includes(q) || (e.group || '').toLowerCase().includes(q));
+}
+
+export function buildModelOptions(
+  entries: ModelEntry[],
+  query: string,
+  allowCustom: boolean,
+): ModelEntry[] {
+  const filtered = filterModelEntries(entries, query);
+  const trimmed = query.trim();
+  if (!allowCustom || !trimmed || filtered.some(e => e.model === trimmed)) {
+    return filtered;
+  }
+  return [...filtered, { model: trimmed, group: 'Custom id' }];
+}
+
+export function attachGroupHeaders(
+  options: ModelEntry[],
+): Array<{ entry: ModelEntry; header?: string }> {
+  let lastGroup: string | undefined;
+  return options.map(entry => {
+    const header = entry.group !== lastGroup ? entry.group : undefined;
+    lastGroup = entry.group;
+    return { entry, header };
+  });
+}
+
+export function useOutsideClick(
+  ref: RefObject<HTMLElement>,
+  active: boolean,
+  onOutside: () => void,
+): void {
+  useEffect(() => {
+    if (!active) return;
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) onOutside();
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [ref, active, onOutside]);
+}
+
+export function useModelDropdownState(
+  entries: ModelEntry[],
+  allowCustom: boolean,
+  onSelect: (entry: ModelEntry) => void,
+) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [active, setActive] = useState(0);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const options = useMemo(() => buildModelOptions(entries, query, allowCustom), [entries, query, allowCustom]);
+  const close = useCallback(() => setOpen(false), []);
+  const toggle = useCallback(() => setOpen(o => !o), []);
+  const pick = useCallback((entry: ModelEntry) => { setOpen(false); onSelect(entry); }, [onSelect]);
+
+  useEffect(() => {
+    if (!open) return;
+    setQuery('');
+    setActive(0);
+    setTimeout(() => searchRef.current?.focus(), 0);
+  }, [open]);
+  useEffect(() => { setActive(0); }, [query]);
+  useOutsideClick(rootRef, open, close);
+  useEffect(() => {
+    listRef.current?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [active]);
+
+  return { open, query, setQuery, active, setActive, rootRef, searchRef, listRef, options, close, toggle, pick };
+}
+
+function getTriggerClassName(variant: 'field' | 'pill', compact: boolean): string {
+  if (variant === 'pill') {
+    return 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-border bg-card hover:bg-accent text-xs font-semibold text-foreground shadow-sm transition-colors';
+  }
+  const sizeClass = compact ? 'h-7 px-2 text-[11px]' : 'h-9 px-3 text-xs';
+  return `w-full flex items-center justify-between gap-2 rounded-lg border border-border bg-background text-left font-mono ${sizeClass} hover:border-primary/50 focus:outline-none focus:border-primary transition-colors`;
+}
+
+function getTriggerLabelClassName(variant: 'field' | 'pill', hasValue: boolean): string {
+  if (variant === 'pill') return 'truncate max-w-[130px] font-sans font-semibold';
+  return `truncate ${hasValue ? 'text-foreground' : 'text-muted-foreground'}`;
+}
+
+export const ModelSelectTrigger: React.FC<{
+  variant: 'field' | 'pill';
+  compact: boolean;
+  open: boolean;
+  value: string;
+  displayLabel: string;
+  placeholder: string;
+  ariaLabel?: string;
+  activeEntry?: ModelEntry;
+  badge?: (entry: ModelEntry) => React.ReactNode;
+  onToggle: () => void;
+}> = ({
+  variant,
+  compact,
+  open,
+  value,
+  displayLabel,
+  placeholder,
+  ariaLabel,
+  activeEntry,
+  badge,
+  onToggle,
+}) => {
+  const showBadge = variant === 'pill' && badge && activeEntry;
+  const iconSize = variant === 'pill' || compact ? 11 : 14;
+  return (
+    <button
+      type="button"
+      aria-haspopup="listbox"
+      aria-expanded={open}
+      aria-label={ariaLabel || placeholder}
+      onClick={onToggle}
+      className={getTriggerClassName(variant, compact)}
+    >
+      {showBadge && badge(activeEntry)}
+      <span className={getTriggerLabelClassName(variant, Boolean(value))}>
+        {displayLabel || placeholder}
+      </span>
+      <ChevronDown size={iconSize} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+    </button>
+  );
+};
+
+const ModelOptionLabel: React.FC<{
+  model: string;
+  isActive: boolean;
+  formatLabel?: (model: string) => string;
+}> = ({ model, isActive, formatLabel }) => {
+  if (!formatLabel) {
+    return <span className="truncate font-mono">{model}</span>;
+  }
+  const subClass = isActive ? 'text-primary/70' : 'text-muted-foreground/60';
+  return (
+    <span className="truncate flex flex-col items-start gap-0.5 min-w-0">
+      <span className="font-sans font-semibold text-xs leading-none truncate w-full">{formatLabel(model)}</span>
+      <span className={`font-mono text-[9px] truncate w-full ${subClass}`}>{model}</span>
+    </span>
+  );
+};
+
+const ModelOptionRow: React.FC<{
+  entry: ModelEntry;
+  header?: string;
+  isSelected: boolean;
+  isActive: boolean;
+  formatLabel?: (model: string) => string;
+  badge?: (entry: ModelEntry) => React.ReactNode;
+  onHover: () => void;
+  onPick: () => void;
+}> = ({ entry, header, isSelected, isActive, formatLabel, badge, onHover, onPick }) => {
+  const rowTone = isActive ? 'bg-primary/10 text-primary' : 'text-foreground hover:bg-muted';
+  return (
+    <>
+      {header && (
+        <div className="px-3 pt-2 pb-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+          {header}
+        </div>
+      )}
+      <button
+        type="button"
+        role="option"
+        aria-selected={isSelected}
+        data-active={isActive || undefined}
+        onMouseEnter={onHover}
+        onClick={onPick}
+        className={`w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors ${rowTone}`}
+      >
+        {!formatLabel && <span className="w-3 shrink-0">{isSelected && <Check size={12} aria-hidden="true" />}</span>}
+        {badge?.(entry)}
+        <ModelOptionLabel model={entry.model} isActive={isActive} formatLabel={formatLabel} />
+        {isSelected && <span className="ml-auto text-[9px] uppercase font-sans shrink-0 text-muted-foreground">Active</span>}
+      </button>
+    </>
+  );
+};
+
+export interface DropdownKeyContext {
+  options: ModelEntry[];
+  active: number;
+  setActive: React.Dispatch<React.SetStateAction<number>>;
+  onPick: (entry: ModelEntry) => void;
+  onClose: () => void;
+}
+
+function handleDropdownKeyDown(e: React.KeyboardEvent, ctx: DropdownKeyContext): void {
+  if (isImeComposing(e)) return; // searching by a CJK model name
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    ctx.setActive(a => Math.min(a + 1, ctx.options.length - 1));
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    ctx.setActive(a => Math.max(a - 1, 0));
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (ctx.options[ctx.active]) ctx.onPick(ctx.options[ctx.active]);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    ctx.onClose();
+  }
+}
+
+export const ModelDropdown: React.FC<{
+  variant: 'field' | 'pill';
+  totalEntries: number;
+  options: ModelEntry[];
+  value: string;
+  query: string;
+  active: number;
+  searchRef: RefObject<HTMLInputElement>;
+  listRef: RefObject<HTMLDivElement>;
+  formatLabel?: (model: string) => string;
+  badge?: (entry: ModelEntry) => React.ReactNode;
+  footer?: React.ReactNode;
+  onQueryChange: (q: string) => void;
+  setActive: React.Dispatch<React.SetStateAction<number>>;
+  onPick: (entry: ModelEntry) => void;
+  onClose: () => void;
+}> = ({
+  variant,
+  totalEntries,
+  options,
+  value,
+  query,
+  active,
+  searchRef,
+  listRef,
+  formatLabel,
+  badge,
+  footer,
+  onQueryChange,
+  setActive,
+  onPick,
+  onClose,
+}) => {
+  const grouped = attachGroupHeaders(options);
+  const posClass = variant === 'pill' ? 'bottom-full left-0 mb-1.5 w-64' : 'mt-1 w-full min-w-[220px]';
+  return (
+    <div
+      className={`absolute z-50 rounded-lg border border-border bg-popover shadow-lg ${posClass}`}
+      onKeyDown={e => handleDropdownKeyDown(e, { options, active, setActive, onPick, onClose })}
+    >
+      <div className="relative flex items-center border-b border-border">
+        <Search size={12} className="absolute left-2.5 text-muted-foreground pointer-events-none" aria-hidden="true" />
+        <input
+          ref={searchRef}
+          type="text"
+          value={query}
+          onChange={e => onQueryChange(e.target.value)}
+          placeholder={`Search ${totalEntries} models…`}
+          aria-label="Search models"
+          className="w-full h-8 bg-transparent pl-8 pr-2 text-xs font-mono placeholder:text-muted-foreground focus:outline-none"
+        />
+      </div>
+      <div ref={listRef} role="listbox" className="max-h-64 overflow-y-auto py-1">
+        {options.length === 0 && (
+          <div className="px-3 py-2 text-[11px] text-muted-foreground font-mono">No models match.</div>
+        )}
+        {grouped.map(({ entry, header }, i) => (
+          <ModelOptionRow
+            key={`${entry.group ?? ''}::${entry.model}`}
+            entry={entry}
+            header={header}
+            isSelected={entry.model === value}
+            isActive={i === active}
+            formatLabel={formatLabel}
+            badge={badge}
+            onHover={() => setActive(i)}
+            onPick={() => onPick(entry)}
+          />
+        ))}
+      </div>
+      {footer}
+    </div>
+  );
+};

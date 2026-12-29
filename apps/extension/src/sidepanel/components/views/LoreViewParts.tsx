@@ -1,0 +1,258 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Cloud, CloudDownload, ExternalLink, Library, BookOpen, FileUp, FolderUp, FileText } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { LocalDocument } from '../../types';
+import { contentHasTag } from '../../../lib/frontmatter';
+import { MagpieEmptyIllustration } from '../BrandMark';
+
+// Machine-gathered research sources (a deep run captures dozens) collapse into
+// one group so they don't bury the user's own curated docs.
+export const isResearchSource = (d: LocalDocument): boolean =>
+  contentHasTag(d.content || '', 'research-source');
+
+export function filterLoreDocuments(list: LocalDocument[], rawQuery: string): LocalDocument[] {
+  const titleFilter = rawQuery.trim().toLowerCase();
+  if (!titleFilter) return list;
+  if (titleFilter.startsWith('tag:')) {
+    const tagToMatch = titleFilter.slice(4).trim();
+    return list.filter(d => (d.content || '').toLowerCase().includes(tagToMatch));
+  }
+  return list.filter(d => d.title.toLowerCase().includes(titleFilter));
+}
+
+export function useConfirmDelete(deleteDoc: (id: string) => void): {
+  confirmDeleteDocId: string | null;
+  handleDeleteClick: (docId: string) => void;
+} {
+  const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
+  const deleteTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (deleteTimerRef.current) window.clearTimeout(deleteTimerRef.current);
+  }, []);
+
+  const handleDeleteClick = (docId: string) => {
+    if (deleteTimerRef.current) window.clearTimeout(deleteTimerRef.current);
+    if (confirmDeleteDocId === docId) {
+      setConfirmDeleteDocId(null);
+      deleteDoc(docId);
+      return;
+    }
+    setConfirmDeleteDocId(docId);
+    deleteTimerRef.current = window.setTimeout(() => setConfirmDeleteDocId(null), 3500);
+  };
+
+  return { confirmDeleteDocId, handleDeleteClick };
+}
+
+export const LoreTabToggle: React.FC<{
+  showLore: boolean;
+  workspaceLabel: string;
+  globalLabel: string;
+  onSelect: (global: boolean) => void;
+}> = ({ showLore, workspaceLabel, globalLabel, onSelect }) => (
+  <div className="flex gap-2 p-4 border-b border-border bg-card shrink-0">
+    <Button
+      variant={!showLore ? 'default' : 'secondary'}
+      className="flex-1 h-8 text-xs"
+      onClick={() => onSelect(false)}
+    >
+      <BookOpen className="w-3.5 h-3.5 mr-1.5" /> {workspaceLabel}
+    </Button>
+    <Button
+      variant={showLore ? 'default' : 'secondary'}
+      className="flex-1 h-8 text-xs"
+      onClick={() => onSelect(true)}
+    >
+      <Library className="w-3.5 h-3.5 mr-1.5" /> {globalLabel}
+    </Button>
+  </div>
+);
+
+function isImportSectionOpen(): boolean {
+  return typeof localStorage === 'undefined' || localStorage.getItem('magpie-section-import') !== 'false';
+}
+
+function saveImportSectionOpen(open: boolean): void {
+  try {
+    localStorage.setItem('magpie-section-import', String(open));
+  } catch {
+    /* ignore */
+  }
+}
+
+export const LoreImportTools: React.FC<{
+  importing: boolean;
+  importMarkdownFiles: () => void;
+  importMarkdownFolder: () => void;
+  importPdfFiles: () => void;
+}> = ({ importing, importMarkdownFiles, importMarkdownFolder, importPdfFiles }) => (
+  <details
+    className="border-b border-border bg-card shrink-0"
+    open={isImportSectionOpen()}
+    onToggle={e => saveImportSectionOpen((e.target as HTMLDetailsElement).open)}
+  >
+    <summary className="px-4 py-1.5 text-xs font-medium text-muted-foreground cursor-pointer select-none hover:text-foreground">
+      Import Tools
+    </summary>
+    <div className="flex gap-2 px-4 pb-2">
+      <Button
+        variant="outline"
+        className="flex-1 h-7 text-[10px] rounded-lg font-medium"
+        onClick={importMarkdownFiles}
+        disabled={importing}
+        title="Import local .md files"
+      >
+        <FileUp className="w-3 h-3 mr-1.5" /> {importing ? 'Importing…' : 'Import .md'}
+      </Button>
+      <Button
+        variant="outline"
+        className="flex-1 h-7 text-[10px] rounded-lg font-medium"
+        onClick={importMarkdownFolder}
+        disabled={importing}
+        title="Import a folder of .md files — relative images are embedded"
+      >
+        <FolderUp className="w-3 h-3 mr-1.5" /> {importing ? 'Importing…' : 'Folder'}
+      </Button>
+      <Button
+        variant="outline"
+        className="flex-1 h-7 text-[10px] rounded-lg font-medium"
+        onClick={importPdfFiles}
+        disabled={importing}
+        title="Import PDFs — text extracted by code, scanned pages read by vision model"
+      >
+        <FileText className="w-3 h-3 mr-1.5" /> PDF
+      </Button>
+    </div>
+  </details>
+);
+
+const LoreEmptyBody: React.FC<{
+  searchQuery: string;
+  showLore: boolean;
+  onClearSearch: () => void;
+}> = ({ searchQuery, showLore, onClearSearch }) => {
+  const trimmed = searchQuery.trim();
+  if (trimmed) {
+    return (
+      <div className="space-y-2">
+        <div className="font-display text-lg text-foreground">No matching sources</div>
+        <p className="text-xs text-muted-foreground leading-relaxed max-w-[240px]">
+          Nothing in {showLore ? 'Global Lore' : 'this workspace'} matched <span className="font-mono text-foreground">"{trimmed}"</span>.
+        </p>
+        <Button variant="outline" size="sm" onClick={onClearSearch} className="mt-1 text-xs">
+          Clear search
+        </Button>
+      </div>
+    );
+  }
+  if (showLore) {
+    return (
+      <div className="space-y-1.5">
+        <div className="font-display text-lg text-foreground">Your Lore is empty</div>
+        <p className="text-xs text-muted-foreground leading-relaxed max-w-[240px]">
+          Everything you capture — pages, PDFs, transcripts — lands here, ready to search and cite.
+          Start with <strong>Capture</strong>, or import files above.
+        </p>
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-1.5">
+      <div className="font-display text-lg text-foreground">Nothing collected here yet</div>
+      <p className="text-xs text-muted-foreground leading-relaxed max-w-[240px]">
+        <strong>Capture</strong> the page you're reading, or pull existing cards in from
+        Global Lore — in chat, <code className="text-primary">/recall &lt;topic&gt;</code> does it for you.
+      </p>
+    </div>
+  );
+};
+
+export const LoreEmptyState: React.FC<{
+  searchQuery: string;
+  showLore: boolean;
+  onClearSearch: () => void;
+}> = ({ searchQuery, showLore, onClearSearch }) => (
+  <div className="flex flex-col items-center justify-center h-full text-center p-8 space-y-4">
+    <MagpieEmptyIllustration size={84} className="text-muted-foreground" />
+    <LoreEmptyBody searchQuery={searchQuery} showLore={showLore} onClearSearch={onClearSearch} />
+  </div>
+);
+
+const ResearchSourceRow: React.FC<{
+  doc: LocalDocument;
+  onDocumentClick: (id: string) => void;
+}> = ({ doc, onDocumentClick }) => (
+  <div className="group/row flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent transition-colors">
+    {doc.favicon ? (
+      <img className="w-3.5 h-3.5 object-contain shrink-0" src={doc.favicon} alt="" />
+    ) : (
+      <FileText size={12} className="text-muted-foreground shrink-0" aria-hidden="true" />
+    )}
+    <button
+      type="button"
+      className="flex-1 min-w-0 text-left text-xs truncate hover:underline"
+      onClick={() => onDocumentClick(doc.id)}
+      title={doc.title}
+    >
+      {doc.title}
+    </button>
+    <span className="text-[10px] font-mono text-muted-foreground shrink-0 tabular-nums">
+      {doc.wordCount.toLocaleString()}w
+    </span>
+    {doc.url && (
+      <button
+        type="button"
+        className="text-muted-foreground hover:text-foreground shrink-0 opacity-0 group-hover/row:opacity-100 focus:opacity-100 transition-opacity"
+        onClick={() => window.open(doc.url, '_blank')}
+        title="Open original source"
+        aria-label={`Open source for ${doc.title}`}
+      >
+        <ExternalLink size={12} />
+      </button>
+    )}
+  </div>
+);
+
+export const ResearchSourcesGroup: React.FC<{
+  docs: LocalDocument[];
+  onDocumentClick: (id: string) => void;
+}> = ({ docs, onDocumentClick }) => (
+  <details className="rounded-lg border border-border bg-card shadow-card overflow-hidden">
+    <summary className="card-rule-thin px-3.5 py-2 text-[11px] font-medium text-muted-foreground cursor-pointer select-none hover:text-foreground">
+      Research sources ({docs.length})
+    </summary>
+    <div className="p-1.5 space-y-0.5 max-h-72 overflow-y-auto no-scrollbar">
+      {docs.map(doc => (
+        <ResearchSourceRow key={doc.id} doc={doc} onDocumentClick={onDocumentClick} />
+      ))}
+    </div>
+  </details>
+);
+
+export const LoreDriveFooter: React.FC<{
+  syncing: boolean;
+  importing: boolean;
+  syncStatus?: string;
+  syncToDrive: () => void;
+  importFromDrive: () => void;
+}> = ({ syncing, importing, syncStatus, syncToDrive, importFromDrive }) => {
+  const busy = syncing || importing;
+  return (
+    <div className="border-t border-border bg-card shrink-0">
+      <div className="flex items-center justify-between p-3">
+        <Button variant="ghost" size="sm" className="h-8 text-xs text-muted-foreground" onClick={syncToDrive} disabled={busy}>
+          {syncing ? 'Syncing...' : <><Cloud size={14} className="mr-1.5" /> Sync to Drive</>}
+        </Button>
+        <Button variant="ghost" size="sm" className="h-8 text-xs text-muted-foreground" onClick={importFromDrive} disabled={busy}>
+          {importing ? 'Importing…' : <><CloudDownload size={14} className="mr-1.5" /> Import from Drive</>}
+        </Button>
+      </div>
+      {!!syncStatus && (
+        <div className="px-3 pb-2 text-[10px] font-mono text-muted-foreground" aria-live="polite">
+          {syncStatus}
+        </div>
+      )}
+    </div>
+  );
+};
