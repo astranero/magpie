@@ -198,11 +198,14 @@ describe('db.ts — project/document integrity, migrations, and concurrency', ()
       { deferEmbed: true }
     );
 
+    let markFirstStarted!: () => void;
+    const firstEmbedStarted = new Promise<void>(r => { markFirstStarted = r; });
     let releaseFirstEmbed!: (val: unknown) => void;
     let callCount = 0;
     sendToOffscreenMock.mockImplementation((msg: any) => {
       callCount++;
       if (callCount === 1) {
+        markFirstStarted();
         return new Promise(r => { releaseFirstEmbed = r; });
       }
       return Promise.resolve({
@@ -212,7 +215,7 @@ describe('db.ts — project/document integrity, migrations, and concurrency', ()
     });
 
     const staleEmbedPromise = embedChunksForDoc(id);
-    await new Promise(r => setTimeout(r, 0));
+    await firstEmbedStarted;
 
     // Concurrent synthesis replaces document content & chunks.
     await updateDocumentContent(id, '# Synthesized\n\nClean notes.', [makeChunk('synthesized chunk', 0)]);
@@ -234,11 +237,16 @@ describe('db.ts — project/document integrity, migrations, and concurrency', ()
       { deferEmbed: true }
     );
 
+    let markEmbedStarted!: () => void;
+    const embedStarted = new Promise<void>(r => { markEmbedStarted = r; });
     let releaseEmbed!: (val: unknown) => void;
-    sendToOffscreenMock.mockImplementation(() => new Promise(r => { releaseEmbed = r; }));
+    sendToOffscreenMock.mockImplementation(() => {
+      markEmbedStarted();
+      return new Promise(r => { releaseEmbed = r; });
+    });
 
     const pendingEmbed = embedChunksForDoc(id);
-    await new Promise(r => setTimeout(r, 0));
+    await embedStarted;
 
     await deleteDocument(id);
     releaseEmbed({ ok: true, embeddings: [new Array(384).fill(0.3)] });
@@ -408,16 +416,19 @@ describe('db.ts — project/document integrity, migrations, and concurrency', ()
   it('prevents duplicate documents when saveDocument races concurrently on the same URL (FILE-14-FILE-14-03)', async () => {
     let releaseFirst!: () => void;
     const gate = new Promise<void>(r => { releaseFirst = r; });
+    let markBothStarted!: () => void;
+    const bothStarted = new Promise<void>(r => { markBothStarted = r; });
     let embedCalls = 0;
     sendToOffscreenMock.mockImplementation(async (msg: any) => {
       embedCalls++;
+      if (embedCalls === 2) markBothStarted();
       if (embedCalls <= 2) await gate;
       return { ok: true, embeddings: (msg.texts as string[]).map(() => new Array(384).fill(0.4)) };
     });
 
     const p1 = saveDocument(makeDoc('https://race-dup.test/same', 'Dup A'), [makeChunk('body A', 0)]);
     const p2 = saveDocument(makeDoc('https://race-dup.test/same', 'Dup B'), [makeChunk('body B', 0)]);
-    await new Promise(r => setTimeout(r, 0));
+    await bothStarted;
     releaseFirst();
 
     const [r1, r2] = await Promise.all([p1, p2]);
