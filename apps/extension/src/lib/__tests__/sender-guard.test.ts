@@ -62,4 +62,27 @@ describe('sender-guard', () => {
       expect(isAllowedRuntimeMessage(action, contentSender, EXT_ID)).toBe(false);
     }
   });
+
+  it('allows Firefox (moz-extension://) and Safari (safari-web-extension://) extension origins while rejecting web tabs', () => {
+    const ffOrigin = 'moz-extension://12345678-1234-4123-8123-123456789abc/';
+    const ffId = 'vesper@astranero.dev';
+    expect(
+      isExtensionOriginSender({ id: ffId, tab: { id: 1 }, url: `${ffOrigin}sidepanel.html` }, ffId, ffOrigin)
+    ).toBe(true);
+    expect(
+      isExtensionOriginSender({ id: ffId, tab: { id: 1 }, url: 'https://evil.example/' }, ffId, ffOrigin)
+    ).toBe(false);
+
+    const safariOrigin = 'safari-web-extension://ABCDEF12-3456-7890-ABCD-EF1234567890/';
+    const safariId = 'ABCDEF12-3456-7890-ABCD-EF1234567890';
+    expect(
+      isExtensionOriginSender({ id: safariId, tab: { id: 3 }, url: `${safariOrigin}sidepanel.html` }, safariId, safariOrigin)
+    ).toBe(true);
+    expect(
+      isAllowedPortSender({ id: safariId, tab: { id: 3 }, url: `${safariOrigin}sidepanel.html` }, safariId, safariOrigin)
+    ).toBe(true);
+    expect(
+      isExtensionOriginSender({ id: safariId, tab: { id: 3 }, url: 'safari-web-extension://OTHER-EXT/sidepanel.html' }, safariId, safariOrigin)
+    ).toBe(false);
+  });
 });

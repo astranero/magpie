@@ -12,17 +12,18 @@ claim links straight back to the source passage.*
 
 [![Build](https://img.shields.io/github/actions/workflow/status/astranero/magpie/verify.yml?style=flat-square&label=build&labelColor=14161C&color=5E6AD2)](https://github.com/astranero/magpie/actions/workflows/verify.yml)
 [![License](https://img.shields.io/badge/license-non--commercial-4F5BD5?style=flat-square&labelColor=14161C)](LICENSE)
-[![Chrome MV3](https://img.shields.io/badge/chrome-MV3-7B8AFF?style=flat-square&labelColor=14161C)](ARCHITECTURE.md)
+[![Cross-Browser MV3](https://img.shields.io/badge/browsers-Chrome%20%C2%B7%20Edge%20%C2%B7%20Brave%20%C2%B7%20Arc%20%C2%B7%20Firefox%20%C2%B7%20Safari-7B8AFF?style=flat-square&labelColor=14161C)](ARCHITECTURE.md)
 [![Local first](https://img.shields.io/badge/data-stays%20local-2E9E6E?style=flat-square&labelColor=14161C)](docs/SECURITY.md)
 
 </div>
 
 ---
 
-A Chrome extension that turns your browser into a focused, local-first research
-library. Capture pages and PDFs, search everything you've collected, chat with
-your sources, and run multi-agent deep research — every claim traced back to
-the exact paragraph it came from.
+A cross-browser MV3 extension (Chrome, Edge, Brave, Arc, Vivaldi, Opera, Firefox,
+and Safari) that turns your browser into a focused, local-first research library.
+Capture pages and PDFs, search everything you've collected, chat with your
+sources, and run multi-agent deep research — every claim traced back to the exact
+paragraph it came from.
 
 ```
    capture  ─→  index  ─→  search  ─→  answer
@@ -101,19 +102,32 @@ and settings migrate seamlessly into **Vesper** on first launch.
 ```bash
 git clone https://github.com/astranero/magpie.git
 cd magpie
-npm install            # npm workspaces monorepo — install from the root
-npm run build:extension
+npm install                # npm workspaces monorepo — install from the root
+npm run build:extension    # Chrome, Edge, Brave, Arc, Vivaldi, Opera → apps/extension/dist
+npm run build:firefox      # Firefox, Zen, Floorp, LibreWolf → apps/extension/dist-firefox
+npm run build:safari       # Safari (macOS / iOS) → apps/extension/dist-safari
+# Or build all browser targets at once:
+npm run build:all-browsers
 ```
 
-The build is cross-platform (macOS, Linux, Windows PowerShell/cmd) and writes to
-`apps/extension/dist`.
+The build is cross-platform (macOS, Linux, Windows PowerShell/cmd).
 
-Then load it:
+### Load in your browser
 
-1. Open `chrome://extensions` (or `edge://extensions`)
-2. Turn on **Developer mode**
-3. **Load unpacked** → select `apps/extension/dist`
-4. Click the Vesper icon (or press `Alt+V` / `Option+V`) to open the side panel
+- **Chrome / Edge / Brave / Arc / Vivaldi / Opera:**
+  1. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`)
+  2. Turn on **Developer mode**
+  3. **Load unpacked** → select `apps/extension/dist`
+  4. Click the Vesper icon (or press `Alt+V` / `Option+V`) to open the side panel
+- **Firefox / Zen / Floorp / LibreWolf (121+):**
+  1. Run `npm run build:firefox`
+  2. Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…**
+  3. Select `apps/extension/dist-firefox/manifest.json`
+  4. Click the Vesper toolbar icon (or press `Alt+V` / `Option+V`) to open the native Firefox sidebar
+- **Safari (macOS 13+ / Safari 16.4+ & iOS):**
+  1. Install Xcode from the Mac App Store and run `./scripts/package-safari.sh`
+  2. Open `safari-app/Vesper/Vesper.xcodeproj` in Xcode and press **Run**
+  3. Enable **Vesper** in **Safari → Settings → Extensions**, then click the Vesper toolbar icon (or press `Option+V`) to toggle the slide-over research drawer
 
 > [!TIP]
 > **Installing with an AI agent?** Point it at

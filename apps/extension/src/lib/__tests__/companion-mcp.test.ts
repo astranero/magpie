@@ -530,4 +530,51 @@ describe('companion-mcp.js security hardening', () => {
       fs.rmSync(binDir, { recursive: true, force: true });
     }
   });
+
+  it('allows Chrome, Firefox (moz-extension://), and Safari (safari-web-extension://) origins while rejecting spoofed origins', async () => {
+    const mod = require(companionPath);
+    const built = mod.createCompanionServer({ authToken: 'cross-browser-token' });
+    server = built.server;
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server!.address() as { port: number }).port;
+
+    for (const origin of [
+      'chrome-extension://abcdefghijklmnopabcdefghijklmnop',
+      'moz-extension://12345678-1234-4123-8123-123456789abc',
+      'safari-web-extension://ABCDEF12-3456-7890-ABCD-EF1234567890',
+    ]) {
+      const ok = await requestRaw(
+        port,
+        'POST',
+        '/mcp',
+        {
+          'Content-Type': 'application/json',
+          Host: `127.0.0.1:${port}`,
+          Origin: origin,
+          Authorization: 'Bearer cross-browser-token',
+        },
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+      );
+      expect(ok.status, `Expected 200 for ${origin}`).toBe(200);
+    }
+
+    for (const badOrigin of [
+      'safari-web-extension://bad.example/path',
+      'https://safari-web-extension.evil.test',
+    ]) {
+      const rejected = await requestRaw(
+        port,
+        'POST',
+        '/mcp',
+        {
+          'Content-Type': 'application/json',
+          Host: `127.0.0.1:${port}`,
+          Origin: badOrigin,
+          Authorization: 'Bearer cross-browser-token',
+        },
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
+      );
+      expect(rejected.status, `Expected 403 for ${badOrigin}`).toBe(403);
+    }
+  });
 });

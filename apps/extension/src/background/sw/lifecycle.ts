@@ -5,6 +5,7 @@
 import { resumePendingEmbeds } from '../../lib/db';
 import { ensureOffscreen as ensureOffscreenDoc, recreateOffscreen } from '../../lib/pdf-parser';
 import { setEnsureOffscreen, setRecreateOffscreen, sendToOffscreen } from '../../lib/offscreen-client';
+import { openOrToggleBrowserPanel, getSidebarAction } from '../../lib/browser-compat';
 import { migrateChromeStorageKeys } from '../../lib/storage-migration';
 import { crumb, dumpCrashLog, installCrashHandlers, installCrumbReceiver } from '../../lib/crash-log';
 import {
@@ -235,21 +236,12 @@ function registerSidepanelActionHandlers(): void {
   chrome.tabs?.onRemoved?.addListener((tabId) => { deleteSidePanelOpen(tabId); });
 
   chrome.action.onClicked.addListener((tab) => {
-    // sidePanel.open() MUST be called synchronously while the user gesture is live.
-    if (!chrome.sidePanel || typeof tab.id !== 'number') return;
-    const tabId = tab.id;
-    if (sidePanelOpen.get(tabId) ?? false) {
-      setSidePanelOpen(tabId, false);
-      chrome.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
-    } else {
-      chrome.sidePanel.setOptions({ tabId, path: 'sidepanel.html', enabled: true })?.catch?.(() => {});
-      chrome.sidePanel.open({ tabId })
-        .then(() => { setSidePanelOpen(tabId, true); })
-        .catch((e) => {
-          console.warn('sidePanel.open failed:', e);
-          setSidePanelOpen(tabId, false);
-        });
-    }
+    // Panel open/toggle MUST be invoked synchronously while the user gesture is live.
+    const tabId = typeof tab?.id === 'number' ? tab.id : undefined;
+    const isOpen = tabId !== undefined ? (sidePanelOpen.get(tabId) ?? false) : false;
+    void openOrToggleBrowserPanel(tabId, isOpen, (nextOpen) => {
+      if (tabId !== undefined) setSidePanelOpen(tabId, nextOpen);
+    });
   });
 }
 
@@ -303,21 +295,34 @@ export function initializeWorkerLifecycle(): void {
   registerContextMenuHandler();
 }
 
+function hasAnyPanelFallback(): boolean {
+  return Boolean(
+    getSidebarAction() ||
+    typeof chrome.tabs?.sendMessage === 'function' ||
+    typeof chrome.windows?.create === 'function' ||
+    typeof chrome.tabs?.create === 'function'
+  );
+}
+
 function toggleSidepanelForTab(tabId: number, sendResponse: (res: unknown) => void): void {
-  if (!chrome.sidePanel?.setOptions || !chrome.sidePanel?.open) {
+  const hasChromiumPanel =
+    typeof chrome.sidePanel?.setOptions === 'function' &&
+    typeof chrome.sidePanel?.open === 'function';
+  if (!hasChromiumPanel && !hasAnyPanelFallback()) {
     sendResponse({ success: false, error: 'sidePanel API unavailable' });
     return;
   }
   const isOpen = sidePanelOpen.get(tabId) ?? false;
-  if (isOpen) {
+  if (hasChromiumPanel && isOpen) {
     setSidePanelOpen(tabId, false);
     chrome.sidePanel.setOptions({ tabId, enabled: false })?.catch?.(() => {});
     sendResponse({ success: true });
     return;
   }
-  chrome.sidePanel.setOptions({ tabId, path: 'sidepanel.html', enabled: true })?.catch?.(() => {});
-  chrome.sidePanel.open({ tabId })
-    .then(() => { setSidePanelOpen(tabId, true); sendResponse({ success: true }); })
+  openOrToggleBrowserPanel(tabId, isOpen, (nextOpen) => { setSidePanelOpen(tabId, nextOpen); })
+    .then((ok) => {
+      sendResponse(ok ? { success: true } : { success: false, error: 'sidePanel API unavailable' });
+    })
     .catch((err) => {
       setSidePanelOpen(tabId, false);
       sendResponse({ success: false, error: String(err) });

@@ -18,6 +18,7 @@ import {
 } from '../../../components/ui/select';
 import { Project, View } from '../../types';
 import { isImeComposing } from '../../../lib/ime';
+import { requestCollapsePanel } from '../../../lib/browser-compat';
 import { VesperMark } from '../BrandMark';
 
 export interface HeaderProps {
@@ -41,7 +42,7 @@ export interface HeaderProps {
 const CollapsePanelButton: React.FC = () => (
   <button
     type="button"
-    onClick={() => window.close()}
+    onClick={() => requestCollapsePanel()}
     className="h-7 w-7 inline-flex items-center justify-center text-muted-foreground/80 hover:text-foreground hover:bg-accent/80 rounded-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     title="Collapse side panel"
     aria-label="Collapse side panel"

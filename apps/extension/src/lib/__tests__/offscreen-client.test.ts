@@ -3,6 +3,8 @@ import {
   sendToOffscreen,
   setEnsureOffscreen,
   setRecreateOffscreen,
+  setLocalOffscreenHandler,
+  hasLocalOffscreenHandler,
   recreateOffscreenSafe,
   closeOffscreenIfIdle,
   isOffscreenBusy,
@@ -15,6 +17,7 @@ import {
  */
 describe('sendToOffscreen serialization mutex', () => {
   beforeEach(() => {
+    setLocalOffscreenHandler(null);
     setEnsureOffscreen(async () => {});
   });
 
@@ -227,5 +230,39 @@ describe('sendToOffscreen serialization mutex', () => {
       'send:after:end',
     ]);
     expect(isOffscreenBusy()).toBe(false);
+  });
+
+  it('dispatches directly to local in-process handler for Firefox/Safari background pages without chrome.runtime.sendMessage', async () => {
+    const sendMessageSpy = vi.fn();
+    (globalThis as any).chrome = { runtime: { sendMessage: sendMessageSpy } };
+
+    let active = 0;
+    let maxActive = 0;
+    const localHandler = vi.fn(async (msg: Record<string, unknown>) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, 4));
+      active--;
+      return { ok: true, echoed: msg.action };
+    });
+
+    setLocalOffscreenHandler(localHandler);
+    expect(hasLocalOffscreenHandler()).toBe(true);
+
+    const results = await Promise.all([
+      sendToOffscreen({ action: 'OFFSCREEN_GET_EMBEDDINGS' }),
+      sendToOffscreen({ action: 'OFFSCREEN_PARSE_HTML' }),
+    ]);
+
+    expect(results).toEqual([
+      { ok: true, echoed: 'OFFSCREEN_GET_EMBEDDINGS' },
+      { ok: true, echoed: 'OFFSCREEN_PARSE_HTML' },
+    ]);
+    expect(maxActive).toBe(1);
+    expect(localHandler).toHaveBeenCalledTimes(2);
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+
+    setLocalOffscreenHandler(null);
+    expect(hasLocalOffscreenHandler()).toBe(false);
   });
 });

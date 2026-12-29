@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build && cross-env CONTENT_ENTRY=content vite build -c vite.content.config.ts && cross-env CONTENT_ENTRY=inject vite build -c vite.content.config.ts && cross-env CONTENT_ENTRY=net-observer vite build -c vite.content.config.ts",
+    "build:firefox": "tsc && cross-env TARGET_BROWSER=firefox vite build && cross-env TARGET_BROWSER=firefox CONTENT_ENTRY=content vite build -c vite.content.config.ts && cross-env TARGET_BROWSER=firefox CONTENT_ENTRY=inject vite build -c vite.content.config.ts && cross-env TARGET_BROWSER=firefox CONTENT_ENTRY=net-observer vite build -c vite.content.config.ts",
+    "build:safari": "tsc && cross-env TARGET_BROWSER=safari vite build && cross-env TARGET_BROWSER=safari CONTENT_ENTRY=content vite build -c vite.content.config.ts && cross-env TARGET_BROWSER=safari CONTENT_ENTRY=inject vite build -c vite.content.config.ts && cross-env TARGET_BROWSER=safari CONTENT_ENTRY=net-observer vite build -c vite.content.config.ts",
+    "build:all": "npm run build && npm run build:firefox && npm run build:safari",
     "preview": "vite preview",
     "test": "vitest run",
     "test:e2e": "playwright test",

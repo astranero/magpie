@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
 import { resolve } from 'path';
+import { getOutDirForBrowser, normalizeBrowserTarget } from './src/lib/manifest-builder';
 
 // Second build pass: content scripts as self-contained bundles.
 // Content scripts run in the page context and cannot use ES module imports,
@@ -10,6 +11,8 @@ import { resolve } from 'path';
 //   returned by chrome.scripting.executeScript (wrapping it breaks YouTube
 //   transcript capture)
 const entry = process.env.CONTENT_ENTRY || 'content';
+const targetBrowser = normalizeBrowserTarget(process.env.TARGET_BROWSER);
+const outDir = getOutDirForBrowser(targetBrowser);
 
 const entries: Record<string, { input: string; fileName: string }> = {
   content: { input: 'src/content/content.ts', fileName: 'content.js' },
@@ -27,6 +30,7 @@ export default defineConfig({
     },
   },
   build: {
+    outDir,
     emptyOutDir: false,
     rollupOptions: {
       input: resolve(__dirname, target.input),

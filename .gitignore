@@ -11,6 +11,9 @@ test-results/
 # Production
 build/
 dist/
+dist-firefox/
+dist-safari/
+safari-app/
 
 # Misc
 .DS_Store

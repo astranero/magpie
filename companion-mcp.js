@@ -50,7 +50,10 @@ function isAllowedHostHeader(hostHeader) {
 }
 
 function isExtensionOrigin(origin) {
-  return typeof origin === 'string' && (/^chrome-extension:\/\/[a-z0-9_-]+$/i.test(origin) || /^moz-extension:\/\/[a-z0-9_-]+$/i.test(origin));
+  return (
+    typeof origin === 'string' &&
+    (/^(?:chrome|moz|safari-web)-extension:\/\/[a-z0-9_-]+$/i.test(origin))
+  );
 }
 
 function isAllowedOriginHeader(origin) {

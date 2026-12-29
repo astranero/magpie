@@ -1,15 +1,25 @@
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, normalizePath, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
+import {
+  buildBrowserManifest,
+  getOutDirForBrowser,
+  normalizeBrowserTarget,
+  type BuildBrowserTarget,
+} from './src/lib/manifest-builder';
 
-// Main build: HTML entries (sidepanel, offscreen) + module service worker.
+// Main build: HTML entries (sidepanel + offscreen/background) for Chrome/Chromium,
+// Firefox (`TARGET_BROWSER=firefox`), and Safari (`TARGET_BROWSER=safari`).
 // Content scripts (content.js, inject.js, net-observer.js) are built by
-// vite.content.config.ts as self-contained bundles.
+// vite.content.config.ts into the same target outDir.
 const BUILD_STAMP = new Date().toISOString().replace('T', ' ').slice(0, 19) + 'Z';
 const CONFIG_DIR = dirname(fileURLToPath(import.meta.url));
+const TARGET_BROWSER: BuildBrowserTarget = normalizeBrowserTarget(process.env.TARGET_BROWSER);
+const OUT_DIR = getOutDirForBrowser(TARGET_BROWSER);
 
 /**
  * Dynamically resolve the ONNX WASM asyncify runtime files via
@@ -55,6 +65,37 @@ function dropDuplicateOnnxWasm(): Plugin {
   };
 }
 
+function emitTargetManifest(target: BuildBrowserTarget): Plugin {
+  return {
+    name: 'emit-target-manifest',
+    generateBundle() {
+      const base = JSON.parse(
+        readFileSync(resolve(CONFIG_DIR, 'src/manifest.json'), 'utf8')
+      ) as Record<string, unknown>;
+      const transformed = buildBrowserManifest(base, target);
+      this.emitFile({
+        type: 'asset',
+        fileName: 'manifest.json',
+        source: JSON.stringify(transformed, null, 2) + '\n',
+      });
+    },
+  };
+}
+
+function buildRollupInputs(target: BuildBrowserTarget): Record<string, string> {
+  if (target === 'chrome') {
+    return {
+      sidepanel: resolve(CONFIG_DIR, 'sidepanel.html'),
+      offscreen: resolve(CONFIG_DIR, 'offscreen.html'),
+      background: resolve(CONFIG_DIR, 'src/background/service-worker.ts'),
+    };
+  }
+  return {
+    sidepanel: resolve(CONFIG_DIR, 'sidepanel.html'),
+    background: resolve(CONFIG_DIR, 'background.html'),
+  };
+}
+
 export default defineConfig({
   define: {
     __BUILD_STAMP__: JSON.stringify(BUILD_STAMP),
@@ -62,12 +103,9 @@ export default defineConfig({
   plugins: [
     react(),
     dropDuplicateOnnxWasm(),
+    emitTargetManifest(TARGET_BROWSER),
     viteStaticCopy({
       targets: [
-        {
-          src: 'src/manifest.json',
-          dest: '.',
-        },
         {
           src: 'src/icons/**/*',
           dest: 'icons',
@@ -82,16 +120,13 @@ export default defineConfig({
     },
   },
   build: {
+    outDir: OUT_DIR,
     modulePreload: { polyfill: false },
     rollupOptions: {
-      input: {
-        sidepanel: resolve(CONFIG_DIR, 'sidepanel.html'),
-        offscreen: resolve(CONFIG_DIR, 'offscreen.html'),
-        background: resolve(CONFIG_DIR, 'src/background/service-worker.ts'),
-      },
+      input: buildRollupInputs(TARGET_BROWSER),
       output: {
         entryFileNames: (chunkInfo) => {
-          if (chunkInfo.name === 'background') {
+          if (TARGET_BROWSER === 'chrome' && chunkInfo.name === 'background') {
             return 'background.js';
           }
           return 'assets/[name]-[hash].js';
@@ -99,6 +134,9 @@ export default defineConfig({
         chunkFileNames: 'assets/[name]-[hash].js',
         assetFileNames: 'assets/[name]-[hash].[ext]',
         manualChunks(id) {
+          if (id.includes('node_modules/pdfjs-dist')) {
+            return 'vendor-pdfjs';
+          }
           if (id.includes('node_modules/katex') || id.includes('node_modules/rehype-katex')) {
             return 'vendor-katex';
           }

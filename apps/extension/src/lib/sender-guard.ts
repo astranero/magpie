@@ -21,18 +21,33 @@ export const CONTENT_SCRIPT_ALLOWED_ACTIONS: ReadonlySet<string> = new Set([
   'capture_current_page_via_hotkey',
 ]);
 
+function resolveExtensionOriginPrefix(
+  extensionId: string,
+  explicitPrefix?: string
+): string {
+  if (explicitPrefix) return explicitPrefix;
+  if (typeof chrome !== 'undefined' && typeof chrome.runtime?.getURL === 'function') {
+    const base = chrome.runtime.getURL('');
+    if (typeof base === 'string' && /^(?:chrome|moz|safari-web)-extension:\/\/[^/]+\/$/.test(base)) {
+      return base;
+    }
+  }
+  return `chrome-extension://${extensionId}/`;
+}
+
 /**
  * Returns true ONLY when the sender belongs to this extension AND executes
- * in an extension-origin page (sidepanel, offscreen document, or an extension
- * page opened in a tab such as during Playwright E2E).
+ * in an extension-origin page (sidepanel, offscreen document, background page,
+ * Safari slide-over drawer iframe, or an extension page opened in a tab).
  */
 export function isExtensionOriginSender(
   sender: RuntimeSenderLike | undefined,
-  extensionId: string
+  extensionId: string,
+  extensionOriginPrefix?: string
 ): boolean {
   if (!sender || !extensionId || sender.id !== extensionId) return false;
   if (!sender.tab) return true;
-  const extPrefix = `chrome-extension://${extensionId}/`;
+  const extPrefix = resolveExtensionOriginPrefix(extensionId, extensionOriginPrefix);
   return typeof sender.url === 'string' && sender.url.startsWith(extPrefix);
 }
 
@@ -43,10 +58,11 @@ export function isExtensionOriginSender(
 export function isAllowedRuntimeMessage(
   action: unknown,
   sender: RuntimeSenderLike | undefined,
-  extensionId: string
+  extensionId: string,
+  extensionOriginPrefix?: string
 ): boolean {
   if (!sender || !extensionId || sender.id !== extensionId) return false;
-  if (isExtensionOriginSender(sender, extensionId)) return true;
+  if (isExtensionOriginSender(sender, extensionId, extensionOriginPrefix)) return true;
   return typeof action === 'string' && CONTENT_SCRIPT_ALLOWED_ACTIONS.has(action);
 }
 
@@ -56,7 +72,8 @@ export function isAllowedRuntimeMessage(
  */
 export function isAllowedPortSender(
   sender: RuntimeSenderLike | undefined,
-  extensionId: string
+  extensionId: string,
+  extensionOriginPrefix?: string
 ): boolean {
-  return isExtensionOriginSender(sender, extensionId);
+  return isExtensionOriginSender(sender, extensionId, extensionOriginPrefix);
 }

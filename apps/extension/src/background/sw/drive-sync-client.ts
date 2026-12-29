@@ -7,6 +7,11 @@ import {
   buildDriveChildrenQuery,
   createMultipartBoundary,
 } from './drive-sync-helpers';
+import {
+  clearFallbackDriveToken,
+  getFallbackDriveToken,
+  shouldFallbackFromGetAuthToken,
+} from './drive-oauth-fallback';
 
 export class DriveApiError extends Error {
   readonly status: number;
@@ -35,6 +40,7 @@ export interface DriveFileEntry {
 }
 
 async function removeCachedToken(token: string): Promise<void> {
+  await clearFallbackDriveToken().catch(() => {});
   if (!chrome.identity?.removeCachedAuthToken) return;
   await new Promise<void>((resolve) => {
     chrome.identity.removeCachedAuthToken({ token }, () => resolve());
@@ -42,17 +48,27 @@ async function removeCachedToken(token: string): Promise<void> {
 }
 
 export function getToken(interactive: boolean): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (!chrome.identity?.getAuthToken) {
-      reject(new Error('Google sign-in is not available. Grant the optional identity permission.'));
-      return;
+  const hasWebAuth = typeof chrome.identity?.launchWebAuthFlow === 'function';
+  if (!chrome.identity?.getAuthToken) {
+    if (hasWebAuth) {
+      return getFallbackDriveToken(interactive);
     }
+    return Promise.reject(
+      new Error('Google sign-in is not available. Grant the optional identity permission.')
+    );
+  }
+  return new Promise((resolve, reject) => {
     chrome.identity.getAuthToken({ interactive }, (token) => {
-      if (chrome.runtime.lastError || !token) {
-        reject(new Error(chrome.runtime.lastError?.message || 'Not authenticated'));
-      } else {
+      if (!chrome.runtime.lastError && token) {
         resolve(token);
+        return;
       }
+      const errMsg = chrome.runtime.lastError?.message || 'Not authenticated';
+      if (hasWebAuth && shouldFallbackFromGetAuthToken(errMsg)) {
+        getFallbackDriveToken(interactive).then(resolve, reject);
+        return;
+      }
+      reject(new Error(errMsg));
     });
   });
 }

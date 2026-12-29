@@ -8,6 +8,22 @@ let offscreenFailureCount = 0;
 const OFFSCREEN_MAX_FAILURES = 3;
 let ensureOffscreenFn: (() => Promise<void>) | null = null;
 let recreateOffscreenFn: (() => Promise<void>) | null = null;
+let localOffscreenHandler: ((message: Record<string, unknown>) => Promise<unknown>) | null = null;
+
+/**
+ * Register an in-process offscreen handler for browsers without `chrome.offscreen`
+ * (Firefox and Safari MV3 background pages), where `background.html` hosts both
+ * the service worker router and the offscreen ONNX/PDF/HTML worker bridge.
+ */
+export function setLocalOffscreenHandler(
+  fn: ((message: Record<string, unknown>) => Promise<unknown>) | null
+): void {
+  localOffscreenHandler = fn;
+}
+
+export function hasLocalOffscreenHandler(): boolean {
+  return localOffscreenHandler !== null;
+}
 
 /**
  * Set the ensureOffscreen function (called from service worker to avoid circular deps)
@@ -128,13 +144,18 @@ export async function sendToOffscreen<T>(message: Record<string, unknown>, timeo
 }
 
 async function sendToOffscreenUnqueued<T>(message: Record<string, unknown>, timeoutMs: number): Promise<T> {
+  const label = String(message.action || 'unknown');
+  if (localOffscreenHandler) {
+    const res = await withTimeout(localOffscreenHandler(message) as Promise<T>, timeoutMs, label);
+    offscreenFailureCount = 0;
+    return res;
+  }
   if (!ensureOffscreenFn) {
     throw new Error('Offscreen ensure function not initialized');
   }
 
   await ensureOffscreenFn();
 
-  const label = String(message.action || 'unknown');
   try {
     const res = await withTimeout(chrome.runtime.sendMessage(message) as Promise<T>, timeoutMs, label);
     offscreenFailureCount = 0;

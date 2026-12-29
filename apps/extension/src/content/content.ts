@@ -12,6 +12,7 @@ import { resolveAbsUrl, tryScrapeAdoBuildLogs, tryScrapeLogPage } from './ado-lo
 import { getSafeFavicon } from './content-favicon';
 import { tryScrapeYouTubePage } from './youtube-transcript';
 import { appendPageExtras } from './page-extras';
+import { toggleVesperDrawer } from './vesper-drawer';
 
 // ─────────────────────────────────────────────
 // Enhanced Content Script — AI Research Assistant
@@ -266,11 +267,11 @@ function safeSendHotkeyMessage(action: string): void {
 // ─────────────────────────────────────────────
 window.addEventListener('keydown', (e) => {
   const code = e.code;
-  if (code !== 'KeyM' && code !== 'KeyC') return;
+  if (code !== 'KeyV' && code !== 'KeyM' && code !== 'KeyC') return;
   if (isTypingTarget(e)) return;
 
-  // Toggle Sidepanel: Alt + M (Option + M on Mac)
-  if (code === 'KeyM' && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+  // Toggle Sidepanel: Alt + V (or legacy Alt + M)
+  if ((code === 'KeyV' || code === 'KeyM') && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
     e.preventDefault();
     e.stopPropagation();
     safeSendHotkeyMessage('toggle_sidepanel');
@@ -285,12 +286,17 @@ window.addEventListener('keydown', (e) => {
 }, true);
 
 // ─────────────────────────────────────────────
-// On-Page Toast Notification System
+// On-Page Toast & Safari Slide-Over Drawer Handlers
 // ─────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   if (request.action === 'SHOW_ONPAGE_TOAST') {
     showOnPageToast(request.message, request.isError);
     sendResponse({ success: true });
+    return false;
+  }
+  if (request.action === 'TOGGLE_INPAGE_DRAWER') {
+    const open = toggleVesperDrawer();
+    sendResponse({ success: true, open });
     return false;
   }
   return false;

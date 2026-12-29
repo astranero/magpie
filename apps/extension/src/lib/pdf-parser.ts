@@ -163,8 +163,11 @@ function startCreateOffscreen(): Promise<void> {
   return createPromise;
 }
 
-/** Ensure the offscreen document exists (idempotent). */
+/** Ensure the offscreen document exists (idempotent; no-op on Firefox/Safari background pages). */
 export async function ensureOffscreen(): Promise<void> {
+  if (typeof chrome === 'undefined' || !chrome.offscreen?.createDocument) {
+    return;
+  }
   while (true) {
     if (recreating) {
       await recreating;

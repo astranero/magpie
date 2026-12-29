@@ -409,8 +409,19 @@ async function parsePdfData(data: Uint8Array, silent?: boolean): Promise<{ pages
 let lastActivity = Date.now();
 let inFlight = 0;
 let idleClosePending = false;
+let hostedInBackgroundPage = false;
 const IDLE_CLOSE_MS = 60_000;
+
+/**
+ * Called by `background-page.ts` on Firefox/Safari where offscreen workers run
+ * inside `background.html` instead of a Chrome `chrome.offscreen` document.
+ */
+export function markHostedInBackgroundPage(): void {
+  hostedInBackgroundPage = true;
+}
+
 setInterval(() => {
+  if (hostedInBackgroundPage) return;
   if (inFlight > 0 || idleClosePending) return; // busy — closing now would kill in-flight work
   if (Date.now() - lastActivity >= IDLE_CLOSE_MS) {
     idleClosePending = true;
@@ -511,10 +522,10 @@ const OFFSCREEN_WORK_HANDLERS: Record<string, WorkHandler> = {
   OFFSCREEN_RECYCLE_WORKER: (_request, sendResponse) => handleRecycleInferenceWorker(sendResponse),
 };
 
-chrome.runtime.onMessage.addListener((request, sender, rawSendResponse) => {
-  if (!isExtensionOriginSender(sender, chrome.runtime?.id || '')) {
-    return false;
-  }
+function handleOffscreenAction(
+  request: Record<string, unknown>,
+  rawSendResponse: (v?: any) => void
+): boolean {
   const action = typeof request?.action === 'string' ? request.action : '';
   // Health/heap probes must NOT reset lastActivity, otherwise periodic pings
   // defeat the 60s idle-close watchdog.
@@ -537,12 +548,32 @@ chrome.runtime.onMessage.addListener((request, sender, rawSendResponse) => {
     rawSendResponse(v);
   };
   try {
-    handler(request as Record<string, unknown>, sendResponse);
+    handler(request, sendResponse);
     return true;
   } catch (err) {
     sendResponse({ ok: false, error: errMessage(err) });
     return true;
   }
+}
+
+/**
+ * In-process dispatch entry point for Firefox/Safari `background.html` pages
+ * where `background` and `offscreen` share one extension page context.
+ */
+export function dispatchOffscreenMessage(request: Record<string, unknown>): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const handled = handleOffscreenAction(request, (res) => resolve(res));
+    if (!handled) {
+      reject(new Error(`Unknown offscreen action: ${String(request?.action || 'none')}`));
+    }
+  });
+}
+
+chrome.runtime.onMessage.addListener((request, sender, rawSendResponse) => {
+  if (!isExtensionOriginSender(sender, chrome.runtime?.id || '')) {
+    return false;
+  }
+  return handleOffscreenAction((request || {}) as Record<string, unknown>, rawSendResponse);
 });
 
 // Model preload now happens inside the inference worker (see its `init`
