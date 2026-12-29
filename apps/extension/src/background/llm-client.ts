@@ -5,25 +5,25 @@
 // fetch — no DB, caches, or worker state. Guarded by e2e/chat.spec.ts.
 
 import { BUILTIN_GEMINI_SENTINEL } from '../lib/provider-detect';
-import { isAllowedProviderUrl } from '../lib/settings';
-import { getValidCopilotToken, COPILOT_API_URL, COPILOT_EDITOR_HEADERS } from '../lib/copilot-auth';
-import { createThinkSplitter, reasoningFromDelta } from '../lib/reasoning-stream';
+import { COPILOT_EDITOR_HEADERS } from '../lib/copilot-auth';
+import {
+  UserContentPart,
+  resolveChatEndpoint,
+  resolveApiKey,
+  parseProviderErrorPayload,
+  providerStatusLabel,
+  providerRetrySuffix,
+  createStreamSink,
+  consumeSseStream,
+  handleJsonStreamFallback,
+  parseImageCompletionMessage,
+} from './llm-helpers';
 
 export async function getProviderSettings(): Promise<Record<string, string>> {
   const s = await chrome.storage.local.get(['customUrl', 'customKey', 'customModel', 'visionModel']);
-  const rawUrl = typeof s.customUrl === 'string' && isAllowedProviderUrl(s.customUrl) ? s.customUrl : '';
-  if (s.customUrl === BUILTIN_GEMINI_SENTINEL) {
-    throw new Error('Built-in Gemini removed. Configure an OpenAI-compatible API endpoint in Settings.');
-  }
+  const endpoint = resolveChatEndpoint(s.customUrl);
   // GitHub Copilot SSO: sentinel key triggers token resolution from the stored OAuth token
-  let apiKey = s.customKey || '';
-  const isCopilot = apiKey === '__copilot_sso__';
-  if (isCopilot) {
-    try { apiKey = await getValidCopilotToken(); }
-    catch (e: any) { throw new Error(`Copilot SSO: ${e.message || 'token refresh failed'} — sign in again in Settings.`); }
-  }
-  const effectiveUrl = rawUrl || (s.customUrl === COPILOT_API_URL ? COPILOT_API_URL : '');
-  const endpoint = effectiveUrl ? (effectiveUrl.endsWith('/chat/completions') ? effectiveUrl : `${effectiveUrl.replace(/\/+$/, '')}/chat/completions`) : '';
+  const { apiKey, isCopilot } = await resolveApiKey(s.customKey);
   return {
     apiKey,
     endpoint,
@@ -60,55 +60,49 @@ export function buildProviderHeaders(apiKey: string, isCopilot: boolean): Record
  * raw dump used to be shown verbatim in the chat panel. Exported for tests.
  */
 export function formatProviderError(status: number, body: string): string {
-  let detail = (body || '').trim();
-  let retryAfter: number | undefined;
-  try {
-    const parsed = JSON.parse(detail);
-    const e = parsed?.error ?? parsed;
-    const msg = typeof e?.message === 'string' ? e.message.trim() : '';
-    const raw = typeof e?.metadata?.raw === 'string' ? e.metadata.raw.trim() : '';
-    detail = (raw && (!msg || /provider returned error|internal error|unknown/i.test(msg))) ? raw : (msg || raw || detail);
-    const ra = e?.metadata?.retry_after_seconds ?? parsed?.retry_after_seconds;
-    if (typeof ra === 'number' && ra > 0) retryAfter = ra;
-  } catch { /* not JSON — keep the raw text */ }
-  detail = detail.replace(/\s+/g, ' ').slice(0, 280);
-  const label =
-    status === 401 ? 'Provider rejected the API key (401)' :
-    status === 402 ? 'Provider needs credits (402)' :
-    status === 429 ? 'Provider rate-limited the request (429)' :
-    status >= 500 ? `Provider is having trouble (${status})` :
-    `Provider error ${status}`;
-  const retry = retryAfter ? ` Retry in ~${Math.ceil(retryAfter)}s.` : (status === 429 ? ' Wait a moment and retry, or add your own API key in Settings.' : '');
-  return `${label}: ${detail}${retry}`;
+  const trimmed = (body || '').trim();
+  const { detail, retryAfter } = parseProviderErrorPayload(trimmed);
+  const clean = detail.replace(/\s+/g, ' ').slice(0, 280);
+  return `${providerStatusLabel(status)}: ${clean}${providerRetrySuffix(status, retryAfter)}`;
 }
 
-export async function chatWithCustom(systemPrompt: string, history: any[], userPrompt: string, signal?: AbortSignal, modelOverride?: string): Promise<string> {
+async function postProviderCompletion(
+  payload: Record<string, unknown>,
+  signal?: AbortSignal,
+  modelOverride?: string,
+): Promise<Response> {
   const { apiKey, endpoint, model: defaultModel, isCopilot } = await getProviderSettings();
   const model = modelOverride || defaultModel;
   if (!endpoint) throw new Error('Custom endpoint missing.');
 
   const headers = buildProviderHeaders(apiKey, !!isCopilot);
-
   const res = await fetch(endpoint, {
     method: 'POST',
     headers,
     signal,
-    body: JSON.stringify({
-      model: model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        ...history,
-        { role: 'user', content: userPrompt }
-      ],
-      temperature: 0.2
-    })
+    body: JSON.stringify({ model, ...payload }),
   });
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
     throw new Error(formatProviderError(res.status, errText));
   }
+  return res;
+}
 
+export async function chatWithCustom(systemPrompt: string, history: any[], userPrompt: string, signal?: AbortSignal, modelOverride?: string): Promise<string> {
+  const res = await postProviderCompletion(
+    {
+      messages: [
+        { role: 'system', content: systemPrompt },
+        ...history,
+        { role: 'user', content: userPrompt }
+      ],
+      temperature: 0.2
+    },
+    signal,
+    modelOverride,
+  );
   const data = await res.json();
   return data.choices?.[0]?.message?.content || 'No response from Custom provider.';
 }
@@ -136,152 +130,30 @@ export async function chatWithCustomStream(
    * given, replaces `userPrompt` as the user message content so a vision model
    * can read the attachment. `userPrompt` is still used for the fallback text.
    */
-  userContent?: Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>,
+  userContent?: Array<UserContentPart>,
 ): Promise<void> {
-  // F1: coalesce SSE tokens to reduce IPC/render pressure.
-  const FLUSH_MS = 40;
-  const FLUSH_CHARS = 128;
-  let deltaBuf = '';
-  let flushTimer: ReturnType<typeof setTimeout> | null = null;
-  const flush = () => {
-    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-    if (!deltaBuf) return;
-    const chunk = deltaBuf;
-    deltaBuf = '';
-    onDeltaRaw(chunk);
-  };
-  const scheduleFlush = () => {
-    if (flushTimer) return;
-    flushTimer = setTimeout(flush, FLUSH_MS);
-  };
-  const onDelta = (delta: string) => {
-    deltaBuf += delta;
-    if (deltaBuf.length >= FLUSH_CHARS) flush();
-    else scheduleFlush();
-  };
-
-  // Reasoning gets its own coalescing buffer. It must NOT share the answer's:
-  // interleaving the two would reorder text within each stream.
-  let reasonBuf = '';
-  let reasonTimer: ReturnType<typeof setTimeout> | null = null;
-  const flushReasoning = () => {
-    if (reasonTimer) { clearTimeout(reasonTimer); reasonTimer = null; }
-    if (!reasonBuf) return;
-    const chunk = reasonBuf;
-    reasonBuf = '';
-    onReasoningRaw?.(chunk);
-  };
-  const onReasoning = (delta: string) => {
-    if (!onReasoningRaw || !delta) return;
-    reasonBuf += delta;
-    if (reasonBuf.length >= FLUSH_CHARS) flushReasoning();
-    else if (!reasonTimer) reasonTimer = setTimeout(flushReasoning, FLUSH_MS);
-  };
-
-  // Some runtimes inline the trace as <think>…</think> inside `content` instead
-  // of using a separate field, and the tags arrive split across chunks.
-  const think = createThinkSplitter();
-  /** Route one `content` delta: answer text out, inline reasoning diverted. */
-  const onContent = (raw: string) => {
-    const { answer, reasoning } = think.push(raw);
-    if (reasoning) onReasoning(reasoning);
-    if (answer) onDelta(answer);
-  };
-  /** End of stream: release any tail the splitter was holding back. */
-  const flushThink = () => {
-    const { answer, reasoning } = think.flush();
-    if (reasoning) onReasoning(reasoning);
-    if (answer) onDelta(answer);
-  };
-
-  signal.addEventListener('abort', () => {
-    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-    if (reasonTimer) { clearTimeout(reasonTimer); reasonTimer = null; }
-  }, { once: true });
-
-  const { apiKey, endpoint, model: defaultModel, isCopilot } = await getProviderSettings();
-  const model = modelOverride || defaultModel;
-  if (!endpoint) throw new Error('Custom endpoint missing.');
-
-  const headers = buildProviderHeaders(apiKey, !!isCopilot);
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    signal,
-    body: JSON.stringify({
-      model,
+  const sink = createStreamSink(onDeltaRaw, onReasoningRaw, signal);
+  const userMessage = userContent && userContent.length ? userContent : userPrompt;
+  const res = await postProviderCompletion(
+    {
       messages: [
         { role: 'system', content: systemPrompt },
         ...history,
-        { role: 'user', content: userContent && userContent.length ? userContent : userPrompt }
+        { role: 'user', content: userMessage }
       ],
       temperature: 0.2,
       stream: true
-    })
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(formatProviderError(res.status, errText));
-  }
+    },
+    signal,
+    modelOverride,
+  );
 
   const contentType = res.headers.get('content-type') || '';
   if (!res.body || !contentType.includes('event-stream')) {
-    const data = await res.json();
-    const msg = data.choices?.[0]?.message;
-    const sep = reasoningFromDelta(msg);
-    if (sep) onReasoningRaw?.(sep);
-    const text = msg?.content || '';
-    // Non-streaming providers still inline <think> blocks — split before
-    // publishing, or the trace lands in the answer.
-    if (text) { onContent(text); flushThink(); flush(); }
-    flushReasoning();
+    await handleJsonStreamFallback(res, sink);
     return;
   }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const payload = trimmed.slice(5).trim();
-        if (payload === '[DONE]') { flushThink(); flush(); flushReasoning(); return; }
-        try {
-          const json = JSON.parse(payload);
-          const choice = json.choices?.[0];
-          // Reasoning arrives on its own field (DeepSeek: reasoning_content,
-          // OpenRouter: reasoning). Before this, only `content` was read — so
-          // an R1-class model streamed nothing at all until it stopped thinking.
-          const reason = reasoningFromDelta(choice?.delta) || reasoningFromDelta(choice?.message);
-          if (reason) onReasoning(reason);
-          const delta = choice?.delta?.content ?? choice?.message?.content ?? '';
-          if (delta) onContent(delta);
-        } catch {
-          // Incomplete JSON split across reads — skip rather than crash.
-        }
-      }
-    }
-    flushThink();
-    flush();
-    flushReasoning();
-  } catch (err) {
-    flushThink();
-    flush();
-    flushReasoning();
-    throw err;
-  }
+  await consumeSseStream(res.body, sink);
 }
 
 // ─────────────────────────────────────────────
@@ -318,17 +190,8 @@ export async function chatWithImages(
   signal: AbortSignal,
   modelOverride?: string,
 ): Promise<{ text: string; images: string[] }> {
-  const { apiKey, endpoint, model: defaultModel, isCopilot } = await getProviderSettings();
-  const model = modelOverride || defaultModel;
-  if (!endpoint) throw new Error('Custom endpoint missing.');
-  const headers = buildProviderHeaders(apiKey, !!isCopilot);
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    signal,
-    body: JSON.stringify({
-      model,
+  const res = await postProviderCompletion(
+    {
       messages: [
         { role: 'system', content: systemPrompt },
         ...history,
@@ -337,38 +200,12 @@ export async function chatWithImages(
       // The hint that asks for image output. Only sent on this opted-in path.
       modalities: ['image', 'text'],
       temperature: 0.7,
-    }),
-  });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(formatProviderError(res.status, errText));
-  }
-
+    },
+    signal,
+    modelOverride,
+  );
   const data = await res.json();
-  const msg = data.choices?.[0]?.message ?? {};
-  const images: string[] = [];
-
-  // Shape 1: a top-level images array (OpenRouter image models).
-  for (const im of (Array.isArray(msg.images) ? msg.images : [])) {
-    const url = typeof im === 'string' ? im : im?.image_url?.url ?? im?.url;
-    if (typeof url === 'string' && url.startsWith('data:image/')) images.push(url);
-  }
-
-  // Shape 2: image_url content parts. `content` may be a string or an array.
-  let text = '';
-  if (typeof msg.content === 'string') {
-    text = msg.content;
-  } else if (Array.isArray(msg.content)) {
-    for (const part of msg.content) {
-      if (part?.type === 'text' && typeof part.text === 'string') text += part.text;
-      else if (part?.type === 'image_url') {
-        const url = part.image_url?.url;
-        if (typeof url === 'string' && url.startsWith('data:image/')) images.push(url);
-      }
-    }
-  }
-
-  return { text: text.trim(), images };
+  return parseImageCompletionMessage(data.choices?.[0]?.message ?? {});
 }
 
 /**
@@ -380,21 +217,11 @@ export async function chatWithImages(
 export async function chatWithTools(
   messages: any[], tools: ToolDef[], signal?: AbortSignal, modelOverride?: string
 ): Promise<{ toolCalls: ToolCall[]; content: string; assistantMessage: any }> {
-  const { apiKey, endpoint, model: defaultModel, isCopilot } = await getProviderSettings();
-  const model = modelOverride || defaultModel;
-  if (!endpoint) throw new Error('Custom endpoint missing.');
-  const headers = buildProviderHeaders(apiKey, !!isCopilot);
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
+  const res = await postProviderCompletion(
+    { messages, tools, tool_choice: 'auto', temperature: 0.2 },
     signal,
-    body: JSON.stringify({ model, messages, tools, tool_choice: 'auto', temperature: 0.2 }),
-  });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(formatProviderError(res.status, errText));
-  }
+    modelOverride,
+  );
   const data = await res.json();
   const msg = data.choices?.[0]?.message ?? {};
   const toolCalls: ToolCall[] = Array.isArray(msg.tool_calls)

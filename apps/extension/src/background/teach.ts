@@ -15,28 +15,58 @@
 // returns to these to review.
 
 import { getProject, updateProjectRules, listDocuments, linkDocumentToProject, saveDocument, deleteDocument, getChatHistory } from '../lib/db';
-import { buildFrontmatter, splitFrontmatter } from '../lib/frontmatter';
+import { buildFrontmatter } from '../lib/frontmatter';
 import { chatWithCustom } from './llm-client';
+import {
+  MISSION_OPEN,
+  MISSION_CLOSE,
+  PEDAGOGY,
+  PageContext,
+  PriorLesson,
+  SyllabusStep,
+  QuizQuestion,
+  Flashcard,
+  GradeVerdict,
+  GradeResult,
+  parseSyllabus,
+  nextStep,
+  parseQuizBlock,
+  parseFlashcards,
+  parseGrade,
+  parseMissionBlock,
+  upsertMissionBlock,
+  removeMissionBlock,
+  frontmatterField,
+  priorLessons,
+  nextLessonNumber,
+  parseLessonResponse,
+  researchSourceText,
+  findSyllabus,
+  isVagueTopic,
+  fallbackSubject,
+  buildFlashcardDocument,
+  buildSyllabusDocument,
+} from './teach-helpers';
 
-/** Delimited so a mission can be rewritten without clobbering the user's own
- *  workspace rules, which live in the same field and are theirs, not ours. */
-export const MISSION_OPEN = '<!-- magpie:mission -->';
-export const MISSION_CLOSE = '<!-- /magpie:mission -->';
-
-export interface PriorLesson { number: number; title: string; covers: string }
-
-/** One step of a course syllabus built from the workspace's research. */
-export interface SyllabusStep { n: number; title: string; covers: string; goal: string }
-
-/** One interactive quiz question. `mcq` is checked locally; `open` is LLM-graded. */
-export interface QuizQuestion {
-  type: 'mcq' | 'open';
-  prompt: string;
-  options?: string[];     // mcq: the choices
-  answerIndex?: number;   // mcq: index into options
-  modelAnswer?: string;   // open: the reference answer to grade against / reveal
-  explanation?: string;   // why the answer is right (shown after submit)
-}
+export {
+  MISSION_OPEN,
+  MISSION_CLOSE,
+  parseSyllabus,
+  nextStep,
+  parseQuizBlock,
+  parseFlashcards,
+  parseGrade,
+  parseMissionBlock,
+  upsertMissionBlock,
+  removeMissionBlock,
+  priorLessons,
+  nextLessonNumber,
+  parseLessonResponse,
+  researchSourceText,
+  findSyllabus,
+  isVagueTopic,
+};
+export type { PriorLesson, SyllabusStep, QuizQuestion, Flashcard, GradeVerdict, GradeResult };
 
 export interface TeachResult {
   lessonNumber: number;
@@ -52,117 +82,6 @@ export interface TeachResult {
   syllabus?: SyllabusStep[];
   /** True once every syllabus step has a lesson. */
   courseComplete?: boolean;
-}
-
-const SYLLABUS_OPEN = '<!-- magpie:syllabus -->';
-
-/** Extract the bodies of ```json / ``` fenced code blocks, in order. */
-function fencedBlocks(raw: string): string[] {
-  const out: string[] = [];
-  const re = /```(?:json)?\s*([\s\S]*?)```/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw || '')) !== null) out.push(m[1].trim());
-  return out;
-}
-
-/**
- * Parse a syllabus from LLM output (or a saved syllabus doc): the first fenced
- * JSON block that is an array (or `{steps:[…]}`) of `{title, covers, goal}`.
- * Steps are renumbered by order so `n` is always dense and 1-based. Returns []
- * on anything malformed — the caller then falls back to un-syllabused teaching.
- */
-export function parseSyllabus(raw: string): SyllabusStep[] {
-  for (const block of fencedBlocks(raw)) {
-    try {
-      const parsed = JSON.parse(block);
-      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.steps) ? parsed.steps : null;
-      if (!arr) continue;
-      const out: SyllabusStep[] = [];
-      for (const s of arr) {
-        if (!s || typeof s.title !== 'string' || !s.title.trim()) continue;
-        out.push({
-          n: out.length + 1,
-          title: s.title.trim().slice(0, 120),
-          covers: String(s.covers ?? '').trim().slice(0, 300),
-          goal: String(s.goal ?? '').trim().slice(0, 300),
-        });
-      }
-      if (out.length >= 2) return out.slice(0, 8);
-    } catch { /* try the next fence */ }
-  }
-  return [];
-}
-
-/** The next step to teach = the one whose number matches the next lesson. */
-export function nextStep(prior: PriorLesson[], steps: SyllabusStep[]): SyllabusStep | null {
-  if (steps.length === 0) return null;
-  const n = nextLessonNumber(prior);
-  return steps.find(s => s.n === n) ?? null;
-}
-
-/** Validate + normalize one quiz question; null if unusable. */
-function normalizeQuestion(q: any): QuizQuestion | null {
-  if (!q || typeof q.prompt !== 'string' || !q.prompt.trim()) return null;
-  const prompt = q.prompt.trim().slice(0, 500);
-  const explanation = typeof q.explanation === 'string' ? q.explanation.trim().slice(0, 500) : undefined;
-  if (q.type === 'mcq') {
-    const options = Array.isArray(q.options)
-      ? q.options.map((o: any) => String(o).trim()).filter(Boolean).slice(0, 6)
-      : [];
-    const answerIndex = Number.isInteger(q.answerIndex) ? q.answerIndex : -1;
-    if (options.length < 2 || answerIndex < 0 || answerIndex >= options.length) return null;
-    return { type: 'mcq', prompt, options, answerIndex, explanation };
-  }
-  // Anything not a valid mcq is treated as an open question, IF it has a model answer.
-  const modelAnswer = typeof q.modelAnswer === 'string' ? q.modelAnswer.trim()
-    : typeof q.answer === 'string' ? q.answer.trim() : '';
-  if (!modelAnswer) return null;
-  return { type: 'open', prompt, modelAnswer: modelAnswer.slice(0, 800), explanation };
-}
-
-/**
- * Parse the quiz JSON block out of a model reply. Fails soft to [] so a lesson
- * is still delivered when the model omits or mangles the block — the quiz is a
- * bonus, never a gate on teaching.
- */
-export function parseQuizBlock(raw: string): QuizQuestion[] {
-  for (const block of fencedBlocks(raw)) {
-    try {
-      const parsed = JSON.parse(block);
-      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.questions) ? parsed.questions : null;
-      if (!arr) continue;
-      const out = arr.map(normalizeQuestion).filter(Boolean) as QuizQuestion[];
-      if (out.length) return out.slice(0, 6);
-    } catch { /* try the next fence */ }
-  }
-  return [];
-}
-
-/** One flashcard: a recall cue (front) and its answer (back). */
-export interface Flashcard { front: string; back: string; hint?: string }
-
-/** Parse a flashcard deck from a model reply's fenced JSON. Fails soft to []. */
-export function parseFlashcards(raw: string): Flashcard[] {
-  for (const block of fencedBlocks(raw)) {
-    try {
-      const parsed = JSON.parse(block);
-      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.cards) ? parsed.cards : null;
-      if (!arr) continue;
-      const out: Flashcard[] = [];
-      for (const c of arr) {
-        if (!c || typeof c.front !== 'string' || typeof c.back !== 'string') continue;
-        const front = c.front.trim(), back = c.back.trim();
-        if (!front || !back) continue;
-        out.push({
-          front: front.slice(0, 300),
-          back: back.slice(0, 800),
-          hint: typeof c.hint === 'string' && c.hint.trim() ? c.hint.trim().slice(0, 200) : undefined,
-        });
-      }
-      if (out.length >= 2) return out.slice(0, 40);
-    } catch { /* try the next fence */ }
-  }
-  return [];
 }
 
 /** Smart deck generation: atomic, recall-forcing cards grounded in the material. */
@@ -182,22 +101,19 @@ async function generateFlashcards(topic: string, sourceText: string): Promise<Fl
   return parseFlashcards(raw);
 }
 
-/**
- * `/flashcard [topic]` — build a study deck from the workspace's research (or the
- * current page as a fallback), save it to Lore, and return the cards for the
- * in-panel deck player.
- */
-export async function handleFlashcards(
-  request: Record<string, unknown>,
-  pageContext?: { title: string; url: string; markdown: string } | null
-): Promise<Record<string, unknown>> {
-  const projectId = String(request.projectId || '');
-  let topic = String(request.topic || '').trim();
-  const chatId = String(request.chatId || '');
-  if (!projectId) throw new Error('No workspace selected');
-  if (isVagueTopic(topic)) topic = '';
+async function resolveLastUserTopic(chatId: string): Promise<string> {
+  if (!chatId) return '';
+  const history = await getChatHistory(chatId).catch(() => []);
+  const lastUser = [...history].reverse().find((m: any) => m.role === 'user' && !m.text.startsWith('/'));
+  return lastUser ? lastUser.text.trim() : '';
+}
 
-  const docs = await listDocuments(projectId);
+async function resolveFlashcardSource(
+  docs: Array<{ title: string; content: string }>,
+  topic: string,
+  chatId: string,
+  pageContext?: PageContext | null,
+): Promise<{ material: string; subject: string }> {
   let material = researchSourceText(docs);
   let subject = topic;
 
@@ -206,152 +122,55 @@ export async function handleFlashcards(
     material = `# ${pageContext.title}\n\n${pageContext.markdown}`.slice(0, 16000);
     subject = subject || pageContext.title;
   }
-  if (!subject && chatId) {
-    const history = await getChatHistory(chatId).catch(() => []);
-    const lastUser = [...history].reverse().find((m: any) => m.role === 'user' && !m.text.startsWith('/'));
-    if (lastUser) subject = lastUser.text.trim().slice(0, 120);
+  if (!subject) {
+    const fromChat = await resolveLastUserTopic(chatId);
+    if (fromChat) subject = fromChat.slice(0, 120);
   }
+  return { material, subject };
+}
+
+async function saveFlashcardDeck(
+  projectId: string,
+  subject: string,
+  cards: Flashcard[],
+): Promise<{ title: string; docId: string }> {
+  const { title, content } = buildFlashcardDocument(subject, cards);
+  const { id } = await saveDocument({
+    title, url: '', content,
+    capturedAt: new Date().toISOString(), favicon: '', wordCount: cards.length, syncedToDrive: false,
+  }, []).catch(() => ({ id: '' } as any));
+  if (id) await linkDocumentToProject(projectId, id).catch(() => {});
+  return { title, docId: id };
+}
+
+/**
+ * `/flashcard [topic]` — build a study deck from the workspace's research (or the
+ * current page as a fallback), save it to Lore, and return the cards for the
+ * in-panel deck player.
+ */
+export async function handleFlashcards(
+  request: Record<string, unknown>,
+  pageContext?: PageContext | null,
+): Promise<Record<string, unknown>> {
+  const projectId = String(request.projectId || '');
+  if (!projectId) throw new Error('No workspace selected');
+
+  const rawTopic = String(request.topic || '').trim();
+  const topic = isVagueTopic(rawTopic) ? '' : rawTopic;
+  const chatId = String(request.chatId || '');
+  const docs = await listDocuments(projectId);
+  const { material, subject } = await resolveFlashcardSource(docs, topic, chatId, pageContext);
+
   if (material.trim().length < 200) {
     throw new Error('No study material yet — capture a page or run /deepresearch first, then /flashcard.');
   }
 
-  const cards = await generateFlashcards(subject || project(docs), material);
+  const cards = await generateFlashcards(subject || fallbackSubject(docs), material);
   if (cards.length < 2) throw new Error("Couldn't build a deck from the material — add more sources and try again.");
 
-  const title = `Flashcards: ${(subject || 'Study deck').slice(0, 80)}`;
-  const body = `# ${title}\n\n${cards.map((c, i) => `**${i + 1}. ${c.front}**\n\n${c.back}`).join('\n\n')}\n\n\`\`\`json\n${JSON.stringify(cards)}\n\`\`\`\n`;
-  const { id } = await saveDocument({
-    title, url: '', content: buildFrontmatter({ title, type: 'flashcards', wordCount: cards.length }) + body,
-    capturedAt: new Date().toISOString(), favicon: '', wordCount: cards.length, syncedToDrive: false,
-  }, []).catch(() => ({ id: '' } as any));
-  if (id) await linkDocumentToProject(projectId, id).catch(() => {});
-
-  return { title, cards, docId: id };
+  const { title, docId } = await saveFlashcardDeck(projectId, subject, cards);
+  return { title, cards, docId };
 }
-
-/** Small helper: a readable subject when nothing else is known. */
-function project(docs: Array<{ title: string }>): string {
-  return docs[0]?.title?.slice(0, 60) || 'this workspace';
-}
-
-export type GradeVerdict = 'correct' | 'partial' | 'incorrect';
-export interface GradeResult { verdict: GradeVerdict; feedback: string }
-
-/** Parse the grader's reply: "VERDICT: correct|partial|incorrect" + a why line. */
-export function parseGrade(raw: string): GradeResult {
-  const v = /verdict:\s*(correct|partial|incorrect)/i.exec(raw || '');
-  const verdict = (v?.[1]?.toLowerCase() as GradeVerdict) || 'partial';
-  const feedback = (raw || '')
-    .replace(/^\s*verdict:.*$/im, '')
-    .replace(/```[\s\S]*?```/g, '')
-    .trim()
-    .slice(0, 600) || 'No feedback returned.';
-  return { verdict, feedback };
-}
-
-/** Pull the mission out of a workspace's rules, if a course was started here. */
-export function parseMissionBlock(rules: string | undefined): string | null {
-  if (!rules) return null;
-  const start = rules.indexOf(MISSION_OPEN);
-  const end = rules.indexOf(MISSION_CLOSE);
-  if (start === -1 || end === -1 || end < start) return null;
-  const body = rules.slice(start + MISSION_OPEN.length, end).trim();
-  return body || null;
-}
-
-/**
- * Write the mission into the rules, replacing any previous one. Anything the
- * user wrote themselves is preserved verbatim — their rules are not ours to
- * rewrite, and silently dropping them would be a nasty surprise.
- */
-export function upsertMissionBlock(rules: string | undefined, mission: string): string {
-  const block = `${MISSION_OPEN}\n${mission.trim()}\n${MISSION_CLOSE}`;
-  const existing = rules || '';
-  const start = existing.indexOf(MISSION_OPEN);
-  const end = existing.indexOf(MISSION_CLOSE);
-  if (start !== -1 && end !== -1 && end > start) {
-    return (existing.slice(0, start) + block + existing.slice(end + MISSION_CLOSE.length)).trim();
-  }
-  return existing.trim() ? `${existing.trim()}\n\n${block}` : block;
-}
-
-/** Strip the mission block from a workspace's rules, leaving the user's own. */
-export function removeMissionBlock(rules: string | undefined): string {
-  const existing = rules || '';
-  const start = existing.indexOf(MISSION_OPEN);
-  const end = existing.indexOf(MISSION_CLOSE);
-  if (start === -1 || end === -1 || end < start) return existing.trim();
-  return (existing.slice(0, start) + existing.slice(end + MISSION_CLOSE.length)).replace(/\n{3,}/g, '\n\n').trim();
-}
-
-/** Read a single frontmatter field. Tolerates quoted and bare values. */
-function frontmatterField(content: string, key: string): string {
-  const m = new RegExp(`^${key}:\\s*(.+)$`, 'm').exec(content.slice(0, 1200));
-  if (!m) return '';
-  return m[1].trim().replace(/^["']|["']$/g, '');
-}
-
-/**
- * Lessons already taught in this workspace, oldest first. Drives both the
- * numbering and the zone of proximal development — you cannot pitch the next
- * lesson correctly without knowing what the learner already has.
- */
-export function priorLessons(docs: Array<{ title: string; content: string }>): PriorLesson[] {
-  return docs
-    .filter(d => frontmatterField(d.content, 'type') === 'lesson')
-    .map(d => ({
-      number: parseInt(frontmatterField(d.content, 'lesson') || '0', 10) || 0,
-      title: d.title.replace(/^Lesson\s+\d+:\s*/i, '').trim() || d.title,
-      covers: frontmatterField(d.content, 'covers'),
-    }))
-    .sort((a, b) => a.number - b.number);
-}
-
-export function nextLessonNumber(prior: PriorLesson[]): number {
-  return prior.reduce((max, l) => Math.max(max, l.number), 0) + 1;
-}
-
-/** Split the model's reply into its title, what it covers, and the lesson body. */
-export function parseLessonResponse(raw: string): { title: string; covers: string; body: string } | null {
-  const titleMatch = /^TITLE:\s*(.+)$/m.exec(raw);
-  const coversMatch = /^COVERS:\s*(.+)$/m.exec(raw);
-  const bodyMatch = /^LESSON:\s*$/m.exec(raw);
-  if (!titleMatch || !bodyMatch) return null;
-  const body = raw.slice(bodyMatch.index + bodyMatch[0].length).trim();
-  if (body.length < 120) return null;   // a lesson this short taught nothing
-  return {
-    title: titleMatch[1].trim().slice(0, 120),
-    covers: (coversMatch?.[1] || '').trim().slice(0, 200),
-    body,
-  };
-}
-
-const PEDAGOGY = `
-Teaching principles — these are what separate a lesson from a lecture:
-
-- Aim at STORAGE strength, not fluency. Re-reading feels like learning and isn't; the
-  learner walks away confident and empty-handed. Build retention through desirable
-  difficulty: make them retrieve from memory rather than recognize.
-- ONE tangible win per lesson. Working memory is small, and a lesson that teaches three
-  things usually teaches none. Short and finishable beats comprehensive.
-- Ground every lesson in the mission. Untethered from why they care, lessons drift
-  abstract and the learner cannot tell what to do next.
-- Teach only the knowledge the skill requires, then make them practise it. For
-  acquisition difficulty is the enemy — it eats the working memory needed to understand.
-  For practice difficulty is the tool — effortful retrieval is what makes it stick.
-- Cite sources for factual claims, and recommend ONE high-quality primary source to read
-  or watch. Do not rely on your own recall for facts a learner will build on.
-- If you write quiz options, make them the same length. Unequal lengths let the learner
-  pattern-match the answer instead of knowing it, which tests nothing.
-- Never put answers where the learner can see them while reading the question. An answer
-  in view turns retrieval back into recognition and the practice stops working. Put them
-  at the very end under a "## Answers" heading, after the source recommendation.
-- Stay inside the one win. Material that belongs to the NEXT lesson should be left for it —
-  a lesson that previews the sequel spoils it and leaves the sequel with nothing to teach.
-  Name the boundary instead ("we'll cover the write cost next time") when it helps.
-- Write plain markdown. LaTeX renders as raw source here, so write "O(log n)", not "$O(\\log n)$".
-  Use \`##\` for section headings consistently.
-`.trim();
 
 /**
  * Draft a mission from the learner's opening request. The original skill blocks
@@ -360,7 +179,7 @@ Teaching principles — these are what separate a lesson from a lecture:
  * we commit to an explicit, stated mission and invite correction — the learner
  * sees exactly what was assumed and can redirect in one message.
  */
-async function draftMission(topic: string, workspaceTitle: string, pageContext?: { title: string; url: string; markdown: string }): Promise<string> {
+async function draftMission(topic: string, workspaceTitle: string, pageContext?: PageContext): Promise<string> {
   const sys =
     'You infer a learner\'s real goal from how they describe what they want to learn.\n\n' +
     'Write 2-4 sentences covering: what they want to be able to DO (concrete capability, not ' +
@@ -374,41 +193,6 @@ async function draftMission(topic: string, workspaceTitle: string, pageContext?:
   }
   const out = await chatWithCustom(sys, [], user);
   return out.trim().slice(0, 1200);
-}
-
-/**
- * Concatenated text of the workspace's RESEARCH (captures, reports) — never
- * lessons/syllabus. A course is built from what we actually gathered, so the
- * model teaches the material and cites it rather than relying on its own recall.
- */
-export function researchSourceText(docs: Array<{ title: string; content: string }>, cap = 14000): string {
-  const parts: string[] = [];
-  for (const d of docs) {
-    const type = frontmatterField(d.content, 'type');
-    if (type === 'lesson' || type === 'syllabus') continue;
-    const body = (splitFrontmatter(d.content).body || d.content).trim();
-    if (body.length < 40) continue;
-    parts.push(`# ${d.title}\n\n${body}`);
-    if (parts.join('\n\n').length > cap) break;
-  }
-  return parts.join('\n\n---\n\n').slice(0, cap);
-}
-
-/** The saved course syllabus for this workspace, if one was built. */
-export function findSyllabus(docs: Array<{ title: string; content: string }>): SyllabusStep[] {
-  const doc = docs.find(d => frontmatterField(d.content, 'type') === 'syllabus');
-  return doc ? parseSyllabus(doc.content) : [];
-}
-
-/**
- * A vague reference ("about this topic", "this", "it") is not a real subject —
- * it points at "what we've been doing here", i.e. the workspace's research.
- * Treat it as unspecified so the research drives the course, not the literal words.
- */
-export function isVagueTopic(t: string): boolean {
-  const s = (t || '').trim();
-  if (!s) return true;
-  return /^(about\s+)?(this|that|it|these|those|the)(\s+(topic|research|report|subject|stuff|thing|material|paper|study))?[.?!]*$/i.test(s);
 }
 
 /**
@@ -475,11 +259,18 @@ export async function gradeAnswer(prompt: string, modelAnswer: string, userAnswe
   return parseGrade(raw);
 }
 
-async function writeLesson(
-  mission: string, topic: string, lessonNumber: number, prior: PriorLesson[],
-  pageContext?: { title: string; url: string; markdown: string },
-  step?: SyllabusStep | null, sourceText?: string
-): Promise<{ title: string; covers: string; body: string }> {
+interface WriteLessonInput {
+  mission: string;
+  topic: string;
+  lessonNumber: number;
+  prior: PriorLesson[];
+  pageContext?: PageContext;
+  step?: SyllabusStep | null;
+  sourceText?: string;
+}
+
+async function writeLesson(input: WriteLessonInput): Promise<{ title: string; covers: string; body: string }> {
+  const { mission, topic, lessonNumber, prior, pageContext, step, sourceText } = input;
   const history = prior.length
     ? prior.map(l => `- Lesson ${l.number}: ${l.title}${l.covers ? ` — covers ${l.covers}` : ''}`).join('\n')
     : '(none yet — this is the first lesson)';
@@ -510,12 +301,16 @@ async function writeLesson(
   const materialBlock = sourceText
     ? `\n\nMATERIAL (teach FROM this — it is the learner's own research; use its specifics, do not rely on your own recall):\n${sourceText.slice(0, 8000)}`
     : '';
+  const pageBlock = pageContext
+    ? `\n\nCURRENT PAGE CONTEXT (the learner asked about this page — write the lesson around it):\nTitle: ${pageContext.title}\nURL: ${pageContext.url}\nContent:\n${pageContext.markdown.slice(0, 4000)}`
+    : '';
+  const requestText = step ? (step.goal || step.title) : (topic || '(no specific request — choose the best next lesson)');
   const user =
     `MISSION (why they are learning this):\n${mission}\n\n` +
     stepBlock +
     `LESSONS SO FAR:\n${history}\n\n` +
-    `THIS REQUEST: ${step ? step.goal || step.title : (topic || '(no specific request — choose the best next lesson)')}` +
-    (pageContext ? `\n\nCURRENT PAGE CONTEXT (the learner asked about this page — write the lesson around it):\nTitle: ${pageContext.title}\nURL: ${pageContext.url}\nContent:\n${pageContext.markdown.slice(0, 4000)}` : '') +
+    `THIS REQUEST: ${requestText}` +
+    pageBlock +
     materialBlock;
 
   const raw = await chatWithCustom(sys, [], user);
@@ -524,112 +319,80 @@ async function writeLesson(
   return parsed;
 }
 
-/**
- * `/teach <topic>` — establish the mission on first use, then write and SAVE the
- * next lesson into this workspace.
- */
-export async function handleTeach(request: Record<string, unknown>, pageContext?: { title: string; url: string; markdown: string } | null): Promise<Record<string, unknown>> {
-  const projectId = String(request.projectId || '');
-  let topic = String(request.topic || '').trim();
-  const chatId = String(request.chatId || '');
-  if (!projectId) throw new Error('No workspace selected');
-
-  const project = await getProject(projectId);
-  if (!project) throw new Error('Workspace not found');
-
-  // `/teach reset` — wipe the course (mission + syllabus + lessons) so the NEXT
-  // /teach rebuilds from the workspace's research. The escape hatch for a course
-  // that was seeded from the wrong signal.
-  if (topic.toLowerCase() === 'reset') {
-    await updateProjectRules(projectId, removeMissionBlock(project.rules)).catch(() => {});
-    const docs = await listDocuments(projectId);
-    let deleted = 0;
-    for (const d of docs) {
-      const type = frontmatterField(d.content, 'type');
-      if (type === 'syllabus' || type === 'lesson') { await deleteDocument(d.id).catch(() => {}); deleted++; }
-    }
-    return { reset: true, deleted } as unknown as Record<string, unknown>;
-  }
-
-  // "/teach about this topic" points at the research, not the literal words —
-  // drop a vague arg so it can't misdirect the mission.
-  if (isVagueTopic(topic)) topic = '';
-
-  if (!topic && chatId) {
-    const history = await getChatHistory(chatId).catch(() => []);
-    const lastUser = [...history].reverse().find((m: any) => m.role === 'user' && !m.text.startsWith('/'));
-    if (lastUser) {
-      topic = lastUser.text.trim();
-    }
-  }
-
+async function resetCourse(projectId: string, projectRules?: string): Promise<Record<string, unknown>> {
+  await updateProjectRules(projectId, removeMissionBlock(projectRules)).catch(() => {});
   const docs = await listDocuments(projectId);
-  const prior = priorLessons(docs);
-  const lessonNumber = nextLessonNumber(prior);
-  // The workspace's research: the ground truth for what a course teaches.
-  const sourceText = researchSourceText(docs);
-
-  let mission = parseMissionBlock(project.rules);
-  let missionCreated = false;
-  if (!mission) {
-    if (sourceText.length > 400) {
-      // Ground the mission in the RESEARCH, not the current tab — the research is
-      // what they want to learn; the page they happen to be on is incidental.
-      mission = await draftMissionFromResearch(sourceText, topic, project.title || 'this workspace');
-    } else {
-      if (!topic) {
-        throw new Error('Tell me what you want to learn — e.g. `/teach spaced repetition for language learning`');
-      }
-      mission = await draftMission(topic, project.title || 'this workspace', pageContext || undefined);
-    }
-    await updateProjectRules(projectId, upsertMissionBlock(project.rules, mission));
-    missionCreated = true;
-  }
-
-  // Build a course FROM the workspace's research the first time — so /teach
-  // walks the report in easy steps instead of teaching from the model's recall.
-  let syllabus = findSyllabus(docs);
-  let syllabusJustBuilt: SyllabusStep[] | undefined;
-  if (syllabus.length === 0 && sourceText.length > 400) {
-    const built = await buildSyllabus(mission, sourceText);
-    if (built.length >= 2) {
-      const body = `${SYLLABUS_OPEN}\n\n# Course plan\n\n${built.map(s => `${s.n}. **${s.title}** — ${s.covers || s.goal}`).join('\n')}\n\n\`\`\`json\n${JSON.stringify(built)}\n\`\`\`\n`;
-      const { id } = await saveDocument({
-        title: 'Course plan', url: '', content: buildFrontmatter({ title: 'Course plan', type: 'syllabus', wordCount: built.length }) + body,
-        capturedAt: new Date().toISOString(), favicon: '', wordCount: built.length, syncedToDrive: false,
-      }, []).catch(() => ({ id: '' } as any));
-      if (id) await linkDocumentToProject(projectId, id).catch(() => {});
-      syllabus = built;
-      syllabusJustBuilt = built;
+  let deleted = 0;
+  for (const d of docs) {
+    const type = frontmatterField(d.content, 'type');
+    if (type === 'syllabus' || type === 'lesson') {
+      await deleteDocument(d.id).catch(() => {});
+      deleted++;
     }
   }
+  return { reset: true, deleted } as unknown as Record<string, unknown>;
+}
 
-  const step = nextStep(prior, syllabus);
-  // Course finished: every step has a lesson. Report done rather than inventing more.
-  if (syllabus.length > 0 && !step) {
-    return {
-      lessonNumber, title: '', docId: '', mission, missionCreated, covers: '', quiz: [],
-      courseComplete: true,
-      body: `You've completed all ${syllabus.length} steps of this course 🎉 Ask me anything you want to go deeper on, or start a new topic with \`/teach\`.`,
-    } satisfies TeachResult as unknown as Record<string, unknown>;
+async function ensureCourseMission(
+  projectId: string,
+  project: { title?: string; rules?: string },
+  sourceText: string,
+  topic: string,
+  pageContext?: PageContext | null,
+): Promise<{ mission: string; missionCreated: boolean }> {
+  const existing = parseMissionBlock(project.rules);
+  if (existing) return { mission: existing, missionCreated: false };
+
+  const workspaceTitle = project.title || 'this workspace';
+  let mission: string;
+  if (sourceText.length > 400) {
+    // Ground the mission in the RESEARCH, not the current tab — the research is
+    // what they want to learn; the page they happen to be on is incidental.
+    mission = await draftMissionFromResearch(sourceText, topic, workspaceTitle);
+  } else {
+    if (!topic) {
+      throw new Error('Tell me what you want to learn — e.g. `/teach spaced repetition for language learning`');
+    }
+    mission = await draftMission(topic, workspaceTitle, pageContext || undefined);
   }
+  await updateProjectRules(projectId, upsertMissionBlock(project.rules, mission));
+  return { mission, missionCreated: true };
+}
 
-  const { title, covers, body } = await writeLesson(
-    mission, topic, lessonNumber, prior, pageContext || undefined, step, step ? sourceText : undefined
-  );
+async function ensureCourseSyllabus(
+  projectId: string,
+  docs: Array<{ title: string; content: string }>,
+  mission: string,
+  sourceText: string,
+): Promise<{ syllabus: SyllabusStep[]; syllabusJustBuilt?: SyllabusStep[] }> {
+  const existing = findSyllabus(docs);
+  if (existing.length > 0 || sourceText.length <= 400) return { syllabus: existing };
 
-  // A retrieval-practice quiz for the chat layer (interactive). The saved lesson
-  // keeps its own readable practice/answers; the quiz is a bonus, never a gate.
-  const quiz = await generateQuiz(topic || step?.title || title, title, body);
+  const built = await buildSyllabus(mission, sourceText);
+  if (built.length < 2) return { syllabus: existing };
 
-  const docTitle = `Lesson ${lessonNumber}: ${title}`;
-  const wordCount = body.split(/\s+/).filter(Boolean).length;
+  const content = buildSyllabusDocument(built);
+  const { id } = await saveDocument({
+    title: 'Course plan', url: '', content,
+    capturedAt: new Date().toISOString(), favicon: '', wordCount: built.length, syncedToDrive: false,
+  }, []).catch(() => ({ id: '' } as any));
+  if (id) await linkDocumentToProject(projectId, id).catch(() => {});
+  return { syllabus: built, syllabusJustBuilt: built };
+}
+
+async function persistLessonDoc(
+  projectId: string,
+  lessonNumber: number,
+  lesson: { title: string; covers: string; body: string },
+): Promise<string> {
+  const docTitle = `Lesson ${lessonNumber}: ${lesson.title}`;
+  const wordCount = lesson.body.split(/\s+/).filter(Boolean).length;
   const content = buildFrontmatter({
     title: docTitle,
     type: 'lesson',
     wordCount,
-    extra: { lesson: lessonNumber, covers },
-  }) + body;
+    extra: { lesson: lessonNumber, covers: lesson.covers },
+  }) + lesson.body;
 
   const { id: docId } = await saveDocument({
     title: docTitle,
@@ -641,6 +404,88 @@ export async function handleTeach(request: Record<string, unknown>, pageContext?
     syncedToDrive: false,
   }, []);
   await linkDocumentToProject(projectId, docId);
+  return docId;
+}
 
-  return { lessonNumber, title, docId, mission, missionCreated, body, covers, quiz, syllabus: syllabusJustBuilt } satisfies TeachResult as unknown as Record<string, unknown>;
+async function resolveTeachTopic(rawTopic: string, chatId: string): Promise<string> {
+  // "/teach about this topic" points at the research, not the literal words —
+  // drop a vague arg so it can't misdirect the mission.
+  const topic = isVagueTopic(rawTopic) ? '' : rawTopic;
+  if (topic) return topic;
+  return resolveLastUserTopic(chatId);
+}
+
+interface DeliverLessonInput {
+  projectId: string;
+  mission: string;
+  missionCreated: boolean;
+  topic: string;
+  lessonNumber: number;
+  prior: PriorLesson[];
+  pageContext?: PageContext | null;
+  step: SyllabusStep | null;
+  sourceText: string;
+  syllabusJustBuilt?: SyllabusStep[];
+}
+
+async function deliverNextLesson(input: DeliverLessonInput): Promise<TeachResult> {
+  const { projectId, mission, missionCreated, topic, lessonNumber, prior, pageContext, step, sourceText, syllabusJustBuilt } = input;
+  const lesson = await writeLesson({
+    mission, topic, lessonNumber, prior,
+    pageContext: pageContext || undefined,
+    step,
+    sourceText: step ? sourceText : undefined,
+  });
+  const quizTopic = topic || step?.title || lesson.title;
+  const quiz = await generateQuiz(quizTopic, lesson.title, lesson.body);
+  const docId = await persistLessonDoc(projectId, lessonNumber, lesson);
+
+  return {
+    lessonNumber, title: lesson.title, docId, mission, missionCreated,
+    body: lesson.body, covers: lesson.covers, quiz, syllabus: syllabusJustBuilt,
+  };
+}
+
+/**
+ * `/teach <topic>` — establish the mission on first use, then write and SAVE the
+ * next lesson into this workspace.
+ */
+export async function handleTeach(
+  request: Record<string, unknown>,
+  pageContext?: PageContext | null,
+): Promise<Record<string, unknown>> {
+  const projectId = String(request.projectId || '');
+  if (!projectId) throw new Error('No workspace selected');
+
+  const project = await getProject(projectId);
+  if (!project) throw new Error('Workspace not found');
+
+  const rawTopic = String(request.topic || '').trim();
+  // `/teach reset` — wipe the course (mission + syllabus + lessons) so the NEXT
+  // /teach rebuilds from the workspace's research.
+  if (rawTopic.toLowerCase() === 'reset') return resetCourse(projectId, project.rules);
+
+  const topic = await resolveTeachTopic(rawTopic, String(request.chatId || ''));
+  const docs = await listDocuments(projectId);
+  const prior = priorLessons(docs);
+  const lessonNumber = nextLessonNumber(prior);
+  const sourceText = researchSourceText(docs);
+
+  const { mission, missionCreated } = await ensureCourseMission(projectId, project, sourceText, topic, pageContext);
+  const { syllabus, syllabusJustBuilt } = await ensureCourseSyllabus(projectId, docs, mission, sourceText);
+
+  const step = nextStep(prior, syllabus);
+  if (syllabus.length > 0 && !step) {
+    return {
+      lessonNumber, title: '', docId: '', mission, missionCreated, covers: '', quiz: [],
+      courseComplete: true,
+      body: `You've completed all ${syllabus.length} steps of this course 🎉 Ask me anything you want to go deeper on, or start a new topic with \`/teach\`.`,
+    } satisfies TeachResult as unknown as Record<string, unknown>;
+  }
+
+  const result = await deliverNextLesson({
+    projectId, mission, missionCreated, topic, lessonNumber,
+    prior, pageContext, step, sourceText, syllabusJustBuilt,
+  });
+  return result as unknown as Record<string, unknown>;
 }
