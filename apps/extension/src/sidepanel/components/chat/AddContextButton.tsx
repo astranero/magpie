@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { FileText, Image as ImageIcon, Paperclip } from 'lucide-react';
+import { Bookmark, FileText, Image as ImageIcon, Paperclip } from 'lucide-react';
 
 const ContextMenuOption: React.FC<{
   icon: React.ReactNode;
@@ -29,17 +29,28 @@ const ContextMenuOption: React.FC<{
 
 const AddContextMenu: React.FC<{
   id: string;
+  pageContextTitle?: string | null;
+  onCapturePage?: () => void;
   onUploadPdf?: () => void;
   onUploadMarkdown?: () => void;
   onPickImage?: () => void;
   onClose: () => void;
-}> = ({ id, onUploadPdf, onUploadMarkdown, onPickImage, onClose }) => (
+}> = ({ id, pageContextTitle, onCapturePage, onUploadPdf, onUploadMarkdown, onPickImage, onClose }) => (
   <div
     id={id}
     role="menu"
     aria-label="Add files"
     className="absolute bottom-full left-0 mb-1.5 w-64 rounded-xl border border-border bg-popover text-popover-foreground shadow-card p-1.5 z-[100] flex flex-col gap-1 animate-in fade-in slide-in-from-bottom-2 motion-reduce:animate-none"
   >
+    {onCapturePage && pageContextTitle && (
+      <ContextMenuOption
+        icon={<Bookmark size={16} />}
+        iconBgClass="bg-primary/12 text-primary group-hover:bg-primary/20"
+        title="Capture Current Page"
+        description={pageContextTitle.length > 52 ? `${pageContextTitle.slice(0, 52)}…` : pageContextTitle}
+        onClick={() => { onCapturePage(); onClose(); }}
+      />
+    )}
     <ContextMenuOption
       icon={<FileText size={16} />}
       iconBgClass="bg-red-500/10 text-red-500 group-hover:bg-red-500/20"
@@ -59,7 +70,7 @@ const AddContextMenu: React.FC<{
         icon={<ImageIcon size={16} />}
         iconBgClass="bg-emerald-500/10 text-emerald-600 group-hover:bg-emerald-500/20"
         title="Attach image"
-        description="Send with your message. Needs a vision model."
+        description="Send with your message (or paste with Cmd/Ctrl+V)."
         onClick={onPickImage}
       />
     )}
@@ -92,12 +103,14 @@ function useMenuDismiss(
   }, [isOpen, containerRef, triggerRef, onClose]);
 }
 
-/** Paperclip menu for uploading PDF/Markdown sources or attaching an image. */
+/** Paperclip menu for capturing the current page, uploading PDF/Markdown sources, or attaching an image. */
 export const AddContextButton: React.FC<{
+  pageContextTitle?: string | null;
+  onCapturePage?: () => void;
   onUploadMarkdown?: () => void;
   onUploadPdf?: () => void;
   onAttachImage?: (file: File) => void;
-}> = ({ onUploadMarkdown, onUploadPdf, onAttachImage }) => {
+}> = ({ pageContextTitle, onCapturePage, onUploadMarkdown, onUploadPdf, onAttachImage }) => {
   const [isOpen, setIsOpen] = useState(false);
   const menuId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -137,6 +150,8 @@ export const AddContextButton: React.FC<{
       {isOpen && (
         <AddContextMenu
           id={menuId}
+          pageContextTitle={pageContextTitle}
+          onCapturePage={onCapturePage}
           onUploadPdf={onUploadPdf}
           onUploadMarkdown={onUploadMarkdown}
           onPickImage={onAttachImage ? () => imageInputRef.current?.click() : undefined}

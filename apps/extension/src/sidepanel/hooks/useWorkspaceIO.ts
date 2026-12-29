@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef } from 'react';
 import type { TFunction } from 'i18next';
 import i18n from '../../i18n';
+import { buildSavedNoteMarkdown, formatChatTranscriptMarkdown, type ExportableChatTurn } from '../../lib/chat-export';
 import { contentHasTag } from '../../lib/frontmatter';
+import {
+  buildMarkdownBundle,
+  classifyDroppedFiles,
+  collectMarkdownFromFileList,
+  pickFilesViaInput,
+  triggerTextFileDownload,
+} from '../../lib/file-picker-fallback';
 import { collectDirectoryFiles, inlineRelativeImages } from '../../lib/import-helpers';
 import type { LocalDocument, Project } from '../types';
 import { msg, sanitizeSegment, type ShowToastFn } from './sidepanelUtils';
@@ -160,15 +168,21 @@ async function collectFolderMarkdownFiles(
   return files;
 }
 
+type PdfFileSource = FileSystemFileHandle | File;
+
+async function resolvePdfFile(source: PdfFileSource): Promise<File> {
+  return 'getFile' in source && typeof source.getFile === 'function' ? source.getFile() : (source as File);
+}
+
 export async function streamPdfsToOpfs(
-  handles: FileSystemFileHandle[]
+  handles: PdfFileSource[]
 ): Promise<Array<{ name: string; opfsName: string; size: number }>> {
   const root = await navigator.storage.getDirectory();
   const files: Array<{ name: string; opfsName: string; size: number }> = [];
   const createdNames: string[] = [];
   try {
     for (const h of handles) {
-      const file: File = await h.getFile();
+      const file = await resolvePdfFile(h);
       const opfsName = `import-${crypto.randomUUID?.() ?? Date.now()}.pdf`;
       const fh = await root.getFileHandle(opfsName, { create: true });
       createdNames.push(opfsName);
@@ -278,16 +292,44 @@ export async function runSendImportedFiles(
   void ctx.loadDocuments(ctx.activeProjectId);
 }
 
+async function exportWorkspaceAsSingleMarkdownBundle(
+  ctx: UseWorkspaceIOArgs,
+  wsTitle: string,
+  docs: LocalDocument[]
+): Promise<void> {
+  const resolved = await Promise.all(
+    docs.map(async (doc) => {
+      const content = doc.content || '';
+      if (!content.includes('vesper-img://') && !content.includes('magpie-img://')) {
+        return { title: doc.title, url: doc.url, capturedAt: doc.capturedAt, content };
+      }
+      const res = await msg('LIST_DOC_IMAGES', { docId: doc.id }).catch(() => null);
+      const imgs = ((res as { images?: Array<{ imgId: string; dataUrl: string }> } | null)?.images || []);
+      const dataById = new Map(imgs.map((im) => [im.imgId, im.dataUrl]));
+      const inlined = content.replace(INTERNAL_IMG_REF_RE, (m, id: string) => dataById.get(id) ?? m);
+      return { title: doc.title, url: doc.url, capturedAt: doc.capturedAt, content: inlined };
+    })
+  );
+  const wsName = sanitizeSegment(wsTitle) || 'workspace';
+  const fileName = `${wsName}-export.md`;
+  triggerTextFileDownload(fileName, buildMarkdownBundle(wsTitle || 'Vesper Workspace', resolved));
+  ctx.showToast('success', `Exported ${resolved.length} source(s) as ${fileName}`);
+}
+
 export async function runExportWorkspaceToFolder(ctx: UseWorkspaceIOArgs): Promise<void> {
-  if (typeof window.showDirectoryPicker !== 'function') {
-    ctx.showToast('error', "This browser can't open a folder picker — use a Chromium browser.");
+  const project = ctx.projects.find((p) => p.id === ctx.activeProjectId);
+  const exportableDocs = ctx.documents.filter(
+    (doc) => doc.content && !contentHasTag(doc.content, 'research-source')
+  );
+  if (exportableDocs.length === 0) {
+    ctx.showToast('error', 'Nothing to export in this workspace yet.');
     return;
   }
-  const project = ctx.projects.find((p) => p.id === ctx.activeProjectId);
-  const files = ctx.documents
-    .filter((doc) => doc.content && !contentHasTag(doc.content, 'research-source'))
-    .map((doc) => ({ id: doc.id, name: doc.title, content: doc.content }));
-  if (files.length === 0) { ctx.showToast('error', 'Nothing to export in this workspace yet.'); return; }
+  if (typeof window.showDirectoryPicker !== 'function') {
+    await exportWorkspaceAsSingleMarkdownBundle(ctx, project?.title || '', exportableDocs);
+    return;
+  }
+  const files = exportableDocs.map((doc) => ({ id: doc.id, name: doc.title, content: doc.content }));
   try {
     const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
     const wsName = sanitizeSegment(project?.title || '') || 'workspace';
@@ -314,22 +356,25 @@ export async function runExportWorkspaceToFolder(ctx: UseWorkspaceIOArgs): Promi
   }
 }
 
-async function runImportMarkdownFiles(ctx: UseWorkspaceIOArgs): Promise<void> {
-  if (typeof window.showOpenFilePicker !== 'function') {
-    ctx.showToast('error', "This browser can't open a file picker — use a Chromium browser.");
-    return;
-  }
-  try {
+async function pickMarkdownSources(): Promise<File[]> {
+  if (typeof window.showOpenFilePicker === 'function') {
     const handles = await window.showOpenFilePicker({
       multiple: true,
       types: [{ description: 'Markdown', accept: { 'text/markdown': ['.md', '.markdown'] } }],
     });
+    return Promise.all(handles.map((h) => h.getFile()));
+  }
+  return pickFilesViaInput({ accept: '.md,.markdown,text/markdown', multiple: true });
+}
+
+export async function runImportMarkdownFiles(ctx: UseWorkspaceIOArgs): Promise<void> {
+  try {
+    const picked = await pickMarkdownSources();
+    if (picked.length === 0) return;
     ctx.setImporting(true);
-    const files: Array<{ name: string; content: string }> = [];
-    for (const handle of handles) {
-      const file: File = await handle.getFile();
-      files.push({ name: file.name, content: await file.text() });
-    }
+    const files = await Promise.all(
+      picked.map(async (file) => ({ name: file.name, content: await file.text() }))
+    );
     await runSendImportedFiles(ctx, files);
   } catch (err: unknown) {
     if ((err as { name?: string })?.name !== 'AbortError') ctx.showToast('error', 'Import failed');
@@ -338,15 +383,19 @@ async function runImportMarkdownFiles(ctx: UseWorkspaceIOArgs): Promise<void> {
   }
 }
 
-async function runImportMarkdownFolder(ctx: UseWorkspaceIOArgs): Promise<void> {
-  if (typeof window.showDirectoryPicker !== 'function') {
-    ctx.showToast('error', "This browser can't open a folder picker — use a Chromium browser.");
-    return;
-  }
+export async function runImportMarkdownFolder(ctx: UseWorkspaceIOArgs): Promise<void> {
   try {
-    const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
-    ctx.setImporting(true);
-    const files = await collectFolderMarkdownFiles(dirHandle);
+    let files: Array<{ name: string; content: string }>;
+    if (typeof window.showDirectoryPicker === 'function') {
+      const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
+      ctx.setImporting(true);
+      files = await collectFolderMarkdownFiles(dirHandle);
+    } else {
+      const picked = await pickFilesViaInput({ directory: true, multiple: true });
+      if (picked.length === 0) return;
+      ctx.setImporting(true);
+      files = await collectMarkdownFromFileList(picked);
+    }
     if (files.length === 0) { ctx.showToast('error', 'No .md files found in that folder'); return; }
     await runSendImportedFiles(ctx, files);
   } catch (err: unknown) {
@@ -356,27 +405,25 @@ async function runImportMarkdownFolder(ctx: UseWorkspaceIOArgs): Promise<void> {
   }
 }
 
-export async function runImportPdfFiles(ctx: UseWorkspaceIOArgs): Promise<void> {
-  if (typeof window.showOpenFilePicker !== 'function') {
-    ctx.showToast('error', "This browser can't open a file picker — use a Chromium browser.");
-    return;
-  }
+async function cleanupStagedOpfsBestEffort(names: readonly string[]): Promise<void> {
+  if (names.length === 0) return;
+  const root = await navigator.storage?.getDirectory?.().catch(() => null);
+  if (root) await cleanupOpfsEntries(root, names);
+}
+
+async function dispatchPdfSources(ctx: UseWorkspaceIOArgs, sources: PdfFileSource[]): Promise<void> {
+  if (sources.length === 0) return;
+  if (!ctx.activeProjectId) { ctx.showToast('error', 'No active session'); return; }
   let stagedNames: string[] = [];
   let accepted = false;
   try {
-    const handles = await window.showOpenFilePicker({
-      multiple: true,
-      types: [{ description: 'PDF', accept: { 'application/pdf': ['.pdf'] } }],
-    });
-    if (!ctx.activeProjectId) { ctx.showToast('error', 'No active session'); return; }
     ctx.setImporting(true);
-    const files = await streamPdfsToOpfs(handles);
+    const files = await streamPdfsToOpfs(sources);
     if (files.length === 0) return;
     stagedNames = files.map((f) => f.opfsName);
     const res = await msg('IMPORT_LOCAL_PDF', { projectId: ctx.activeProjectId, files });
     if (!res.success) {
-      const root = await navigator.storage.getDirectory().catch(() => null);
-      if (root) await cleanupOpfsEntries(root, stagedNames);
+      await cleanupStagedOpfsBestEffort(stagedNames);
       stagedNames = [];
       ctx.showToast('error', (res.error as string) || 'PDF import failed');
       return;
@@ -384,14 +431,94 @@ export async function runImportPdfFiles(ctx: UseWorkspaceIOArgs): Promise<void> 
     accepted = true;
     ctx.showToast('success', `📄 Sending ${files.length} PDF(s) for background parsing...`);
   } catch (err: unknown) {
-    if (!accepted && stagedNames.length > 0) {
-      const root = await navigator.storage?.getDirectory?.().catch(() => null);
-      if (root) await cleanupOpfsEntries(root, stagedNames);
-    }
+    if (!accepted) await cleanupStagedOpfsBestEffort(stagedNames);
     if ((err as { name?: string })?.name !== 'AbortError') ctx.showToast('error', 'PDF import failed');
   } finally {
     ctx.setImporting(false);
   }
+}
+
+export async function runImportPdfFiles(ctx: UseWorkspaceIOArgs): Promise<void> {
+  try {
+    const sources: PdfFileSource[] =
+      typeof window.showOpenFilePicker === 'function'
+        ? await window.showOpenFilePicker({
+            multiple: true,
+            types: [{ description: 'PDF', accept: { 'application/pdf': ['.pdf'] } }],
+          })
+        : await pickFilesViaInput({ accept: '.pdf,application/pdf', multiple: true });
+    await dispatchPdfSources(ctx, sources);
+  } catch (err: unknown) {
+    if ((err as { name?: string })?.name !== 'AbortError') ctx.showToast('error', 'PDF import failed');
+  }
+}
+
+export async function runImportDroppedFiles(
+  ctx: UseWorkspaceIOArgs,
+  dropped: File[],
+  onAttachImage?: (file: File) => void | Promise<void>
+): Promise<void> {
+  const { markdown, pdfs, images, unsupported } = classifyDroppedFiles(dropped);
+  if (images.length > 0 && onAttachImage) {
+    await onAttachImage(images[0]);
+  }
+  if (markdown.length > 0) {
+    ctx.setImporting(true);
+    try {
+      const files = await Promise.all(
+        markdown.map(async (file) => ({ name: file.name, content: await file.text() }))
+      );
+      await runSendImportedFiles(ctx, files);
+    } finally {
+      ctx.setImporting(false);
+    }
+  }
+  if (pdfs.length > 0) {
+    await dispatchPdfSources(ctx, pdfs);
+  }
+  if (markdown.length === 0 && pdfs.length === 0 && (images.length === 0 || !onAttachImage) && unsupported.length > 0) {
+    ctx.showToast('error', 'Drop .pdf, .md, or image files to add them to Vesper.');
+  }
+}
+
+export async function runSaveNoteToWorkspace(
+  ctx: UseWorkspaceIOArgs,
+  answerText: string,
+  promptText?: string,
+  model?: string
+): Promise<boolean> {
+  if (!ctx.activeProjectId) {
+    ctx.showToast('error', 'No active session');
+    return false;
+  }
+  const note = buildSavedNoteMarkdown(answerText, promptText, { model });
+  const res = await msg('IMPORT_LOCAL_MD', {
+    projectId: ctx.activeProjectId,
+    files: [{ name: note.fileName, content: note.content }],
+  });
+  if (res.success && Number(res.imported) > 0) {
+    ctx.showToast('success', `✓ Saved note to workspace: "${note.title.slice(0, 42)}"`);
+    void ctx.loadDocuments(ctx.activeProjectId);
+    return true;
+  }
+  ctx.showToast('error', String(res.error || 'Could not save note'));
+  return false;
+}
+
+export function runExportChatTranscript(
+  ctx: UseWorkspaceIOArgs,
+  messages: ExportableChatTurn[]
+): void {
+  if (messages.length === 0) {
+    ctx.showToast('error', 'Nothing to export in this chat yet.');
+    return;
+  }
+  const project = ctx.projects.find((p) => p.id === ctx.activeProjectId);
+  const wsTitle = project?.title || 'Vesper';
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const fileName = `${sanitizeSegment(wsTitle) || 'vesper'}-chat-${dateStamp}.md`;
+  triggerTextFileDownload(fileName, formatChatTranscriptMarkdown(wsTitle, messages));
+  ctx.showToast('success', `Exported chat as ${fileName}`);
 }
 
 export function useWorkspaceIO(args: UseWorkspaceIOArgs) {
@@ -412,6 +539,28 @@ export function useWorkspaceIO(args: UseWorkspaceIOArgs) {
   const importMarkdownFiles = useCallback(() => runImportMarkdownFiles(ctxRef.current), []);
   const importMarkdownFolder = useCallback(() => runImportMarkdownFolder(ctxRef.current), []);
   const importPdfFiles = useCallback(() => runImportPdfFiles(ctxRef.current), []);
+  const importDroppedFiles = useCallback(
+    (files: File[], onAttachImage?: (file: File) => void | Promise<void>) =>
+      runImportDroppedFiles(ctxRef.current, files, onAttachImage),
+    []
+  );
+  const saveNoteToWorkspace = useCallback(
+    (answerText: string, promptText?: string, model?: string) =>
+      runSaveNoteToWorkspace(ctxRef.current, answerText, promptText, model),
+    []
+  );
+  const exportChatTranscript = useCallback(
+    (messages: ExportableChatTurn[]) => runExportChatTranscript(ctxRef.current, messages),
+    []
+  );
 
-  return { exportWorkspaceToFolder, importMarkdownFiles, importMarkdownFolder, importPdfFiles };
+  return {
+    exportWorkspaceToFolder,
+    importMarkdownFiles,
+    importMarkdownFolder,
+    importPdfFiles,
+    importDroppedFiles,
+    saveNoteToWorkspace,
+    exportChatTranscript,
+  };
 }

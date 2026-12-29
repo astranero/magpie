@@ -7,7 +7,7 @@ import { isImeComposing } from '../../../lib/ime';
 import { continueList } from '../../../lib/list-continue';
 import { ModelSelect } from '../ModelSelect';
 import { AddContextButton } from './AddContextButton';
-import { ClearChatButton, EndpointBadge, PageContextToggle } from './ChatContextBar';
+import { ClearChatButton, EndpointBadge, ExportChatButton, PageContextToggle } from './ChatContextBar';
 import { SlashPalette } from './SlashPalette';
 
 export type SourceMode = 'auto' | 'sources' | 'web' | 'general';
@@ -18,6 +18,8 @@ export interface ChatComposerProps {
   send: () => void;
   cancelTask: () => void;
   clearChat?: () => void;
+  onExportChat?: () => void;
+  onCapturePage?: () => void;
   hasMessages?: boolean;
   llmEndpointLocal?: boolean;
   pageContextTitle?: string | null;
@@ -130,6 +132,7 @@ const ComposerContextMeta: React.FC<{
   pageContextEnabled?: boolean;
   onTogglePageContext?: () => void;
   hasMessages?: boolean;
+  onExportChat?: () => void;
   onClearChat?: () => void;
 }> = ({
   llmEndpointLocal,
@@ -137,6 +140,7 @@ const ComposerContextMeta: React.FC<{
   pageContextEnabled,
   onTogglePageContext,
   hasMessages,
+  onExportChat,
   onClearChat,
 }) => (
   <div className="flex items-center gap-1 min-w-0 shrink-0">
@@ -148,6 +152,7 @@ const ComposerContextMeta: React.FC<{
       />
     )}
     {llmEndpointLocal !== undefined && <EndpointBadge local={llmEndpointLocal} />}
+    {hasMessages && onExportChat && <ExportChatButton onExportChat={onExportChat} />}
     {hasMessages && onClearChat && <ClearChatButton onClearChat={onClearChat} />}
   </div>
 );
@@ -160,12 +165,13 @@ const ComposerTopStrip: React.FC<{
   pageContextEnabled?: boolean;
   onTogglePageContext?: () => void;
   hasMessages?: boolean;
+  onExportChat?: () => void;
   onClearChat?: () => void;
 }> = (p) => {
   const showMeta =
     p.llmEndpointLocal !== undefined ||
     Boolean(p.pageContextTitle && p.onTogglePageContext) ||
-    Boolean(p.hasMessages && p.onClearChat);
+    Boolean(p.hasMessages && (p.onClearChat || p.onExportChat));
   if (!p.onSourceModeChange && !showMeta) return null;
 
   return (
@@ -182,6 +188,7 @@ const ComposerTopStrip: React.FC<{
           pageContextEnabled={p.pageContextEnabled}
           onTogglePageContext={p.onTogglePageContext}
           hasMessages={p.hasMessages}
+          onExportChat={p.onExportChat}
           onClearChat={p.onClearChat}
         />
       )}
@@ -456,6 +463,18 @@ function useComposerInputState(
   };
 }
 
+function extractPastedImage(clipboardData: DataTransfer | null | undefined): File | null {
+  const items = clipboardData?.items;
+  if (!items) return null;
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].type.startsWith('image/')) {
+      const file = items[i].getAsFile();
+      if (file) return file;
+    }
+  }
+  return null;
+}
+
 /** Floating Linear / Arc precision composer with top mode strip, clean textarea, and bottom action bar. */
 export const ChatComposer = React.memo<ChatComposerProps>((props) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -463,6 +482,14 @@ export const ChatComposer = React.memo<ChatComposerProps>((props) => {
   const state = useComposerInputState(props, textareaRef);
   const paletteOpen = state.paletteMatches.length > 0;
   const placeholder = props.hasDraftPlan ? t('chat.placeholderPlan') : t('chat.placeholder');
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!props.onAttachImage) return;
+    const img = extractPastedImage(e.clipboardData);
+    if (!img) return;
+    e.preventDefault();
+    props.onAttachImage(img);
+  };
 
   return (
     <div className="px-3 pb-3 pt-1 shrink-0 bg-gradient-to-t from-background via-background/95 to-transparent">
@@ -482,6 +509,7 @@ export const ChatComposer = React.memo<ChatComposerProps>((props) => {
           pageContextEnabled={props.pageContextEnabled}
           onTogglePageContext={props.onTogglePageContext}
           hasMessages={props.hasMessages}
+          onExportChat={props.onExportChat}
           onClearChat={props.clearChat}
         />
 
@@ -501,6 +529,7 @@ export const ChatComposer = React.memo<ChatComposerProps>((props) => {
           placeholder={placeholder}
           value={props.input}
           onChange={state.handleInputChange}
+          onPaste={handlePaste}
           dir="auto"
           onKeyDown={state.handleKeyDown}
           autoComplete="off"
@@ -510,6 +539,8 @@ export const ChatComposer = React.memo<ChatComposerProps>((props) => {
         <div className="flex items-center justify-between gap-1.5 px-2 pb-2 pt-0.5">
           <div className="flex items-center gap-1 min-w-0">
             <AddContextButton
+              pageContextTitle={props.pageContextTitle}
+              onCapturePage={props.onCapturePage}
               onUploadMarkdown={props.onUploadMarkdown}
               onUploadPdf={props.onUploadPdf}
               onAttachImage={props.onAttachImage}

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Copy, RotateCcw } from 'lucide-react';
+import { BookmarkPlus, Check, Copy, RotateCcw } from 'lucide-react';
 import { stripCitationsForCopy } from '../../../lib/citations';
 
 /** Two-step armed Regenerate button to avoid accidental answer replacement. */
@@ -92,6 +92,66 @@ export const CopyButton: React.FC<{ text: string }> = ({ text }) => {
         <>
           <Copy size={10} />
           <span>Copy</span>
+        </>
+      )}
+    </button>
+  );
+};
+
+function useMountedRef(): React.MutableRefObject<boolean> {
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  return mountedRef;
+}
+
+function useSaveNoteState(onSave: () => Promise<boolean> | void) {
+  const [state, setState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const mountedRef = useMountedRef();
+
+  useEffect(() => {
+    if (state !== 'saved') return undefined;
+    const t = setTimeout(() => setState('idle'), 2200);
+    return () => clearTimeout(t);
+  }, [state]);
+
+  const triggerSave = async () => {
+    if (state === 'saving') return;
+    setState('saving');
+    try {
+      const ok = await onSave();
+      if (mountedRef.current) setState(ok === false ? 'idle' : 'saved');
+    } catch {
+      if (mountedRef.current) setState('idle');
+    }
+  };
+
+  return { state, triggerSave };
+}
+
+/** Save an assistant reply straight into the active workspace as an indexed Markdown note. */
+export const SaveNoteButton: React.FC<{ onSave: () => Promise<boolean> | void }> = ({ onSave }) => {
+  const { state, triggerSave } = useSaveNoteState(onSave);
+  return (
+    <button
+      type="button"
+      onClick={triggerSave}
+      disabled={state === 'saving'}
+      className="inline-flex items-center gap-1 text-[10.5px] font-medium text-muted-foreground hover:text-foreground transition-colors px-2 py-0.5 rounded-md border border-transparent hover:bg-accent/80 hover:border-border/60 disabled:opacity-50"
+      title="Save this answer as a searchable note in your workspace"
+      aria-label="Save answer as workspace note"
+    >
+      {state === 'saved' ? (
+        <>
+          <Check size={10} className="text-emerald-700 dark:text-emerald-400" />
+          <span className="text-emerald-700 dark:text-emerald-400 font-medium">Saved</span>
+        </>
+      ) : (
+        <>
+          <BookmarkPlus size={10} />
+          <span>{state === 'saving' ? 'Saving…' : 'Save note'}</span>
         </>
       )}
     </button>

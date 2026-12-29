@@ -17,7 +17,8 @@ export type DocKind =
   | 'lesson'
   | 'syllabus'
   | 'flashcards'
-  | 'academic';
+  | 'academic'
+  | 'note';
 
 export interface FrontmatterFields {
   title: string;
