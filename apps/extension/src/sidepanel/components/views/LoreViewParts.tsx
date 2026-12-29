@@ -255,6 +255,29 @@ export const ResearchSourcesGroup: React.FC<{
   </details>
 );
 
+export const LoreBulkToggleBar: React.FC<{
+  activeCount: number;
+  totalCount: number;
+  onToggleAll: (enabled: boolean) => void;
+}> = ({ activeCount, totalCount, onToggleAll }) => {
+  if (totalCount < 2) return null;
+  const allMuted = activeCount === 0;
+  return (
+    <div className="flex items-center justify-between px-3 py-1.5 border-b border-border/50 text-[10.5px] shrink-0">
+      <span className="font-mono tabular-nums text-muted-foreground">
+        {activeCount}/{totalCount} active in chat
+      </span>
+      <button
+        type="button"
+        onClick={() => onToggleAll(allMuted)}
+        className="font-medium text-muted-foreground hover:text-primary transition-colors rounded px-1.5 py-0.5 hover:bg-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {allMuted ? 'Enable all' : 'Mute all'}
+      </button>
+    </div>
+  );
+};
+
 export const LoreDriveFooter: React.FC<{
   syncing: boolean;
   importing: boolean;

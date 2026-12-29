@@ -122,6 +122,20 @@ function DocumentPanel({ ctrl }: { ctrl: SidepanelController }) {
             ctrl.workspace.setLoreSearchQuery('tag:' + tag);
             ctrl.panel.setView('lore');
           }}
+          onDownloadDoc={ctrl.workspace.downloadDoc}
+          onAskAboutDocument={(doc) => {
+            ctrl.workspace.setActiveDocumentId(null);
+            ctrl.workspace.setHighlightAnchorId(null);
+            ctrl.panel.setView('chat');
+            const seed = `Regarding "${doc.title.slice(0, 72)}": `;
+            ctrl.chat.setInput(seed);
+            requestAnimationFrame(() => {
+              const el = document.getElementById('chat-input') as HTMLTextAreaElement | null;
+              if (!el) return;
+              el.focus();
+              el.setSelectionRange?.(seed.length, seed.length);
+            });
+          }}
         />
         <SubviewFocusTarget containerRef={hostRef} focusKey={focusKey} />
       </Suspense>

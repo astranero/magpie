@@ -6,6 +6,8 @@ import { resumePendingEmbeds } from '../../lib/db';
 import { ensureOffscreen as ensureOffscreenDoc, recreateOffscreen } from '../../lib/pdf-parser';
 import { setEnsureOffscreen, setRecreateOffscreen, sendToOffscreen } from '../../lib/offscreen-client';
 import { openOrToggleBrowserPanel, getSidebarAction } from '../../lib/browser-compat';
+import { formatAskSelectionPrompt, storePendingAskPrompt } from '../../lib/ask-selection';
+import { RUNTIME_ACTION } from '../../lib/messages';
 import { migrateChromeStorageKeys } from '../../lib/storage-migration';
 import { crumb, dumpCrashLog, installCrashHandlers, installCrumbReceiver } from '../../lib/crash-log';
 import {
@@ -143,6 +145,9 @@ async function installDnrRules(): Promise<void> {
 async function installContextMenus(): Promise<void> {
   await new Promise<void>((resolve) => chrome.contextMenus.removeAll(() => resolve()));
   chrome.contextMenus.create({
+    id: 'ask-selection', title: 'Ask Vesper about selection', contexts: ['selection']
+  }, () => void chrome.runtime.lastError);
+  chrome.contextMenus.create({
     id: 'capture-selection', title: 'Capture selection to Workspace', contexts: ['selection']
   }, () => void chrome.runtime.lastError);
   chrome.contextMenus.create({
@@ -269,20 +274,44 @@ function registerInstallAndAlarmHandlers(): void {
   });
 }
 
+function handleAskSelectionContextMenu(selectionText: string, tab?: chrome.tabs.Tab): void {
+  const prompt = formatAskSelectionPrompt(selectionText, tab?.title);
+  if (!prompt) return;
+  const tabId = typeof tab?.id === 'number' ? tab.id : undefined;
+  const alreadyOpen = tabId !== undefined ? (sidePanelOpen.get(tabId) ?? false) : false;
+  // Invoke panel open synchronously before any async storage writes so Chromium's
+  // user-gesture requirement for chrome.sidePanel.open() is preserved.
+  if (!alreadyOpen) {
+    void openOrToggleBrowserPanel(tabId, false, (nextOpen) => {
+      if (tabId !== undefined) setSidePanelOpen(tabId, nextOpen);
+    });
+  }
+  void storePendingAskPrompt(prompt).then(() => {
+    chrome.runtime.sendMessage({ action: RUNTIME_ACTION.PREFILL_CHAT_INPUT, text: prompt }).catch(() => {});
+  });
+}
+
 function registerContextMenuHandler(): void {
-  chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId === 'ask-selection' && info.selectionText) {
+      handleAskSelectionContextMenu(info.selectionText, tab);
+      return;
+    }
     if (info.menuItemId === 'capture-selection' && info.selectionText) {
-      await captureSelectionFromContextMenu(info.selectionText, tab);
+      void captureSelectionFromContextMenu(info.selectionText, tab);
+      return;
     }
     if (info.menuItemId === 'capture-page' && tab?.id) {
-      try {
-        await captureTab(tab, null);
-        flashBadge('✓', true);
-        notifySidepanelSync();
-      } catch (e) {
-        console.error('Failed to capture page from context menu', e);
-        flashBadge('!', false);
-      }
+      void (async () => {
+        try {
+          await captureTab(tab, null);
+          flashBadge('✓', true);
+          notifySidepanelSync();
+        } catch (e) {
+          console.error('Failed to capture page from context menu', e);
+          flashBadge('!', false);
+        }
+      })();
     }
   });
 }

@@ -36,6 +36,7 @@ function createBinaryMemo<A extends object, B extends object, R>() {
 type OpenDocHandler = (docId: string, anchorId?: string) => void;
 type OpenDeckHandler = (title: string, cards: Flashcard[]) => void;
 type AttachImageHandler = (file: File) => Promise<void>;
+type DropFilesHandler = (files: File[]) => void;
 
 const memoLoreOpenDoc = createUnaryMemo<SidepanelController['workspace']['openDocById'], OpenDocHandler>();
 const memoChatOpenDoc = createUnaryMemo<SidepanelController['workspace']['openDocById'], OpenDocHandler>();
@@ -50,6 +51,11 @@ const memoAttachImage = createBinaryMemo<
   SidepanelController['chat']['setPendingImage'],
   SidepanelController['panel']['showToast'],
   AttachImageHandler
+>();
+const memoDropFiles = createBinaryMemo<
+  SidepanelController['io']['importDroppedFiles'],
+  AttachImageHandler,
+  DropFilesHandler
 >();
 
 export async function gradeQuizAnswer(
@@ -90,6 +96,7 @@ export function buildLoreViewProps(ctrl: SidepanelController) {
     syncing: ctrl.drive.syncing,
     syncStatus: ctrl.drive.syncStatus,
     toggleDoc: ctrl.workspace.toggleDoc,
+    toggleAllDocs: ctrl.workspace.toggleAllDocs,
     downloadDoc: ctrl.workspace.downloadDoc,
     deleteDoc: ctrl.workspace.deleteDoc,
     linkDocument: ctrl.workspace.linkDocument,
@@ -114,17 +121,23 @@ function buildChatViewCallbacks(ctrl: SidepanelController) {
   const { setActiveDeck, setView, showToast } = ctrl.panel;
   const { setPendingImage } = ctrl.chat;
   const { openDocById } = ctrl.workspace;
+  const onAttachImage = memoAttachImage(setPendingImage, showToast, () => async (file) => {
+    try { setPendingImage(await downscaleImage(file)); }
+    catch { showToast('error', 'Could not read that image.'); }
+  });
   return {
     onOpenDeck: memoOpenDeck(setActiveDeck, setView, () => (title, cards) => {
       setActiveDeck({ title, cards });
       setView('flashcards');
     }),
     onOpenSettings: memoOpenSettings(setView, () => () => setView('settings')),
-    onAttachImage: memoAttachImage(setPendingImage, showToast, () => async (file) => {
-      try { setPendingImage(await downscaleImage(file)); }
-      catch { showToast('error', 'Could not read that image.'); }
-    }),
+    onAttachImage,
     onClearImage: memoClearImage(setPendingImage, () => () => setPendingImage(null)),
+    onDropFiles: ctrl.io?.importDroppedFiles
+      ? memoDropFiles(ctrl.io.importDroppedFiles, onAttachImage, () => (files) => {
+          void ctrl.io.importDroppedFiles(files, onAttachImage);
+        })
+      : undefined,
     onStartPlan: ctrl.research.executeDeepResearch,
     onOpenDocument: memoChatOpenDoc(openDocById, () => (docId, anchorId) => openDocById(docId, anchorId, 'chat')),
   };
@@ -132,8 +145,9 @@ function buildChatViewCallbacks(ctrl: SidepanelController) {
 
 export function buildChatViewProps(ctrl: SidepanelController): Omit<ChatViewProps, 'modelEntries' | 'onRefreshModels'> {
   const stableCallbacks = buildChatViewCallbacks(ctrl);
+  const currentMessages = ctrl.messages[ctrl.workspace.activeChatId] || EMPTY_MESSAGES;
   return {
-    messages: ctrl.messages[ctrl.workspace.activeChatId] || EMPTY_MESSAGES,
+    messages: currentMessages,
     input: ctrl.chat.input,
     setInput: ctrl.chat.setInput,
     send: ctrl.sendFlow.send,
@@ -148,6 +162,10 @@ export function buildChatViewProps(ctrl: SidepanelController): Omit<ChatViewProp
     sourceMode: ctrl.settings.sourceMode,
     onSourceModeChange: ctrl.settings.setSourceModePersisted,
     onRegenerate: ctrl.chat.regenerateAnswer,
+    onSaveNote: ctrl.io.saveNoteToWorkspace,
+    onExportChat: ctrl.io.exportChatTranscript,
+    onCapturePage: ctrl.workspace.capture,
+    onDropFiles: stableCallbacks.onDropFiles,
     onEditAndRerun: ctrl.chat.editAndRerun,
     onCancelAndEdit: ctrl.chat.cancelAndEdit,
     onGradeAnswer: gradeQuizAnswer,

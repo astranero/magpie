@@ -1,4 +1,5 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
+import { consumePendingAskPrompt } from '../../lib/ask-selection';
 import type { RUNTIME_ACTION } from '../../lib/messages';
 import { isExtensionOriginSender, type RuntimeSenderLike } from '../../lib/sender-guard';
 import type { ChatMessage } from '../types';
@@ -29,6 +30,7 @@ export interface UseRuntimeBridgeArgs {
   replaceStreamingMessage: (chatId: string, assistantId: string, nextText: string) => void;
   drainQueueRef: MutableRefObject<(projectId: string) => void>;
   showToast: ShowToastFn;
+  onPrefillChat?: (text: string) => void;
   runtimeAction: typeof RUNTIME_ACTION;
 }
 
@@ -139,6 +141,12 @@ function handleSyncProgressMsg(m: RuntimeMessagePayload, refs: BridgeRuntimeRefs
   refs.ctxRef.current.setSyncStatus(m.text || '');
 }
 
+function handlePrefillChatMsg(m: RuntimeMessagePayload, refs: BridgeRuntimeRefs): void {
+  if (!m.text) return;
+  void consumePendingAskPrompt().catch(() => {});
+  refs.ctxRef.current.onPrefillChat?.(m.text);
+}
+
 function flushPendingResearchLogs(
   pending: Record<string, string[]>,
   setResearchLogs: SetStringsMapFn,
@@ -246,6 +254,7 @@ export function buildRuntimeActionMap(actions: typeof RUNTIME_ACTION): Map<strin
     [actions.CHAT_REPLACE, handleChatReplaceMsg],
     [actions.DEEP_RESEARCH_LOG, handleResearchLogMsg],
     [actions.DEEP_RESEARCH_DONE, handleResearchDoneMsg],
+    [actions.PREFILL_CHAT_INPUT, handlePrefillChatMsg],
   ]);
 }
 
@@ -419,6 +428,9 @@ export function useRuntimeBridge(args: UseRuntimeBridgeArgs): void {
 
   useEffect(() => {
     restoreResearchStatus(ctxRef.current.setResearchLogs, ctxRef.current.setResearching);
+    void consumePendingAskPrompt().then((text) => {
+      if (text) ctxRef.current.onPrefillChat?.(text);
+    });
     const disconnectLifecycle = connectSidepanelLifecyclePort();
     if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return disconnectLifecycle;
 

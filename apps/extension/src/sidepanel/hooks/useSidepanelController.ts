@@ -10,6 +10,7 @@ import { useRuntimeBridge } from './useRuntimeBridge';
 import { useSendFlow } from './useSendFlow';
 import { useSessionSync } from './useSessionSync';
 import { useSettingsState } from './useSettingsState';
+import { useSidepanelHotkeys } from './useSidepanelHotkeys';
 import { useWorkspaceData } from './useWorkspaceData';
 import { useWorkspaceIO } from './useWorkspaceIO';
 
@@ -66,6 +67,34 @@ export function useSidepanelController(t: TFunction, protocol: SidepanelProtocol
   const core = useCoreSidepanelDomains(t, protocol.streamPortName);
   const { panel, settings, workspace, preview, drive, io, research, chat, messages, setMessages, updateMessage, importing } = core;
 
+  const { setView, docReturnViewRef } = panel;
+  const { setInput } = chat;
+  const { setActiveDocumentId, setHighlightAnchorId } = workspace;
+
+  const closeActiveSubview = useCallback(() => {
+    if (panel.view === 'document') {
+      setActiveDocumentId(null);
+      setHighlightAnchorId(null);
+      setView(docReturnViewRef.current);
+      return;
+    }
+    if (panel.view === 'flashcards') setView('chat');
+  }, [panel.view, setActiveDocumentId, setHighlightAnchorId, setView, docReturnViewRef]);
+
+  useSidepanelHotkeys({ view: panel.view, setView, onCloseSubview: closeActiveSubview });
+
+  const onPrefillChat = useCallback((text: string) => {
+    setView('chat');
+    setInput(text);
+    requestAnimationFrame(() => {
+      const el = document.getElementById('chat-input') as HTMLTextAreaElement | null;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange?.(len, len);
+    });
+  }, [setView, setInput]);
+
   useRuntimeBridge({
     researching: research.researching, setResearching: research.setResearching,
     setResearchLogs: research.setResearchLogs, researchStartedAtRef: research.researchStartedAtRef,
@@ -75,7 +104,7 @@ export function useSidepanelController(t: TFunction, protocol: SidepanelProtocol
     streamingChatsRef: chat.streamingChatsRef, mirrorStreamRef: chat.mirrorStreamRef,
     appendMirrorDelta: chat.appendMirrorDelta, finalizeStreamingMessage: chat.finalizeStreamingMessage,
     resetStreamingMessage: chat.resetStreamingMessage, replaceStreamingMessage: chat.replaceStreamingMessage,
-    drainQueueRef: chat.drainQueueRef, showToast: panel.showToast, runtimeAction: protocol.runtimeAction,
+    drainQueueRef: chat.drainQueueRef, showToast: panel.showToast, onPrefillChat, runtimeAction: protocol.runtimeAction,
   });
 
   useSessionSync({
