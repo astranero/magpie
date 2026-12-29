@@ -8,12 +8,49 @@
 import * as pdfjsLib from 'pdfjs-dist';
 // Vite resolves this to a bundled worker file URL.
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { buildPageMarkdown, TextBlock } from '../lib/pdf-layout';
 import { crumb, installCrashHandlers } from '../lib/crash-log';
 import { isExtensionOriginSender } from '../lib/sender-guard';
+import {
+  EmbeddedImage,
+  processPdfPage,
+  cleanupPdfPage,
+  broadcastPdfProgress,
+} from './pdf-image-helpers';
+
+export type { EmbeddedImage };
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 installCrashHandlers('offscreen');
+
+// ── Shared worker lifecycle helpers ──
+interface PendingEntry { resolve: (v: any) => void; reject: (e: any) => void }
+interface RespawnLimiter { count: number; windowStart: number }
+
+function settleWorkerResponse(
+  pending: Map<number, PendingEntry>,
+  data: any,
+  defaultError: string,
+): void {
+  const { id, ok, error, ...rest } = data || {};
+  const p = pending.get(id);
+  if (!p) return;
+  pending.delete(id);
+  if (ok) p.resolve(rest);
+  else p.reject(new Error(error || defaultError));
+}
+
+function rejectAllPending(pending: Map<number, PendingEntry>, message: string): void {
+  for (const [, p] of pending) p.reject(new Error(message));
+  pending.clear();
+}
+
+function canRespawn(limiter: RespawnLimiter): boolean {
+  if (Date.now() - limiter.windowStart > 60_000) {
+    limiter.count = 0;
+    limiter.windowStart = Date.now();
+  }
+  return ++limiter.count <= 5;
+}
 
 // ── Inference worker proxy ──
 // Embeddings + re-ranking run in a dedicated Worker so their ONNX inference
@@ -27,7 +64,7 @@ installCrashHandlers('offscreen');
 // and push changes live via set_device.
 let workerDevice: 'wasm' | 'webgpu' = 'wasm';
 let workerReqSeq = 0;
-const workerPending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
+const workerPending = new Map<number, PendingEntry>();
 
 // The Worker is RESPAWNABLE. If it ever dies (a WASM OOM can crash just the
 // worker thread), a `const` worker would be dead forever: every later embed/
@@ -35,29 +72,25 @@ const workerPending = new Map<number, { resolve: (v: any) => void; reject: (e: a
 // for minutes, which looks exactly like a frozen/crashed extension. Instead we
 // reject in-flight calls and spawn a fresh worker so the next call self-heals.
 let inferenceWorker: Worker;
-let respawns = 0;
-let respawnWindowStart = Date.now();
+const inferenceRespawns: RespawnLimiter = { count: 0, windowStart: Date.now() };
+
+function handleInferenceWorkerError(e: ErrorEvent): void {
+  console.warn('[offscreen] inference worker crashed:', e.message);
+  crumb('offscreen', 'inference worker crashed', e.message || 'unknown');
+  rejectAllPending(workerPending, e.message || 'inference worker crashed');
+  try { inferenceWorker.terminate(); } catch { /* already gone */ }
+  // Cap respawns so a worker that crashes on init can't storm-loop.
+  if (canRespawn(inferenceRespawns)) spawnInferenceWorker();
+  else console.error('[offscreen] inference worker crashed too many times — giving up until reload');
+}
+
 function spawnInferenceWorker(): void {
   inferenceWorker = new Worker(new URL('./inference.worker.ts', import.meta.url), { type: 'module' });
   inferenceWorker.postMessage({ type: 'init', wasmPaths: chrome.runtime.getURL('transformers/'), device: workerDevice });
   inferenceWorker.onmessage = (e: MessageEvent<any>) => {
-    const { id, ok, error, ...rest } = e.data || {};
-    const p = workerPending.get(id);
-    if (!p) return;
-    workerPending.delete(id);
-    ok ? p.resolve(rest) : p.reject(new Error(error || 'inference worker error'));
+    settleWorkerResponse(workerPending, e.data, 'inference worker error');
   };
-  inferenceWorker.onerror = (e) => {
-    console.warn('[offscreen] inference worker crashed:', e.message);
-    crumb('offscreen', 'inference worker crashed', e.message || 'unknown');
-    for (const [, p] of workerPending) p.reject(new Error(e.message || 'inference worker crashed'));
-    workerPending.clear();
-    try { inferenceWorker.terminate(); } catch { /* already gone */ }
-    // Cap respawns so a worker that crashes on init can't storm-loop.
-    if (Date.now() - respawnWindowStart > 60_000) { respawns = 0; respawnWindowStart = Date.now(); }
-    if (++respawns <= 5) spawnInferenceWorker();
-    else console.error('[offscreen] inference worker crashed too many times — giving up until reload');
-  };
+  inferenceWorker.onerror = handleInferenceWorkerError;
 }
 spawnInferenceWorker();
 
@@ -69,12 +102,11 @@ spawnInferenceWorker();
 // reload, unlike the inference worker). See parse.worker.ts.
 let parseWorker: Worker;
 let parseReqSeq = 0;
-const parsePending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
+const parsePending = new Map<number, PendingEntry>();
 let parseCount = 0;
 const PARSE_RECYCLE_EVERY = 5;
 let parseRecyclePending = false;
-let parseRespawns = 0;
-let parseRespawnWindowStart = Date.now();
+const parseRespawns: RespawnLimiter = { count: 0, windowStart: Date.now() };
 
 function flushDeferredParseRecycle(): void {
   if (!parseRecyclePending || parsePending.size > 0) return;
@@ -84,25 +116,21 @@ function flushDeferredParseRecycle(): void {
   crumb('offscreen', 'parse worker recycled', { after: parseCount });
 }
 
+function handleParseWorkerError(e: ErrorEvent): void {
+  crumb('offscreen', 'parse worker crashed', e.message || 'unknown');
+  rejectAllPending(parsePending, e.message || 'parse worker crashed');
+  parseRecyclePending = false;
+  try { parseWorker.terminate(); } catch { /* already gone */ }
+  if (canRespawn(parseRespawns)) spawnParseWorker();
+}
+
 function spawnParseWorker(): void {
   parseWorker = new Worker(new URL('./parse.worker.ts', import.meta.url), { type: 'module' });
   parseWorker.onmessage = (e: MessageEvent<any>) => {
-    const { id, ok, error, ...rest } = e.data || {};
-    const p = parsePending.get(id);
-    if (!p) return;
-    parsePending.delete(id);
-    ok ? p.resolve(rest) : p.reject(new Error(error || 'parse worker error'));
+    settleWorkerResponse(parsePending, e.data, 'parse worker error');
     flushDeferredParseRecycle();
   };
-  parseWorker.onerror = (e) => {
-    crumb('offscreen', 'parse worker crashed', e.message || 'unknown');
-    for (const [, p] of parsePending) p.reject(new Error(e.message || 'parse worker crashed'));
-    parsePending.clear();
-    parseRecyclePending = false;
-    try { parseWorker.terminate(); } catch { /* already gone */ }
-    if (Date.now() - parseRespawnWindowStart > 60_000) { parseRespawns = 0; parseRespawnWindowStart = Date.now(); }
-    if (++parseRespawns <= 5) spawnParseWorker();
-  };
+  parseWorker.onerror = handleParseWorkerError;
 }
 spawnParseWorker();
 
@@ -242,99 +270,6 @@ function base64ToUint8Array(b64: string): Uint8Array {
   return bytes;
 }
 
-// ── Embedded PDF image extraction ──
-// Figures are extracted AS IMAGES (not OCR'd, not dropped): the vision model
-// stays an opt-in fallback for genuinely scanned pages. Images travel back as
-// PNG data URLs (bounded: ≤40/doc, ≤1.5 MB each, ≥64×64 px, hash-deduped) and
-// are stored as IDB blobs by the caller; the markdown references them via
-// `magpie-img://p{page}.{n}` refs the viewer resolves.
-export interface EmbeddedImage {
-  imgId: string;     // doc-relative id, e.g. "p3.1"
-  page: number;
-  dataUrl: string;
-  width: number;
-  height: number;
-}
-
-const MAX_DOC_IMAGES = 20;
-const MAX_IMAGE_DATAURL = 700_000;   // ~500 KB binary
-const MIN_IMAGE_DIM = 64;
-
-function imageToPngDataUrl(img: any): { dataUrl: string; width: number; height: number } | null {
-  try {
-    let width = 0, height = 0;
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    if (typeof ImageBitmap !== 'undefined' && img instanceof ImageBitmap) {
-      width = img.width; height = img.height;
-      canvas.width = width; canvas.height = height;
-      ctx.drawImage(img, 0, 0);
-    } else if (img && typeof img.width === 'number' && typeof img.height === 'number' && img.data) {
-      width = img.width; height = img.height;
-      canvas.width = width; canvas.height = height;
-      // pdf.js raw images: kind 1=GRAYSCALE_1BPP, 2=RGB_24BPP, 3=RGBA_32BPP
-      if (img.kind === 3 || !img.kind) {
-        ctx.putImageData(new ImageData(new Uint8ClampedArray(img.data.buffer ? img.data : img.data.slice(0)), width, height), 0, 0);
-      } else if (img.kind === 2) {
-        const rgba = new Uint8ClampedArray(width * height * 4);
-        for (let s = 0, d = 0; s < img.data.length; s += 3, d += 4) {
-          rgba[d] = img.data[s]; rgba[d + 1] = img.data[s + 1]; rgba[d + 2] = img.data[s + 2]; rgba[d + 3] = 255;
-        }
-        ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
-      } else {
-        return null; // 1bpp grayscale — rare, skip
-      }
-    } else {
-      return null;
-    }
-    if (width < MIN_IMAGE_DIM || height < MIN_IMAGE_DIM) return null; // icons/rules/bullets
-    const dataUrl = canvas.toDataURL('image/png');
-    if (dataUrl.length > MAX_IMAGE_DATAURL) return null; // huge figure — skip rather than blow the message cap
-    return { dataUrl, width, height };
-  } catch {
-    return null;
-  }
-}
-
-async function extractEmbeddedImages(page: any, pageNum: number, budget: number, seenHashes: Set<string>): Promise<EmbeddedImage[]> {
-  const out: EmbeddedImage[] = [];
-  if (budget <= 0) return out;
-  try {
-    const ops = await page.getOperatorList();
-    const OPS = (pdfjsLib as any).OPS;
-    let n = 0;
-    for (let i = 0; i < ops.fnArray.length && out.length < budget; i++) {
-      const fn = ops.fnArray[i];
-      if (fn !== OPS.paintImageXObject && fn !== OPS.paintInlineImageXObject && fn !== OPS.paintImageXObjectRepeat) continue;
-      const arg = ops.argsArray[i]?.[0];
-      try {
-        let img: any = null;
-        if (fn === OPS.paintInlineImageXObject) {
-          img = arg; // inline images carry their data in the arg itself
-        } else if (typeof arg === 'string') {
-          img = await new Promise<any>(res => {
-            try { page.objs.get(arg, res); } catch { res(null); }
-            setTimeout(() => res(null), 3000);
-          });
-        }
-        if (!img) continue;
-        // paintImageXObjectRepeat paints the same image at several positions —
-        // store it once (dedupe below also catches repeats across pages).
-        const conv = imageToPngDataUrl(img);
-        if (!conv) continue;
-        // Cheap dedupe hash: size + sampled bytes (logos repeat across pages).
-        const s = conv.dataUrl;
-        const hash = `${s.length}:${s.slice(100, 140)}${s.slice(-60)}`;
-        if (seenHashes.has(hash)) continue;
-        seenHashes.add(hash);
-        out.push({ imgId: `p${pageNum}.${++n}`, page: pageNum, ...conv });
-      } catch { /* one bad image never fails the page */ }
-    }
-  } catch { /* operator list unavailable — text-only page */ }
-  return out;
-}
-
 /**
  * Extract text from a PDF using code (pdf.js). For pages that yield little or
  * no text (scanned pages), render the page to a PNG data URL so the caller can
@@ -403,75 +338,30 @@ async function parsePdfData(data: Uint8Array, silent?: boolean): Promise<{ pages
   // "parsing…"), and so a stall pinpoints where it hangs.
   const postProgress = (pg: number, totalPages: number) => {
     lastActivity = Date.now(); // a long parse is ACTIVITY — keep the idle watchdog off
-    if (silent) return;
-    try {
-      const ch = new BroadcastChannel('ai_research_assistant_import');
-      ch.postMessage({ type: 'pdf-page', page: pg, totalPages });
-      ch.close();
-    } catch { /* ignore */ }
+    if (!silent) broadcastPdfProgress(pg, totalPages);
   };
   const pdf = await pdfjsLib.getDocument({ data, isEvalSupported: false }).promise;
   const pages: string[] = [];
   const imagePages: { index: number; dataUrl: string }[] = [];
   const images: EmbeddedImage[] = [];
   const seenImageHashes = new Set<string>();
-
   const pageLimit = Math.min(pdf.numPages, MAX_PDF_PAGES);
-  // Scanned-page OCR rendering is disabled — image-only pages get a placeholder.
+  const OPS = (pdfjsLib as any).OPS;
+
   postProgress(0, pageLimit);   // document opened — parse begins
   try {
     for (let p = 1; p <= pageLimit; p++) {
       const page = await pdf.getPage(p);
       try {
-        const content = await page.getTextContent();
-
-        const items: TextBlock[] = content.items
-          .filter((it: any) => 'str' in it && 'transform' in it)
-          .map((it: any) => {
-            const transform = it.transform;
-            const fontSize = Math.abs(transform[3]);
-            return {
-              text: it.str,
-              x: transform[4],
-              y: transform[5],
-              width: typeof it.width === 'number' ? it.width : 0,
-              fontSize
-            };
-          });
-
-        const rawText = items.map(it => it.text).join(' ').replace(/\s+/g, ' ').trim();
-
-        // Embedded figures: extract as-is on EVERY text page (scanned-page
-        // rasterization below is the separate, OCR-only path).
-        if (images.length < MAX_DOC_IMAGES) {
-          const found = await extractEmbeddedImages(page, p, MAX_DOC_IMAGES - images.length, seenImageHashes);
-          images.push(...found);
-        }
-
-        // A page with almost no extractable text is likely scanned/image →
-        // render it to a canvas for the vision model. But this is EXPENSIVE
-        // (full-page raster + PNG), and doing it for the image-heavy early
-        // pages of a big book (cover, TOC, screenshots) is what stalled the
-        // whole parse. Scanned-page OCR rendering is disabled — image-only
-        // pages get a placeholder marker instead.
-        if (rawText.length < 20) {
-          pages.push(rawText || `*(page ${p}: image / scanned)*`);
-          continue;
-        }
-
-        // Reconstruct readable markdown from positioned runs (headings, two-column
-        // handling, citation fixup, cleanup). Pure + shared with tests/harness.
-        const pageWidth = page.getViewport({ scale: 1 }).width;
-        pages.push(buildPageMarkdown(items, pageWidth));
+        pages.push(await processPdfPage(page, p, images, seenImageHashes, OPS));
       } finally {
         // CRITICAL for large PDFs: free each page's operator list / fonts as we
-        // go. Without this, a 470-page book accumulates every page's resources
-        // in the offscreen doc → memory thrash / OOM → the parse hangs and the
-        // whole import silently times out. Also yield periodically so the
-        // offscreen event loop (and the worker keep-alive) stays responsive.
-        page.cleanup();
-        if (typeof (page as any).destroy === 'function') (page as any).destroy();
-        if (p % 10 === 0 || p === pageLimit) { postProgress(p, pageLimit); await new Promise(r => setTimeout(r, 0)); }
+        // go. Also yield periodically so the offscreen event loop stays responsive.
+        cleanupPdfPage(page);
+        if (p % 10 === 0 || p === pageLimit) {
+          postProgress(p, pageLimit);
+          await new Promise(r => setTimeout(r, 0));
+        }
       }
     }
     return { pages, imagePages, images };
@@ -614,8 +504,7 @@ chrome.runtime.onMessage.addListener((request, sender, rawSendResponse) => {
   // sends this between sources when the worker is idle (no embed in flight).
   if (request?.action === 'OFFSCREEN_RECYCLE_WORKER') {
     const beforeMB = heapMB();
-    for (const [, p] of workerPending) p.reject(new Error('worker recycled for memory'));
-    workerPending.clear();
+    rejectAllPending(workerPending, 'worker recycled for memory');
     try { inferenceWorker.terminate(); } catch { /* already gone */ }
     spawnInferenceWorker();
     crumb('offscreen', 'worker recycled', { beforeMB });

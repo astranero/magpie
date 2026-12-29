@@ -1,9 +1,7 @@
 // ─────────────────────────────────────────────
 // Parsing OpenAlex and PubMed responses
 // ─────────────────────────────────────────────
-// The network calls live in deep-researcher; the PARSING lives here, pure, so
-// the two fiddly formats — OpenAlex's inverted-index abstract and PubMed's
-// efetch XML — are unit-tested against real fixtures instead of trusted.
+// Pure parsers for OpenAlex inverted-index abstracts and PubMed efetch XML.
 
 export interface ParsedPaper {
   title: string;
@@ -17,28 +15,59 @@ export interface ParsedPaper {
   pmid?: string;
 }
 
+function placeWordPositions(
+  slots: string[],
+  word: string,
+  positions: unknown,
+  currentMax: number
+): number {
+  if (!Array.isArray(positions)) return currentMax;
+  let max = currentMax;
+  for (const pos of positions) {
+    if (typeof pos !== 'number' || pos < 0) continue;
+    slots[pos] = word;
+    if (pos > max) max = pos;
+  }
+  return max;
+}
+
 /**
  * OpenAlex ships an abstract as `abstract_inverted_index`: { word: [positions] }.
  * Rebuild the running text by placing each word at every position it occupies.
- * Returns '' for a missing/empty index (many works have none) so the caller can
- * drop it — an abstract-less paper is not worth a source slot.
  */
 export function reconstructOpenAlexAbstract(index: Record<string, number[]> | null | undefined): string {
   if (!index || typeof index !== 'object') return '';
   const slots: string[] = [];
   let max = -1;
   for (const [word, positions] of Object.entries(index)) {
-    if (!Array.isArray(positions)) continue;
-    for (const pos of positions) {
-      if (typeof pos !== 'number' || pos < 0) continue;
-      slots[pos] = word;
-      if (pos > max) max = pos;
-    }
+    max = placeWordPositions(slots, word, positions, max);
   }
   if (max < 0) return '';
   const out: string[] = [];
-  for (let i = 0; i <= max; i++) if (slots[i] !== undefined) out.push(slots[i]);
+  for (let i = 0; i <= max; i++) {
+    if (slots[i] !== undefined) out.push(slots[i]);
+  }
   return out.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+function extractOpenAlexAuthors(authorships: unknown): string {
+  if (!Array.isArray(authorships)) return '';
+  return authorships
+    .map((a: any) => a?.author?.display_name)
+    .filter((n: any): n is string => typeof n === 'string' && n.length > 0)
+    .slice(0, 20)
+    .join(', ');
+}
+
+function stripDoiPrefix(rawDoi: unknown): string | undefined {
+  if (typeof rawDoi !== 'string') return undefined;
+  const cleaned = rawDoi.replace(/^https?:\/\/(dx\.)?doi\.org\//i, '');
+  return cleaned || undefined;
+}
+
+function extractOpenAlexVenue(work: any): string | undefined {
+  const venue = work.primary_location?.source?.display_name ?? work.host_venue?.display_name;
+  return typeof venue === 'string' ? venue : undefined;
 }
 
 /** Map one OpenAlex `work` JSON object to a ParsedPaper, or null if unusable. */
@@ -46,37 +75,20 @@ export function openAlexWorkToPaper(work: any): ParsedPaper | null {
   if (!work || typeof work !== 'object') return null;
   const title = typeof work.display_name === 'string' ? work.display_name.trim() : '';
   const abstract = reconstructOpenAlexAbstract(work.abstract_inverted_index);
-  if (!title || abstract.length < 80) return null;   // no title or too thin to cite
-
-  const doiRaw = typeof work.doi === 'string' ? work.doi.replace(/^https?:\/\/(dx\.)?doi\.org\//i, '') : undefined;
-  const authors = (Array.isArray(work.authorships) ? work.authorships : [])
-    .map((a: any) => a?.author?.display_name)
-    .filter((n: any): n is string => typeof n === 'string' && n.length > 0)
-    .slice(0, 20)
-    .join(', ');
-  const year = work.publication_year ? String(work.publication_year) : '';
-  const venue = work.primary_location?.source?.display_name
-    ?? work.host_venue?.display_name
-    ?? undefined;
+  if (!title || abstract.length < 80) return null;
 
   return {
     title,
     abstract,
-    year,
-    authors,
-    doi: doiRaw || undefined,
+    year: work.publication_year ? String(work.publication_year) : '',
+    authors: extractOpenAlexAuthors(work.authorships),
+    doi: stripDoiPrefix(work.doi),
     citations: typeof work.cited_by_count === 'number' ? work.cited_by_count : undefined,
-    venue: typeof venue === 'string' ? venue : undefined,
-    // openAlexWorkToPaper's caller sets url on the record; ParsedPaper has no url
-    // field, so callers derive it from doi. Kept minimal on purpose.
+    venue: extractOpenAlexVenue(work),
   };
 }
 
 // ── PubMed efetch XML ──
-// efetch returns <PubmedArticle> nodes. We pull title, the (possibly multi-part,
-// possibly labelled) abstract, authors, year, DOI and PMID. A regex reader, not
-// a DOM parse: the service worker has no DOMParser, the schema is stable, and we
-// only need a handful of fields.
 
 function decodeXmlEntities(s: string): string {
   return s
@@ -84,7 +96,7 @@ function decodeXmlEntities(s: string): string {
     .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
     .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
     .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
-    .replace(/&amp;/g, '&');   // last, so "&amp;lt;" doesn't double-decode
+    .replace(/&amp;/g, '&');
 }
 
 function stripTags(s: string): string {
@@ -96,47 +108,68 @@ function firstMatch(xml: string, tag: string): string {
   return m ? stripTags(m[1]) : '';
 }
 
+function extractPubMedAbstract(art: string): string {
+  const parts: string[] = [];
+  const absRe = /<AbstractText([^>]*)>([\s\S]*?)<\/AbstractText>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = absRe.exec(art)) !== null) {
+    const label = m[1].match(/Label="([^"]+)"/i)?.[1];
+    const text = stripTags(m[2]);
+    if (text) parts.push(label ? `${label}: ${text}` : text);
+  }
+  return parts.join(' ');
+}
+
+function extractPubMedAuthors(art: string): string {
+  return (art.match(/<Author[^>]*>[\s\S]*?<\/Author>/gi) || [])
+    .map(a => {
+      const last = firstMatch(a, 'LastName');
+      const fore = firstMatch(a, 'ForeName') || firstMatch(a, 'Initials');
+      return [fore, last].filter(Boolean).join(' ');
+    })
+    .filter(Boolean)
+    .slice(0, 20)
+    .join(', ');
+}
+
+function extractPubMedYear(art: string): string {
+  return art.match(/<PubDate>[\s\S]*?<Year>(\d{4})<\/Year>/i)?.[1]
+    ?? art.match(/<Year>(\d{4})<\/Year>/i)?.[1]
+    ?? '';
+}
+
+function parseSinglePubMedArticle(art: string): ParsedPaper | null {
+  const title = firstMatch(art, 'ArticleTitle');
+  if (!title) return null;
+
+  const abstract = extractPubMedAbstract(art);
+  if (abstract.length < 80) return null;
+
+  const pmid = firstMatch(art, 'PMID');
+  const doi = art.match(/<ArticleId IdType="doi">([^<]+)<\/ArticleId>/i)?.[1]?.trim();
+  const venue = firstMatch(art, 'Title');
+
+  return {
+    title,
+    abstract,
+    year: extractPubMedYear(art),
+    authors: extractPubMedAuthors(art),
+    doi: doi || undefined,
+    pmid: pmid || undefined,
+    venue: venue || undefined,
+  };
+}
+
 /**
  * Parse a PubMed efetch XML payload into papers. Multi-section abstracts
- * (Background/Methods/Results/Conclusions) are joined with their labels so the
- * structure survives; a paper with no abstract is dropped.
+ * are joined with their labels; papers with no abstract are dropped.
  */
 export function parsePubMedArticles(xml: string): ParsedPaper[] {
   const out: ParsedPaper[] = [];
   const articles = (xml || '').match(/<PubmedArticle[\s\S]*?<\/PubmedArticle>/gi) || [];
   for (const art of articles) {
-    const title = firstMatch(art, 'ArticleTitle');
-    if (!title) continue;
-
-    // Abstract: one or more <AbstractText Label="...">…</AbstractText>.
-    const parts: string[] = [];
-    const absRe = /<AbstractText([^>]*)>([\s\S]*?)<\/AbstractText>/gi;
-    let m: RegExpExecArray | null;
-    while ((m = absRe.exec(art)) !== null) {
-      const label = m[1].match(/Label="([^"]+)"/i)?.[1];
-      const text = stripTags(m[2]);
-      if (text) parts.push(label ? `${label}: ${text}` : text);
-    }
-    const abstract = parts.join(' ');
-    if (abstract.length < 80) continue;
-
-    const pmid = firstMatch(art, 'PMID');
-    const doi = art.match(/<ArticleId IdType="doi">([^<]+)<\/ArticleId>/i)?.[1]?.trim();
-    const year = art.match(/<PubDate>[\s\S]*?<Year>(\d{4})<\/Year>/i)?.[1]
-      ?? art.match(/<Year>(\d{4})<\/Year>/i)?.[1]
-      ?? '';
-    const authors = (art.match(/<Author[^>]*>[\s\S]*?<\/Author>/gi) || [])
-      .map(a => {
-        const last = firstMatch(a, 'LastName');
-        const fore = firstMatch(a, 'ForeName') || firstMatch(a, 'Initials');
-        return [fore, last].filter(Boolean).join(' ');
-      })
-      .filter(Boolean)
-      .slice(0, 20)
-      .join(', ');
-    const venue = firstMatch(art, 'Title');   // <Journal><Title>
-
-    out.push({ title, abstract, year, authors, doi: doi || undefined, pmid: pmid || undefined, venue: venue || undefined });
+    const parsed = parseSinglePubMedArticle(art);
+    if (parsed) out.push(parsed);
   }
   return out;
 }

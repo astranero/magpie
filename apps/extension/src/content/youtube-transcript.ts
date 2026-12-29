@@ -1,0 +1,188 @@
+// ─────────────────────────────────────────────
+// YouTube Transcript Extraction Helpers
+// ─────────────────────────────────────────────
+// Attempt 1: timedtext caption track from MAIN-world player response.
+// Attempt 2: open YouTube's transcript panel and read segments from the DOM.
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+function formatTimestamp(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = Math.floor(totalSeconds % 60).toString().padStart(2, '0');
+  return `[${mins}:${secs}]`;
+}
+
+function pickCaptionTrack(captionTracks: any[]): any {
+  return captionTracks.find(
+    (t: any) => t.languageCode === 'en' || t.languageCode === 'en-US' || t.languageCode === 'en-GB'
+  ) || captionTracks[0];
+}
+
+function parseJson3Transcript(raw: string): string {
+  const data = JSON.parse(raw);
+  if (!data.events) return '';
+
+  let transcriptText = '';
+  for (const event of data.events) {
+    if (!event.segs || event.segs.length === 0) continue;
+    const textContent = event.segs.map((s: any) => s.utf8).join('').replace(/\n/g, ' ').trim();
+    if (!textContent || textContent === '\n') continue;
+    const startSec = (event.tStartMs || 0) / 1000;
+    transcriptText += `${formatTimestamp(startSec)} ${textContent}\n`;
+  }
+  return transcriptText;
+}
+
+function parseXmlTranscript(raw: string): string {
+  const parser = new DOMParser();
+  const xmlDoc = parser.parseFromString(raw, 'text/xml');
+  const textNodes = xmlDoc.getElementsByTagName('text');
+
+  let transcriptText = '';
+  for (let i = 0; i < textNodes.length; i++) {
+    const start = parseFloat(textNodes[i].getAttribute('start') || '0');
+    const textContent = textNodes[i].textContent
+      ?.replace(/&#39;/g, "'")
+      .replace(/&quot;/g, '"')
+      .replace(/&amp;/g, '&') || '';
+    transcriptText += `${formatTimestamp(start)} ${textContent}\n`;
+  }
+  return transcriptText;
+}
+
+/**
+ * Attempt 1: fetch the timedtext caption track from the player response.
+ * YouTube increasingly requires a PO token on this endpoint and answers
+ * with an empty 200 — callers MUST treat an empty result as failure.
+ */
+export async function fetchTimedtextTranscript(ytResponse: any): Promise<string> {
+  const captionTracks = ytResponse?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+  if (!captionTracks || captionTracks.length === 0) return '';
+
+  const track = pickCaptionTrack(captionTracks);
+  const jsonUrl = track.baseUrl + (track.baseUrl.includes('fmt=json3') ? '' : '&fmt=json3');
+  let transcriptRes = await fetch(jsonUrl, { credentials: 'include' });
+  if (!transcriptRes.ok) {
+    transcriptRes = await fetch(track.baseUrl, { credentials: 'include' });
+  }
+  const transcriptTextRaw = await transcriptRes.text();
+  if (!transcriptTextRaw.trim()) return '';
+
+  try {
+    return parseJson3Transcript(transcriptTextRaw);
+  } catch {
+    return parseXmlTranscript(transcriptTextRaw);
+  }
+}
+
+function readTranscriptSegments(): string {
+  const rows = document.querySelectorAll('ytd-transcript-segment-renderer');
+  if (rows.length === 0) return '';
+  let out = '';
+  rows.forEach(row => {
+    const ts = row.querySelector('.segment-timestamp')?.textContent?.trim() ?? '';
+    const text = row.querySelector('.segment-text')?.textContent?.trim() ?? '';
+    if (text) out += ts ? `[${ts}] ${text}\n` : `${text}\n`;
+  });
+  return out;
+}
+
+/**
+ * Attempt 2: open YouTube's own transcript panel and read the segments
+ * from the DOM. Immune to the PO-token requirement on direct timedtext fetches.
+ */
+export async function scrapeTranscriptPanel(): Promise<string> {
+  let text = readTranscriptSegments();
+  if (text) return text;
+
+  const button =
+    document.querySelector<HTMLElement>('ytd-video-description-transcript-section-renderer button') ||
+    document.querySelector<HTMLElement>('button[aria-label="Show transcript"]');
+  if (!button) return '';
+  button.click();
+
+  for (let i = 0; i < 40; i++) {
+    await sleep(250);
+    text = readTranscriptSegments();
+    if (text) break;
+  }
+
+  document.querySelector<HTMLElement>(
+    'ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-searchable-transcript"] #visibility-button button'
+  )?.click();
+
+  return text;
+}
+
+function requestMainWorldYtResponse(): Promise<any> {
+  return new Promise<any>((resolve) => {
+    chrome.runtime.sendMessage({ action: 'GET_MAIN_WORLD_YT_RESPONSE' }, (response) => {
+      if (chrome.runtime.lastError) {
+        resolve(null);
+      } else {
+        resolve(response?.data || null);
+      }
+    });
+  });
+}
+
+function formatYouTubeMarkdown(
+  title: string,
+  author: string,
+  description: string,
+  transcriptText: string
+): string {
+  return (
+    `# ${title}\n\n` +
+    (author ? `**Channel:** ${author}\n\n` : '') +
+    (description ? `## Description\n\n${description}\n\n` : '') +
+    `## Transcript\n\n${transcriptText}`
+  );
+}
+
+/**
+ * Attempt YouTube transcript extraction when on a `/watch` page.
+ * Returns null if not on YouTube or if captions cannot be obtained.
+ */
+export async function tryScrapeYouTubePage(fallbackTitle: string): Promise<{
+  title: string;
+  markdown: string;
+  wordCount: number;
+  kind: 'youtube';
+  author: string;
+} | null> {
+  if (!window.location.hostname.includes('youtube.com') || window.location.pathname !== '/watch') {
+    return null;
+  }
+
+  try {
+    const ytResponse = await requestMainWorldYtResponse();
+    let transcriptText = '';
+    if (ytResponse) {
+      try {
+        transcriptText = await fetchTimedtextTranscript(ytResponse);
+      } catch (e) {
+        console.log('YouTube timedtext fetch notice:', e);
+      }
+    }
+    if (!transcriptText.trim()) {
+      transcriptText = await scrapeTranscriptPanel();
+    }
+    if (!transcriptText.trim()) {
+      console.log('YouTube transcript: no captions found via timedtext or panel; falling back to page extraction');
+      return null;
+    }
+
+    const title = ytResponse?.videoDetails?.title || fallbackTitle.replace(/ - YouTube$/, '');
+    const author = ytResponse?.videoDetails?.author || '';
+    const description = (ytResponse?.videoDetails?.shortDescription || '').trim();
+    const markdown = formatYouTubeMarkdown(title, author, description, transcriptText);
+    const wordCount = markdown.split(/\s+/).filter(w => w.length > 0).length;
+    return { title, markdown, wordCount, kind: 'youtube', author };
+  } catch (err) {
+    console.log('YouTube transcript fallback:', err);
+    return null;
+  }
+}

@@ -11,37 +11,40 @@ import { makeDocShortId } from './chunker';
 import type { Chunk } from './db-types';
 export type { Chunk };
 
-// Embed chunk texts in SMALL calls, not one giant one. A big source doc (an
-// 800-page PDF → thousands of chunks) previously sent every chunk in a single
-// offscreen call: a huge serialized message + the whole result set built in the
-// worker at once → a memory spike that could OOM/crash the offscreen renderer
-// mid-research. Batching bounds per-call payload, worker memory, and time; a
-// failed batch only loses its own chunks (null), the rest still index.
 const EMBED_CALL_BATCH = 64;
-// Per-batch cap. The default offscreen timeout is 3 minutes — fine for a
-// research run, but on a COLD ONNX model the embedder can stall indefinitely
-// (it hangs rather than rejecting). At 3 min PER batch, a multi-batch capture
-// froze the panel for many minutes ("capturing is stuck"). 45s comfortably
-// covers a cold model-load + a warm batch; past that we degrade, not wait.
 const EMBED_BATCH_TIMEOUT_MS = 45_000;
+
+async function embedBatchSlice(
+  slice: string[],
+  startIndex: number
+): Promise<{ vectors: (number[] | null)[]; timedOut: boolean }> {
+  try {
+    const res: any = await sendToOffscreen(
+      { action: 'OFFSCREEN_GET_EMBEDDINGS', texts: slice },
+      EMBED_BATCH_TIMEOUT_MS
+    );
+    const emb: any[] = res?.ok && Array.isArray(res.embeddings) ? res.embeddings : [];
+    return { vectors: slice.map((_, j) => emb[j] ?? null), timedOut: false };
+  } catch (e) {
+    const timedOut = /timed out/i.test(String((e as any)?.message || e));
+    const suffix = timedOut ? ' (embedder stalled — skipping rest)' : '';
+    console.warn(`[embed] batch ${startIndex}-${startIndex + slice.length} failed, chunks stored vector-less${suffix}:`, e);
+    return { vectors: new Array<null>(slice.length).fill(null), timedOut };
+  }
+}
+
 async function embedTextsBatched(texts: string[]): Promise<(number[] | null)[]> {
   const out: (number[] | null)[] = [];
   let stalled = false;
   for (let i = 0; i < texts.length; i += EMBED_CALL_BATCH) {
     const slice = texts.slice(i, i + EMBED_CALL_BATCH);
-    // Once the embedder has timed out once, it is stalled — don't make the user
-    // wait the full timeout again for every remaining batch. Store the rest
-    // vector-less (still lexically searchable) and let the capture finish.
-    if (stalled) { for (let j = 0; j < slice.length; j++) out.push(null); continue; }
-    try {
-      const res: any = await sendToOffscreen({ action: 'OFFSCREEN_GET_EMBEDDINGS', texts: slice }, EMBED_BATCH_TIMEOUT_MS);
-      const emb: any[] = res?.ok && Array.isArray(res.embeddings) ? res.embeddings : [];
-      for (let j = 0; j < slice.length; j++) out.push(emb[j] ?? null);
-    } catch (e) {
-      if (/timed out/i.test(String((e as any)?.message || e))) stalled = true;
-      console.warn(`[embed] batch ${i}-${i + slice.length} failed, chunks stored vector-less${stalled ? ' (embedder stalled — skipping rest)' : ''}:`, e);
-      for (let j = 0; j < slice.length; j++) out.push(null);
+    if (stalled) {
+      out.push(...new Array<null>(slice.length).fill(null));
+      continue;
     }
+    const { vectors, timedOut } = await embedBatchSlice(slice, i);
+    out.push(...vectors);
+    if (timedOut) stalled = true;
   }
   return out;
 }
@@ -55,9 +58,7 @@ export interface Project {
   id: string;
   title: string;
   documentIds?: string[];
-  /** Persistent per-workspace instructions (stack, conventions, tone) injected
-   *  into every chat + research prompt for this workspace — so the baseline
-   *  never has to be re-explained. */
+  /** Persistent per-workspace instructions injected into every chat + research prompt. */
   rules?: string;
   createdAt: string;
   updatedAt: string;
@@ -73,35 +74,25 @@ export interface Chat {
 
 export interface StoredDocument {
   id: string;
-  projectId?: string; // Legacy field for backwards compatibility
+  projectId?: string;
   title: string;
   url: string;
-  content: string;       // full markdown
-  capturedAt: string;     // ISO timestamp
+  content: string;
+  capturedAt: string;
   favicon?: string;
   wordCount: number;
   syncedToDrive: boolean;
   enabled: boolean;
   driveFileId?: string;
-  /** BibTeX entry — present on academic papers with known metadata. */
   bibtex?: string;
-  /** Chunks were saved vector-less to return capture fast; embeddings are being
-   *  backfilled in the background. Cleared once embeddings are written. A killed
-   *  service worker leaves this set, so resumePendingEmbeds() can finish it. */
   pendingEmbed?: boolean;
-  /** True if this document is a raw scraped web page saved during deep research
-   *  for link citations only (not a user capture or synthesized .md file). */
   isResearchSource?: boolean;
 }
 
 export function isPrimaryCapture(doc: StoredDocument): boolean {
-  // Explicit temporary research scrapes from /research have isResearchSource === true — exclude only those
   if (doc.isResearchSource === true) return false;
   return true;
 }
-
-// Chunk interface is defined in ./db-types and re-exported above to avoid a
-// circular dependency with ./chunker.
 
 export interface ChatMessage {
   id: string;
@@ -111,18 +102,10 @@ export interface ChatMessage {
   citations?: CitationRef[];
   timestamp: string;
   provider?: string;
-  /** Images on this turn as data URLs: the user's attachment, or images the
-   *  model generated. Local-only — chat is not uploaded to Drive — and bounded
-   *  by the downscale applied before an attachment is stored. IndexedDB records
-   *  are schemaless, so this needs no store-version bump. */
   images?: string[];
-  /** Interactive extras persisted so /teach lessons and /flashcard decks survive
-   *  a chat switch or reload. Schemaless store — no version bump. Typed loosely
-   *  here; the UI (types.ts) casts to QuizQuestion[] / Flashcard[]. */
   quiz?: any[];
   deck?: any[];
   deckTitle?: string;
-  /** Command buttons under a message ("Continue → next lesson", "Reset course"). */
   actions?: { label: string; command: string }[];
 }
 
@@ -135,134 +118,104 @@ export interface CitationRef {
   sectionPath: string;
 }
 
-// ── Database Connection ──
+// ── Database Connection & Migrations ──
 
 let dbInstance: IDBDatabase | null = null;
+
+interface IndexSpec {
+  name: string;
+  unique?: boolean;
+}
+
+function ensureStore(
+  db: IDBDatabase,
+  transaction: IDBTransaction,
+  name: string,
+  keyPath: string,
+  indexes: IndexSpec[] = []
+): { store: IDBObjectStore; existed: boolean } {
+  const existed = db.objectStoreNames.contains(name);
+  const store = existed ? transaction.objectStore(name) : db.createObjectStore(name, { keyPath });
+  for (const idx of indexes) {
+    if (!store.indexNames.contains(idx.name)) {
+      store.createIndex(idx.name, idx.name, { unique: !!idx.unique });
+    }
+  }
+  return { store, existed };
+}
+
+function renameLegacyField(store: IDBObjectStore, fromKey: string, toKey: string): void {
+  store.openCursor().onsuccess = (e) => {
+    const cursor = (e.target as IDBRequest<IDBCursorWithValue>).result;
+    if (!cursor) return;
+    const record = cursor.value;
+    if (record[fromKey] && !record[toKey]) {
+      record[toKey] = record[fromKey];
+      delete record[fromKey];
+      cursor.update(record);
+    }
+    cursor.continue();
+  };
+}
+
+function migrateLegacySessions(db: IDBDatabase, transaction: IDBTransaction): void {
+  if (!db.objectStoreNames.contains('sessions')) return;
+  const projectStore = transaction.objectStore('projects');
+  const chatStore = transaction.objectStore('chats');
+  const sessionStore = transaction.objectStore('sessions');
+  sessionStore.openCursor().onsuccess = (e) => {
+    const cursor = (e.target as IDBRequest<IDBCursorWithValue>).result;
+    if (!cursor) return;
+    const session = cursor.value;
+    projectStore.put({ id: session.id, title: session.title, createdAt: session.createdAt, updatedAt: session.updatedAt });
+    chatStore.put({ id: session.id, projectId: session.id, title: 'Main Chat', createdAt: session.createdAt, updatedAt: session.updatedAt });
+    cursor.continue();
+  };
+}
+
+function upgradeDatabaseSchema(db: IDBDatabase, transaction: IDBTransaction, oldVersion: number): void {
+  ensureStore(db, transaction, 'projects', 'id');
+  ensureStore(db, transaction, 'chats', 'id', [{ name: 'projectId' }]);
+
+  const docs = ensureStore(db, transaction, 'documents', 'id', [
+    { name: 'capturedAt' },
+    { name: 'url' },
+    { name: 'syncedToDrive' },
+    { name: 'projectId' },
+  ]);
+  if (docs.existed && oldVersion < 3) renameLegacyField(docs.store, 'sessionId', 'projectId');
+
+  ensureStore(db, transaction, 'chunks', 'id', [
+    { name: 'docId' },
+    { name: 'anchorId', unique: true },
+  ]);
+  ensureStore(db, transaction, 'settings', 'key');
+  // Document images store (V4): extracted PDF figures / inlined import images as Blobs.
+  ensureStore(db, transaction, 'docImages', 'id', [{ name: 'docId' }]);
+
+  const history = ensureStore(db, transaction, 'chatHistory', 'id', [
+    { name: 'chatId' },
+    { name: 'timestamp' },
+  ]);
+  if (history.existed && oldVersion < 3) renameLegacyField(history.store, 'sessionId', 'chatId');
+
+  if (oldVersion < 3) migrateLegacySessions(db, transaction);
+}
 
 function openDB(): Promise<IDBDatabase> {
   if (dbInstance) return Promise.resolve(dbInstance);
 
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
-
     request.onupgradeneeded = (event) => {
-      const db = (event.target as IDBOpenDBRequest).result;
-      const tx = (event.target as IDBOpenDBRequest).transaction!;
-
-      // ── V3 Migration logic ──
-      // Projects store
-      if (!db.objectStoreNames.contains('projects')) {
-        db.createObjectStore('projects', { keyPath: 'id' });
-      }
-      
-      // Chats store
-      if (!db.objectStoreNames.contains('chats')) {
-        const chatsStore = db.createObjectStore('chats', { keyPath: 'id' });
-        chatsStore.createIndex('projectId', 'projectId', { unique: false });
-      } else {
-        const chatsStore = tx.objectStore('chats');
-        if (!chatsStore.indexNames.contains('projectId')) {
-          chatsStore.createIndex('projectId', 'projectId', { unique: false });
-        }
-      }
-
-      // Migrate documents to use projectId
-      if (!db.objectStoreNames.contains('documents')) {
-        const docStore = db.createObjectStore('documents', { keyPath: 'id' });
-        docStore.createIndex('capturedAt', 'capturedAt', { unique: false });
-        docStore.createIndex('url', 'url', { unique: false });
-        docStore.createIndex('syncedToDrive', 'syncedToDrive', { unique: false });
-        docStore.createIndex('projectId', 'projectId', { unique: false });
-      } else {
-        const docStore = tx.objectStore('documents');
-        if (!docStore.indexNames.contains('projectId')) {
-          docStore.createIndex('projectId', 'projectId', { unique: false });
-        }
-        if (event.oldVersion < 3) {
-          docStore.openCursor().onsuccess = (e) => {
-            const cursor = (e.target as IDBRequest<IDBCursorWithValue>).result;
-            if (cursor) {
-              const doc = cursor.value;
-              if (doc.sessionId && !doc.projectId) {
-                doc.projectId = doc.sessionId;
-                delete doc.sessionId;
-                cursor.update(doc);
-              }
-              cursor.continue();
-            }
-          };
-        }
-      }
-
-      // Chunks store
-      if (!db.objectStoreNames.contains('chunks')) {
-        const chunkStore = db.createObjectStore('chunks', { keyPath: 'id' });
-        chunkStore.createIndex('docId', 'docId', { unique: false });
-        chunkStore.createIndex('anchorId', 'anchorId', { unique: true });
-      }
-
-      // Settings store
-      if (!db.objectStoreNames.contains('settings')) {
-        db.createObjectStore('settings', { keyPath: 'key' });
-      }
-
-      // Document images store (V4): extracted PDF figures / inlined import
-      // images as Blobs. Markdown references them via `magpie-img://{imgId}`
-      // refs; the viewer resolves them through GET_DOC_IMAGE.
-      if (!db.objectStoreNames.contains('docImages')) {
-        const imgStore = db.createObjectStore('docImages', { keyPath: 'id' });
-        imgStore.createIndex('docId', 'docId', { unique: false });
-      }
-
-      // Migrate chatHistory to use chatId
-      if (!db.objectStoreNames.contains('chatHistory')) {
-        const chatStore = db.createObjectStore('chatHistory', { keyPath: 'id' });
-        chatStore.createIndex('chatId', 'chatId', { unique: false });
-        chatStore.createIndex('timestamp', 'timestamp', { unique: false });
-      } else {
-        const chatStore = tx.objectStore('chatHistory');
-        if (!chatStore.indexNames.contains('chatId')) {
-          chatStore.createIndex('chatId', 'chatId', { unique: false });
-        }
-        if (event.oldVersion < 3) {
-          chatStore.openCursor().onsuccess = (e) => {
-            const cursor = (e.target as IDBRequest<IDBCursorWithValue>).result;
-            if (cursor) {
-              const msg = cursor.value;
-              if (msg.sessionId && !msg.chatId) {
-                msg.chatId = msg.sessionId;
-                delete msg.sessionId;
-                cursor.update(msg);
-              }
-              cursor.continue();
-            }
-          };
-        }
-      }
-
-      // Migrate sessions -> projects + default chat
-      if (event.oldVersion < 3 && db.objectStoreNames.contains('sessions')) {
-        const projectStore = tx.objectStore('projects');
-        const chatStore = tx.objectStore('chats');
-        const sessionStore = tx.objectStore('sessions');
-        sessionStore.openCursor().onsuccess = (e) => {
-          const cursor = (e.target as IDBRequest<IDBCursorWithValue>).result;
-          if (cursor) {
-            const session = cursor.value;
-            projectStore.put({ id: session.id, title: session.title, createdAt: session.createdAt, updatedAt: session.updatedAt });
-            chatStore.put({ id: session.id, projectId: session.id, title: 'Main Chat', createdAt: session.createdAt, updatedAt: session.updatedAt });
-            cursor.continue();
-          }
-        };
-      }
+      const req = event.target as IDBOpenDBRequest;
+      upgradeDatabaseSchema(req.result, req.transaction!, event.oldVersion);
     };
-
     request.onsuccess = (event) => {
       dbInstance = (event.target as IDBOpenDBRequest).result;
       dbInstance.onclose = () => { dbInstance = null; };
       resolve(dbInstance);
     };
-
     request.onerror = () => {
       reject(new Error(`Failed to open IndexedDB: ${request.error?.message}`));
     };
@@ -303,6 +256,72 @@ function notifySync() {
   if (syncChannel) syncChannel.postMessage('SYNC_STATE');
 }
 
+async function getById<T>(storeName: string, id: string): Promise<T | undefined> {
+  const db = await openDB();
+  const transaction = tx(db, storeName);
+  return reqToPromise<T | undefined>(transaction.objectStore(storeName).get(id));
+}
+
+async function getByIndex<T>(storeName: string, indexName: string, key: string): Promise<T | undefined> {
+  const db = await openDB();
+  const transaction = tx(db, storeName);
+  return reqToPromise<T | undefined>(transaction.objectStore(storeName).index(indexName).get(key));
+}
+
+async function mutateRecord<T>(storeName: string, id: string, mutate: (record: T) => void): Promise<void> {
+  const db = await openDB();
+  const transaction = tx(db, storeName, 'readwrite');
+  const store = transaction.objectStore(storeName);
+  const record = await reqToPromise<T | undefined>(store.get(id));
+  if (record) {
+    mutate(record);
+    store.put(record);
+  }
+  await txComplete(transaction);
+  notifySync();
+}
+
+function updateTimestampedField<T extends { updatedAt: string }, K extends keyof T>(
+  storeName: string,
+  id: string,
+  field: K,
+  value: T[K]
+): Promise<void> {
+  return mutateRecord<T>(storeName, id, (record) => {
+    record[field] = value;
+    record.updatedAt = new Date().toISOString();
+  });
+}
+
+async function listByIndexSorted<T>(
+  storeName: string,
+  indexName: string,
+  key: string,
+  compare: (a: T, b: T) => number
+): Promise<T[]> {
+  const db = await openDB();
+  const transaction = tx(db, storeName);
+  const index = transaction.objectStore(storeName).index(indexName);
+  const items = await reqToPromise<T[]>(index.getAll(key));
+  return items.sort(compare);
+}
+
+async function deleteAllByIndexKey(store: IDBObjectStore, indexName: string, key: IDBValidKey): Promise<void> {
+  const keys = await reqToPromise<IDBValidKey[]>(store.index(indexName).getAllKeys(key));
+  for (const k of keys) store.delete(k);
+}
+
+async function deleteDocRecordsInTx(transaction: IDBTransaction, docIds: string[]): Promise<void> {
+  const docStore = transaction.objectStore('documents');
+  const chunkStore = transaction.objectStore('chunks');
+  const imgStore = transaction.objectStore('docImages');
+  for (const docId of docIds) {
+    docStore.delete(docId);
+    await deleteAllByIndexKey(chunkStore, 'docId', docId);
+    await deleteAllByIndexKey(imgStore, 'docId', docId);
+  }
+}
+
 // ── Project Operations ──
 
 export async function createProject(title: string): Promise<string> {
@@ -310,8 +329,6 @@ export async function createProject(title: string): Promise<string> {
   const id = generateId();
   const now = new Date().toISOString();
   const project: Project = { id, title, documentIds: [], createdAt: now, updatedAt: now };
-
-  // Also create a default chat
   const chat: Chat = { id, projectId: id, title: 'Main Chat', createdAt: now, updatedAt: now };
 
   const transaction = tx(db, ['projects', 'chats'], 'readwrite');
@@ -325,45 +342,21 @@ export async function createProject(title: string): Promise<string> {
 export async function listProjects(): Promise<Project[]> {
   const db = await openDB();
   const transaction = tx(db, 'projects');
-  const store = transaction.objectStore('projects');
-  const projects = await reqToPromise<Project[]>(store.getAll());
+  const projects = await reqToPromise<Project[]>(transaction.objectStore('projects').getAll());
   return projects.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-export async function getProject(id: string): Promise<Project | undefined> {
-  const db = await openDB();
-  const transaction = tx(db, 'projects');
-  const store = transaction.objectStore('projects');
-  return reqToPromise<Project | undefined>(store.get(id));
+export function getProject(id: string): Promise<Project | undefined> {
+  return getById<Project>('projects', id);
 }
 
-export async function updateProjectTitle(id: string, title: string): Promise<void> {
-  const db = await openDB();
-  const transaction = tx(db, 'projects', 'readwrite');
-  const store = transaction.objectStore('projects');
-  const project = await reqToPromise<Project | undefined>(store.get(id));
-  if (project) {
-    project.title = title;
-    project.updatedAt = new Date().toISOString();
-    store.put(project);
-  }
-  await txComplete(transaction);
-  notifySync();
+export function updateProjectTitle(id: string, title: string): Promise<void> {
+  return updateTimestampedField<Project, 'title'>('projects', id, 'title', title);
 }
 
 /** Set the persistent instructions/context for a workspace. */
-export async function updateProjectRules(id: string, rules: string): Promise<void> {
-  const db = await openDB();
-  const transaction = tx(db, 'projects', 'readwrite');
-  const store = transaction.objectStore('projects');
-  const project = await reqToPromise<Project | undefined>(store.get(id));
-  if (project) {
-    project.rules = rules;
-    project.updatedAt = new Date().toISOString();
-    store.put(project);
-  }
-  await txComplete(transaction);
-  notifySync();
+export function updateProjectRules(id: string, rules: string): Promise<void> {
+  return updateTimestampedField<Project, 'rules'>('projects', id, 'rules', rules);
 }
 
 export async function linkDocumentToProject(projectId: string, documentId: string): Promise<void> {
@@ -379,9 +372,6 @@ export async function linkDocumentToProject(projectId: string, documentId: strin
       store.put(project);
     }
   }
-  // Stamp the document's OWN projectId. Without this the field stayed empty on
-  // every captured doc, so Drive sync (which routes by doc.projectId) dumped
-  // everything into the Magpie root instead of Magpie/<project>/.
   const docStore = transaction.objectStore('documents');
   const doc = await reqToPromise<StoredDocument | undefined>(docStore.get(documentId));
   if (doc && doc.projectId !== projectId) {
@@ -392,83 +382,47 @@ export async function linkDocumentToProject(projectId: string, documentId: strin
   notifySync();
 }
 
-export async function unlinkDocumentFromProject(projectId: string, documentId: string): Promise<void> {
-  const db = await openDB();
-  const transaction = tx(db, 'projects', 'readwrite');
-  const store = transaction.objectStore('projects');
-  const project = await reqToPromise<Project | undefined>(store.get(projectId));
-  if (project && project.documentIds) {
+export function unlinkDocumentFromProject(projectId: string, documentId: string): Promise<void> {
+  return mutateRecord<Project>('projects', projectId, (project) => {
+    if (!project.documentIds) return;
     project.documentIds = project.documentIds.filter(id => id !== documentId);
     project.updatedAt = new Date().toISOString();
-    store.put(project);
-  }
-  await txComplete(transaction);
-  notifySync();
+  });
+}
+
+async function collectProjectDocIds(db: IDBDatabase, projectId: string): Promise<string[]> {
+  const readTx = tx(db, 'projects');
+  const project = await reqToPromise<Project | undefined>(readTx.objectStore('projects').get(projectId));
+  const linkedDocIds: string[] = project?.documentIds ?? [];
+
+  const legacyReadTx = tx(db, 'documents');
+  const legacyDocIds = await reqToPromise<IDBValidKey[]>(
+    legacyReadTx.objectStore('documents').index('projectId').getAllKeys(projectId)
+  );
+  return Array.from(new Set([...linkedDocIds, ...(legacyDocIds as string[])]));
 }
 
 export async function deleteProject(id: string): Promise<void> {
   const db = await openDB();
-
-  // First, fetch the project to get its documentIds (V3 architecture).
-  // Do this before opening the write transaction — IDB transactions
-  // auto-commit if you await across microtask boundaries inside them.
-  const readTx = tx(db, 'projects');
-  const project = await reqToPromise<Project | undefined>(readTx.objectStore('projects').get(id));
-  const linkedDocIds: string[] = project?.documentIds ?? [];
-
-  // Collect all doc IDs to delete — linked ones from documentIds array,
-  // plus any legacy docs that still carry the old projectId field.
-  const legacyReadTx = tx(db, 'documents');
-  const legacyDocIds = await reqToPromise<IDBValidKey[]>(
-    legacyReadTx.objectStore('documents').index('projectId').getAllKeys(id)
-  );
-  const docIdsToDelete = Array.from(new Set([...linkedDocIds, ...(legacyDocIds as string[])]));
+  const docIdsToDelete = await collectProjectDocIds(db, id);
 
   const transaction = tx(db, ['projects', 'chats', 'documents', 'chunks', 'chatHistory', 'docImages'], 'readwrite');
-
-  // 1. Delete project record
   transaction.objectStore('projects').delete(id);
 
-  // 2. Delete chats and their history
   const chatStore = transaction.objectStore('chats');
   const chatHistoryStore = transaction.objectStore('chatHistory');
-  const chatProjectIdIndex = chatStore.index('projectId');
-  const chatHistoryChatIdIndex = chatHistoryStore.index('chatId');
-
-  const chatKeys = await reqToPromise<IDBValidKey[]>(chatProjectIdIndex.getAllKeys(id));
+  const chatKeys = await reqToPromise<IDBValidKey[]>(chatStore.index('projectId').getAllKeys(id));
   for (const cKey of chatKeys) {
     chatStore.delete(cKey);
-    const histKeys = await reqToPromise<IDBValidKey[]>(chatHistoryChatIdIndex.getAllKeys(cKey));
-    for (const hKey of histKeys) chatHistoryStore.delete(hKey);
+    await deleteAllByIndexKey(chatHistoryStore, 'chatId', cKey);
   }
 
-  // 3. Delete documents, their chunks, AND their extracted images
-  const docStore = transaction.objectStore('documents');
-  const chunkStore = transaction.objectStore('chunks');
-  const chunkDocIdIndex = chunkStore.index('docId');
-  const imgStore = transaction.objectStore('docImages');
-  const imgDocIdIndex = imgStore.index('docId');
-
-  for (const dId of docIdsToDelete) {
-    docStore.delete(dId);
-    const cKeys = await reqToPromise<IDBValidKey[]>(chunkDocIdIndex.getAllKeys(dId));
-    for (const cKey of cKeys) chunkStore.delete(cKey);
-    const iKeys = await reqToPromise<IDBValidKey[]>(imgDocIdIndex.getAllKeys(dId));
-    for (const iKey of iKeys) imgStore.delete(iKey);
-  }
-
+  await deleteDocRecordsInTx(transaction, docIdsToDelete);
   await txComplete(transaction);
   notifySync();
 }
 
-/**
- * Delete all documents not linked to any workspace.
- * Returns the count of deleted documents.
- */
-export async function deleteOrphanDocuments(): Promise<number> {
-  const db = await openDB();
-
-  // Collect all doc IDs that are linked to at least one project
+async function findOrphanDocumentIds(db: IDBDatabase): Promise<string[]> {
   const projectsTx = tx(db, 'projects');
   const allProjects = await reqToPromise<Project[]>(projectsTx.objectStore('projects').getAll());
   const linkedIds = new Set<string>();
@@ -476,29 +430,22 @@ export async function deleteOrphanDocuments(): Promise<number> {
     for (const id of p.documentIds ?? []) linkedIds.add(id);
   }
 
-  // Get all document IDs
   const docReadTx = tx(db, 'documents');
   const allDocIds = await reqToPromise<IDBValidKey[]>(docReadTx.objectStore('documents').getAllKeys());
+  return (allDocIds as string[]).filter(id => !linkedIds.has(id));
+}
 
-  const orphanIds = (allDocIds as string[]).filter(id => !linkedIds.has(id));
+/**
+ * Delete all documents not linked to any workspace (including chunks and docImages).
+ * Returns the count of deleted documents.
+ */
+export async function deleteOrphanDocuments(): Promise<number> {
+  const db = await openDB();
+  const orphanIds = await findOrphanDocumentIds(db);
   if (orphanIds.length === 0) return 0;
 
-  // Delete orphans + their chunks + their extracted image Blobs
   const writeTx = tx(db, ['documents', 'chunks', 'docImages'], 'readwrite');
-  const docStore = writeTx.objectStore('documents');
-  const chunkStore = writeTx.objectStore('chunks');
-  const chunkIdx = chunkStore.index('docId');
-  const imgStore = writeTx.objectStore('docImages');
-  const imgIdx = imgStore.index('docId');
-
-  for (const id of orphanIds) {
-    docStore.delete(id);
-    const cKeys = await reqToPromise<IDBValidKey[]>(chunkIdx.getAllKeys(id));
-    for (const cKey of cKeys) chunkStore.delete(cKey);
-    const iKeys = await reqToPromise<IDBValidKey[]>(imgIdx.getAllKeys(id));
-    for (const iKey of iKeys) imgStore.delete(iKey);
-  }
-
+  await deleteDocRecordsInTx(writeTx, orphanIds);
   await txComplete(writeTx);
   notifySync();
   return orphanIds.length;
@@ -519,42 +466,19 @@ export async function createChat(projectId: string, title: string): Promise<stri
   return id;
 }
 
-export async function listChats(projectId: string): Promise<Chat[]> {
-  const db = await openDB();
-  const transaction = tx(db, 'chats');
-  const store = transaction.objectStore('chats');
-  const index = store.index('projectId');
-  const chats = await reqToPromise<Chat[]>(index.getAll(projectId));
-  return chats.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+export function listChats(projectId: string): Promise<Chat[]> {
+  return listByIndexSorted<Chat>('chats', 'projectId', projectId, (a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-export async function updateChatTitle(id: string, title: string): Promise<void> {
-  const db = await openDB();
-  const transaction = tx(db, 'chats', 'readwrite');
-  const store = transaction.objectStore('chats');
-  const chat = await reqToPromise<Chat | undefined>(store.get(id));
-  if (chat) {
-    chat.title = title;
-    chat.updatedAt = new Date().toISOString();
-    store.put(chat);
-  }
-  await txComplete(transaction);
-  notifySync();
+export function updateChatTitle(id: string, title: string): Promise<void> {
+  return updateTimestampedField<Chat, 'title'>('chats', id, 'title', title);
 }
 
 export async function deleteChat(id: string): Promise<void> {
   const db = await openDB();
   const transaction = tx(db, ['chats', 'chatHistory'], 'readwrite');
-  
   transaction.objectStore('chats').delete(id);
-
-  const historyStore = transaction.objectStore('chatHistory');
-  const index = historyStore.index('chatId');
-  const keys = await reqToPromise<IDBValidKey[]>(index.getAllKeys(id));
-  for (const key of keys) {
-    historyStore.delete(key);
-  }
-
+  await deleteAllByIndexKey(transaction.objectStore('chatHistory'), 'chatId', id);
   await txComplete(transaction);
   notifySync();
 }
@@ -569,17 +493,18 @@ export interface SaveDocumentResult {
   existingId?: string;
 }
 
-/**
- * Check if a document with the same URL already exists.
- * Uses the URL as the canonical deduplication key.
- */
-export async function findExistingDocumentByUrl(url: string): Promise<StoredDocument | undefined> {
-  const db = await openDB();
-  const transaction = tx(db, 'documents');
-  const store = transaction.objectStore('documents');
-  // The `url` index makes this an O(log n) lookup — a getAll() scan here ran
-  // on EVERY document save and loaded the full library into memory.
-  return reqToPromise<StoredDocument | undefined>(store.index('url').get(url));
+export function findExistingDocumentByUrl(url: string): Promise<StoredDocument | undefined> {
+  return getByIndex<StoredDocument>('documents', 'url', url);
+}
+
+function finalizeChunksForDoc(docId: string, chunks: Omit<Chunk, 'id' | 'docId'>[]): Chunk[] {
+  const anchorPrefix = makeDocShortId(docId) + '.';
+  return chunks.map(chunk => ({
+    ...chunk,
+    id: generateId(),
+    docId,
+    anchorId: chunk.anchorId.replace(/^[^.]+\./, anchorPrefix),
+  }));
 }
 
 export async function saveDocument(
@@ -587,7 +512,6 @@ export async function saveDocument(
   chunks: Omit<Chunk, 'id' | 'docId'>[],
   opts: { deferEmbed?: boolean } = {}
 ): Promise<SaveDocumentResult> {
-  // Deduplication: check if document with same URL already exists
   if (doc.url) {
     const existing = await findExistingDocumentByUrl(doc.url);
     if (existing) {
@@ -598,43 +522,22 @@ export async function saveDocument(
 
   const db = await openDB();
   const id = generateId();
+  const finalChunks = finalizeChunksForDoc(id, chunks);
 
-  // Citation anchors are chunked BEFORE the doc id exists (callers use a
-  // random tempId), but every resolver — linkifyReportCitations, re-index,
-  // anchor→doc mapping — derives the short id from the REAL doc id. Rewrite
-  // the anchor prefix here so capture-time anchors are deterministic:
-  // makeDocShortId(doc.id) at save == at re-index == at citation resolution.
-  // (Previously a "Re-index library" pass changed every anchor and orphaned
-  // all citations stored in saved chats/reports.)
-  const anchorPrefix = makeDocShortId(id) + '.';
-  const finalChunks: Chunk[] = chunks.map(chunk => ({
-    ...chunk,
-    id: generateId(),
-    docId: id,
-    anchorId: chunk.anchorId.replace(/^[^.]+\./, anchorPrefix),
-  }));
-
-  // Generate embeddings BEFORE opening the IDB transaction — in small batches so
-  // a big document can't spike memory and crash the offscreen renderer. UNLESS
-  // the caller defers: embedding is the slow step, so capture persists chunks
-  // vector-less (still lexically searchable) and returns immediately, then
-  // backfills embeddings in the background (see embedChunksForDoc). The doc is
-  // flagged pendingEmbed so a killed worker can be resumed.
   if (!opts.deferEmbed) {
     const embs = await embedTextsBatched(finalChunks.map(c => c.text));
     embs.forEach((embedding, idx) => { if (embedding && finalChunks[idx]) finalChunks[idx].embedding = embedding; });
   }
 
-  // Now open the transaction and write everything synchronously
   const transaction = tx(db, ['documents', 'chunks'], 'readwrite');
-  const docStore = transaction.objectStore('documents');
+  transaction.objectStore('documents').put({
+    ...doc,
+    id,
+    enabled: doc.enabled ?? true,
+    ...(opts.deferEmbed ? { pendingEmbed: true } : {}),
+  });
   const chunkStore = transaction.objectStore('chunks');
-
-  docStore.put({ ...doc, id, enabled: doc.enabled ?? true, ...(opts.deferEmbed ? { pendingEmbed: true } : {}) });
-
-  for (const chunk of finalChunks) {
-    chunkStore.put(chunk);
-  }
+  for (const chunk of finalChunks) chunkStore.put(chunk);
 
   await txComplete(transaction);
   notifySync();
@@ -642,20 +545,11 @@ export async function saveDocument(
 }
 
 /**
- * Replace ALL chunks of a document (re-chunk/re-embed pass). Old chunks are
- * deleted and the new set inserted in one transaction. Returns the saved
- * chunks with their assigned ids.
+ * Replace ALL chunks of a document (re-chunk/re-embed pass).
  */
 export async function replaceChunksForDoc(docId: string, chunks: Omit<Chunk, 'id' | 'docId'>[]): Promise<Chunk[]> {
   const db = await openDB();
-  // Same anchor-prefix determinism as saveDocument (see there).
-  const anchorPrefix = makeDocShortId(docId) + '.';
-  const finalChunks: Chunk[] = chunks.map(c => ({
-    ...c,
-    id: generateId(),
-    docId,
-    anchorId: c.anchorId.replace(/^[^.]+\./, anchorPrefix),
-  }));
+  const finalChunks = finalizeChunksForDoc(docId, chunks);
   const transaction = tx(db, 'chunks', 'readwrite');
   const store = transaction.objectStore('chunks');
   const index = store.index('docId');
@@ -671,18 +565,12 @@ export async function replaceChunksForDoc(docId: string, chunks: Omit<Chunk, 'id
     };
     cursorReq.onerror = () => reject(cursorReq.error);
   });
-  await new Promise<void>((resolve, reject) => {
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error);
-  });
+  await txComplete(transaction);
   return finalChunks;
 }
 
 /**
- * Backfill embeddings for a doc saved with `deferEmbed`. Loads its (vector-less)
- * chunks, embeds them, rewrites them with vectors, and clears `pendingEmbed`.
- * Returns the embedded chunks so the caller can add them to the vector store.
- * Idempotent: a doc with no pending flag / already-embedded chunks is a no-op.
+ * Backfill embeddings for a doc saved with `deferEmbed`.
  */
 export async function embedChunksForDoc(docId: string): Promise<Chunk[]> {
   const existing = await getChunksForDoc(docId);
@@ -695,7 +583,6 @@ export async function embedChunksForDoc(docId: string): Promise<Chunk[]> {
   });
   const saved = await replaceChunksForDoc(docId, withVecs);
 
-  // Clear the pending flag (best-effort; the chunks are what matter).
   try {
     const db = await openDB();
     const t = tx(db, 'documents', 'readwrite');
@@ -709,10 +596,7 @@ export async function embedChunksForDoc(docId: string): Promise<Chunk[]> {
 }
 
 /**
- * Finish any captures whose background embed was cut off (e.g. the MV3 worker
- * was suspended right after a fast capture returned). Called on worker startup.
- * Sequential + best-effort; each doc's chunks stay lexically searchable until
- * its turn comes.
+ * Finish any captures whose background embed was cut off on worker startup.
  */
 export async function resumePendingEmbeds(): Promise<number> {
   const docs = await listDocuments();
@@ -728,57 +612,32 @@ export async function resumePendingEmbeds(): Promise<number> {
 export async function listDocuments(projectId?: string): Promise<StoredDocument[]> {
   const db = await openDB();
   let docs: StoredDocument[] = [];
-  
+
   if (projectId) {
     const project = await getProject(projectId);
     if (!project || !project.documentIds || project.documentIds.length === 0) return [];
-    
+
     const transaction = tx(db, 'documents');
     const store = transaction.objectStore('documents');
-    docs = await Promise.all(
+    docs = (await Promise.all(
       project.documentIds.map(id => reqToPromise<StoredDocument | undefined>(store.get(id)))
-    ) as StoredDocument[];
-    docs = docs.filter(Boolean); // Remove undefined if a document was deleted but still linked
+    )).filter((d): d is StoredDocument => Boolean(d));
   } else {
     const transaction = tx(db, 'documents');
-    const store = transaction.objectStore('documents');
-    docs = await reqToPromise<StoredDocument[]>(store.getAll());
+    docs = await reqToPromise<StoredDocument[]>(transaction.objectStore('documents').getAll());
   }
-  
-  // Sort by capturedAt descending
+
   return docs.sort((a, b) => b.capturedAt.localeCompare(a.capturedAt));
 }
 
-export async function getDocument(id: string): Promise<StoredDocument | undefined> {
-  const db = await openDB();
-  const transaction = tx(db, 'documents');
-  const store = transaction.objectStore('documents');
-  return reqToPromise<StoredDocument | undefined>(store.get(id));
+export function getDocument(id: string): Promise<StoredDocument | undefined> {
+  return getById<StoredDocument>('documents', id);
 }
 
 export async function deleteDocument(id: string): Promise<void> {
   const db = await openDB();
   const transaction = tx(db, ['documents', 'chunks', 'docImages'], 'readwrite');
-  const docStore = transaction.objectStore('documents');
-  const chunkStore = transaction.objectStore('chunks');
-  const imgStore = transaction.objectStore('docImages');
-
-  // Delete document
-  docStore.delete(id);
-
-  // Delete all chunks for this document
-  const chunkIndex = chunkStore.index('docId');
-  const chunkKeys = await reqToPromise<IDBValidKey[]>(chunkIndex.getAllKeys(id));
-  for (const key of chunkKeys) {
-    chunkStore.delete(key);
-  }
-
-  // Delete all extracted images for this document
-  const imgKeys = await reqToPromise<IDBValidKey[]>(imgStore.index('docId').getAllKeys(id));
-  for (const key of imgKeys) {
-    imgStore.delete(key);
-  }
-
+  await deleteDocRecordsInTx(transaction, [id]);
   await txComplete(transaction);
   notifySync();
 }
@@ -807,9 +666,7 @@ export async function saveDocImages(docId: string, images: Array<{ imgId: string
 }
 
 export async function getDocImage(docId: string, imgId: string): Promise<DocImage | undefined> {
-  const db = await openDB();
-  const transaction = tx(db, 'docImages');
-  return reqToPromise<DocImage | undefined>(transaction.objectStore('docImages').get(`${docId}/${imgId}`));
+  return getById<DocImage>('docImages', `${docId}/${imgId}`);
 }
 
 export async function listDocImages(docId: string): Promise<DocImage[]> {
@@ -818,39 +675,21 @@ export async function listDocImages(docId: string): Promise<DocImage[]> {
   return reqToPromise<DocImage[]>(transaction.objectStore('docImages').index('docId').getAll(IDBKeyRange.only(docId)));
 }
 
-export async function updateDocumentSync(
+export function updateDocumentSync(
   id: string,
   syncedToDrive: boolean,
   driveFileId?: string
 ): Promise<void> {
-  const db = await openDB();
-  const transaction = tx(db, 'documents', 'readwrite');
-  const store = transaction.objectStore('documents');
-
-  const doc = await reqToPromise<StoredDocument | undefined>(store.get(id));
-  if (doc) {
+  return mutateRecord<StoredDocument>('documents', id, (doc) => {
     doc.syncedToDrive = syncedToDrive;
     if (driveFileId) doc.driveFileId = driveFileId;
-    store.put(doc);
-  }
-
-  await txComplete(transaction);
-  notifySync();
+  });
 }
 
-export async function updateDocumentSelection(id: string, enabled: boolean): Promise<void> {
-  const db = await openDB();
-  const transaction = tx(db, 'documents', 'readwrite');
-  const store = transaction.objectStore('documents');
-
-  const doc = await reqToPromise<StoredDocument | undefined>(store.get(id));
-  if (doc) {
+export function updateDocumentSelection(id: string, enabled: boolean): Promise<void> {
+  return mutateRecord<StoredDocument>('documents', id, (doc) => {
     doc.enabled = enabled;
-    store.put(doc);
-  }
-
-  await txComplete(transaction);
-  notifySync();
+  });
 }
 
 export async function updateDocumentContent(
@@ -860,17 +699,11 @@ export async function updateDocumentContent(
   capturedAt?: string
 ): Promise<Chunk[]> {
   const db = await openDB();
-
-  // Prepare chunks and generate embeddings BEFORE opening the IDB transaction.
   const finalChunks: Chunk[] = chunks.map(chunk => ({ ...chunk, id: generateId(), docId: id }));
 
-  // Small batches through the offscreen mutex (NOT raw sendMessage): a bare call
-  // could run an ONNX batch concurrently with a research batch → WASM heap OOM;
-  // one giant call could spike memory and crash the renderer.
   const embs = await embedTextsBatched(finalChunks.map(c => c.text));
   embs.forEach((embedding, idx) => { if (embedding && finalChunks[idx]) finalChunks[idx].embedding = embedding; });
 
-  // Now open the transaction and write everything synchronously
   const transaction = tx(db, ['documents', 'chunks'], 'readwrite');
   const docStore = transaction.objectStore('documents');
   const chunkStore = transaction.objectStore('chunks');
@@ -882,17 +715,8 @@ export async function updateDocumentContent(
   doc.capturedAt = capturedAt || new Date().toISOString();
   docStore.put(doc);
 
-  // Delete old chunks
-  const chunkIndex = chunkStore.index('docId');
-  const chunkKeys = await reqToPromise<IDBValidKey[]>(chunkIndex.getAllKeys(id));
-  for (const key of chunkKeys) {
-    chunkStore.delete(key);
-  }
-
-  // Insert new chunks (with embeddings already computed)
-  for (const chunk of finalChunks) {
-    chunkStore.put(chunk);
-  }
+  await deleteAllByIndexKey(chunkStore, 'docId', id);
+  for (const chunk of finalChunks) chunkStore.put(chunk);
 
   await txComplete(transaction);
   notifySync();
@@ -902,68 +726,39 @@ export async function updateDocumentContent(
 export async function getDocumentCount(): Promise<number> {
   const db = await openDB();
   const transaction = tx(db, 'documents');
-  const store = transaction.objectStore('documents');
-  return reqToPromise<number>(store.count());
+  return reqToPromise<number>(transaction.objectStore('documents').count());
 }
 
 // ── Chunk Operations ──
 
-/**
- * Save chunks directly to the chunks store without a parent document record.
- * Used by ephemeral deep-research sources so that citation anchor lookups
- * (getChunkByAnchor) resolve during the research session.
- * Call deleteChunksByDocId to clean up after the session ends.
- */
 export async function saveChunksOnly(chunks: Chunk[]): Promise<void> {
   if (chunks.length === 0) return;
   const db = await openDB();
   const transaction = tx(db, 'chunks', 'readwrite');
   const store = transaction.objectStore('chunks');
-  for (const chunk of chunks) {
-    store.put(chunk);
-  }
+  for (const chunk of chunks) store.put(chunk);
   await txComplete(transaction);
 }
 
-/**
- * Delete all chunks whose docId is in the provided set.
- * Used to clean up ephemeral research-source chunks after a run completes.
- */
 export async function deleteChunksByDocIds(docIds: string[]): Promise<void> {
   if (docIds.length === 0) return;
   const db = await openDB();
   const transaction = tx(db, 'chunks', 'readwrite');
   const store = transaction.objectStore('chunks');
-  const index = store.index('docId');
-  for (const docId of docIds) {
-    const keys = await reqToPromise<IDBValidKey[]>(index.getAllKeys(docId));
-    for (const key of keys) {
-      store.delete(key);
-    }
-  }
+  for (const docId of docIds) await deleteAllByIndexKey(store, 'docId', docId);
   await txComplete(transaction);
 }
 
-export async function getChunksForDoc(docId: string): Promise<Chunk[]> {
-  const db = await openDB();
-  const transaction = tx(db, 'chunks');
-  const store = transaction.objectStore('chunks');
-  const index = store.index('docId');
-  const chunks = await reqToPromise<Chunk[]>(index.getAll(docId));
-  return chunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
+export function getChunksForDoc(docId: string): Promise<Chunk[]> {
+  return listByIndexSorted<Chunk>('chunks', 'docId', docId, (a, b) => a.chunkIndex - b.chunkIndex);
 }
 
 export async function getChunksForDocs(docIds: string[]): Promise<Chunk[]> {
   if (docIds.length === 0) return [];
-  // F8: single readonly transaction, parallel index.getAll() per docId.
-  // Prior implementation opened a new transaction per docId; deep-research
-  // rehydration with 50+ sources spent tens of ms per doc on tx setup alone.
   const db = await openDB();
   const transaction = tx(db, 'chunks');
   const index = transaction.objectStore('chunks').index('docId');
-  const perDoc = await Promise.all(
-    docIds.map(id => reqToPromise<Chunk[]>(index.getAll(id)))
-  );
+  const perDoc = await Promise.all(docIds.map(id => reqToPromise<Chunk[]>(index.getAll(id))));
   const all: Chunk[] = [];
   for (const chunks of perDoc) all.push(...chunks);
   return all;
@@ -972,16 +767,11 @@ export async function getChunksForDocs(docIds: string[]): Promise<Chunk[]> {
 export async function getAllChunks(): Promise<Chunk[]> {
   const db = await openDB();
   const transaction = tx(db, 'chunks');
-  const store = transaction.objectStore('chunks');
-  return reqToPromise<Chunk[]>(store.getAll());
+  return reqToPromise<Chunk[]>(transaction.objectStore('chunks').getAll());
 }
 
-export async function getChunkByAnchor(anchorId: string): Promise<Chunk | undefined> {
-  const db = await openDB();
-  const transaction = tx(db, 'chunks');
-  const store = transaction.objectStore('chunks');
-  const index = store.index('anchorId');
-  return reqToPromise<Chunk | undefined>(index.get(anchorId));
+export function getChunkByAnchor(anchorId: string): Promise<Chunk | undefined> {
+  return getByIndex<Chunk>('chunks', 'anchorId', anchorId);
 }
 
 export async function searchChunks(query: string): Promise<Chunk[]> {
@@ -994,17 +784,12 @@ export async function searchChunks(query: string): Promise<Chunk[]> {
       const lowerText = chunk.text.toLowerCase();
       const lowerHeading = chunk.heading.toLowerCase();
       let score = 0;
-
-      // Exact substring match
       if (lowerText.includes(lowerQuery)) score += 10;
       if (lowerHeading.includes(lowerQuery)) score += 15;
-
-      // Individual term matches
       for (const term of terms) {
         if (lowerText.includes(term)) score += 2;
         if (lowerHeading.includes(term)) score += 3;
       }
-
       return { chunk, score };
     })
     .filter(r => r.score > 0)
@@ -1015,18 +800,14 @@ export async function searchChunks(query: string): Promise<Chunk[]> {
 // ── Settings Operations ──
 
 export async function getSetting<T = string>(key: string): Promise<T | undefined> {
-  const db = await openDB();
-  const transaction = tx(db, 'settings');
-  const store = transaction.objectStore('settings');
-  const result = await reqToPromise<{ key: string; value: T } | undefined>(store.get(key));
+  const result = await getById<{ key: string; value: T }>('settings', key);
   return result?.value;
 }
 
 export async function setSetting<T = string>(key: string, value: T): Promise<void> {
   const db = await openDB();
   const transaction = tx(db, 'settings', 'readwrite');
-  const store = transaction.objectStore('settings');
-  store.put({ key, value });
+  transaction.objectStore('settings').put({ key, value });
   await txComplete(transaction);
 }
 
@@ -1036,49 +817,24 @@ export async function saveChatMessage(msg: Omit<ChatMessage, 'id'>): Promise<str
   const db = await openDB();
   const id = generateId();
   const transaction = tx(db, 'chatHistory', 'readwrite');
-  const store = transaction.objectStore('chatHistory');
-  store.put({ ...msg, id });
+  transaction.objectStore('chatHistory').put({ ...msg, id });
   await txComplete(transaction);
   notifySync();
   return id;
 }
 
-export async function getChatHistory(chatId: string): Promise<ChatMessage[]> {
-  const db = await openDB();
-  const transaction = tx(db, 'chatHistory');
-  const store = transaction.objectStore('chatHistory');
-  const index = store.index('chatId');
-  const messages = await reqToPromise<ChatMessage[]>(index.getAll(chatId));
-  return messages.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+export function getChatHistory(chatId: string): Promise<ChatMessage[]> {
+  return listByIndexSorted<ChatMessage>('chatHistory', 'chatId', chatId, (a, b) => a.timestamp.localeCompare(b.timestamp));
 }
 
 export async function clearChatHistory(chatId: string): Promise<void> {
   const db = await openDB();
   const transaction = tx(db, 'chatHistory', 'readwrite');
-  const store = transaction.objectStore('chatHistory');
-  const index = store.index('chatId');
-  const keys = await reqToPromise<IDBValidKey[]>(index.getAllKeys(chatId));
-  for (const key of keys) {
-    store.delete(key);
-  }
+  await deleteAllByIndexKey(transaction.objectStore('chatHistory'), 'chatId', chatId);
   await txComplete(transaction);
   notifySync();
 }
 
-/**
- * Delete `messageId` and every message after it in the chat. Returns how many
- * were removed, or -1 when the id isn't in this chat (so the caller can say so
- * instead of silently doing nothing).
- *
- * Backs regenerate and edit-and-re-run: both mean "the transcript from here on
- * is about to be replaced". Ordering comes from getChatHistory, so "after"
- * means the same thing here as it does on screen — deleting by raw timestamp
- * comparison would disagree with the UI whenever two messages share a
- * millisecond.
- *
- * Destructive and it participates in Drive sync (see notifySync below), so
- * callers that discard more than the last answer should confirm first.
- */
 export async function truncateChatFrom(chatId: string, messageId: string): Promise<number> {
   const history = await getChatHistory(chatId);
   const idx = history.findIndex(m => m.id === messageId);
@@ -1096,14 +852,6 @@ export async function truncateChatFrom(chatId: string, messageId: string): Promi
 
 // ── Bulk Operations ──
 
-/**
- * Whether an un-synced document is eligible to upload.
- *
- * The one place this rule lives, shared by getUnsyncedDocuments (what Force
- * Resync uploads) and getSyncStats (the "N pending" the panel shows). If the
- * two computed eligibility separately they could disagree, and a status that
- * contradicts the button beside it is worse than none.
- */
 export function isSyncEligible(doc: Pick<StoredDocument, 'content'>, syncAll: boolean): boolean {
   return syncAll || !contentHasTag(doc.content || '', 'research-source');
 }
@@ -1116,22 +864,11 @@ export async function getUnsyncedDocuments(): Promise<StoredDocument[]> {
 }
 
 export interface SyncStats {
-  /** Documents flagged as synced to Drive. */
   synced: number;
-  /** Documents eligible for sync that have not been uploaded yet. */
   pending: number;
-  /** Every document in the library, including research sources. */
   total: number;
 }
 
-/**
- * Counts for the sync-status panel.
- *
- * `pending` uses the SAME eligibility filter as getUnsyncedDocuments (research
- * sources excluded unless the user opted in), so "N pending" here matches
- * exactly what "Force Resync" would upload — a number that meant something
- * different from the button next to it would be worse than no number.
- */
 export async function getSyncStats(): Promise<SyncStats> {
   const docs = await listDocuments();
   const s = await chrome.storage.local.get(['syncResearchSources']);
@@ -1145,17 +882,6 @@ export async function getSyncStats(): Promise<SyncStats> {
   return { synced, pending, total: docs.length };
 }
 
-/**
- * Every Drive file id this library already holds a copy of.
- *
- * Used to keep an import idempotent: without it, importing twice creates a
- * second local document for the same Drive file, and the library grows by the
- * size of the folder on every click.
- *
- * Reads via a cursor and keeps only the id string, never the record. A full
- * `listDocuments()` here would materialise every document's markdown at once
- * — the exact shape of an OOM this codebase has hit before.
- */
 export async function getKnownDriveFileIds(): Promise<Set<string>> {
   const db = await openDB();
   const transaction = tx(db, 'documents', 'readonly');
@@ -1195,26 +921,14 @@ export async function resetSyncStatus(): Promise<number> {
     const req = store.openCursor();
     req.onsuccess = (ev) => {
       const cursor = (ev.target as any).result;
-      if (cursor) {
-        const doc = cursor.value;
-        if (doc.syncedToDrive) {
-          // Clear the FLAG, keep the file id.
-          //
-          // This used to drop driveFileId too, which made "Force Sync" a
-          // duplicator: the re-upload had no id to update, so it created a
-          // second Drive file for every document and orphaned the first. A
-          // 449-document library doubled the folder on each press, and the
-          // next import pulled both copies back. Keeping the id means the
-          // re-upload PATCHes the file that is already there, which is what
-          // "push my local content again" should mean.
-          doc.syncedToDrive = false;
-          cursor.update(doc);
-          resetCount++;
-        }
-        cursor.continue();
-      } else {
-        resolve();
+      if (!cursor) { resolve(); return; }
+      const doc = cursor.value;
+      if (doc.syncedToDrive) {
+        doc.syncedToDrive = false;
+        cursor.update(doc);
+        resetCount++;
       }
+      cursor.continue();
     };
     req.onerror = () => reject(req.error);
   });
