@@ -3,11 +3,13 @@
 // ─────────────────────────────────────────────
 
 import {
-  saveDocument, linkDocumentToProject, saveDocImages, embedChunksForDoc
+  saveDocument, getDocument, linkDocumentToProject, saveDocImages, embedChunksForDoc
 } from '../../lib/db';
 import { chunkDocument, makeDocShortId } from '../../lib/chunker';
 import { buildFrontmatter, hasFrontmatter } from '../../lib/frontmatter';
-import { addChunksToVectorStore, invalidateDocInVectorStore } from '../../lib/vector-store';
+import {
+  addChunksToVectorStore, invalidateDocInVectorStore, resetSessionIndex, resetLibraryIndex
+} from '../../lib/vector-store';
 import {
   pdfUrlToBody, pdfOpfsToBody, pdfBase64ToBody,
   ensureOffscreen as ensureOffscreenDoc,
@@ -135,6 +137,48 @@ async function persistDocImages(docId: string, images?: EmbeddedImage[]): Promis
   await saveDocImages(docId, blobs).catch(e => console.warn('saveDocImages failed', e));
 }
 
+async function runBackgroundEmbed(
+  docId: string,
+  linkTarget: string | null,
+  resetBeforeAdd = false
+): Promise<void> {
+  try {
+    const embedded = await embedChunksForDoc(docId);
+    if (linkTarget && embedded.length) {
+      if (resetBeforeAdd) resetSessionIndex(linkTarget);
+      await addChunksToVectorStore(linkTarget, embedded);
+    }
+  } catch (e) {
+    console.warn('[capture] background embed failed (doc still lexically searchable):', e);
+  }
+}
+
+async function runYouTubePostCapture(
+  docId: string,
+  linkTarget: string | null,
+  scraped: ScrapedPage
+): Promise<void> {
+  try {
+    await synthesizeYouTubeCapture({
+      docId,
+      linkTarget,
+      title: scraped.title,
+      author: scraped.author || '',
+      url: scraped.url,
+      rawMarkdown: scraped.markdown
+    });
+  } catch (e) {
+    console.warn('[capture] YouTube synthesis failed, falling back to raw embed:', e);
+  }
+  const updated = await getDocument(docId).catch(() => undefined);
+  if (updated?.content?.includes('## Overview & Synthesized Notes')) {
+    if (linkTarget) resetSessionIndex(linkTarget);
+    resetLibraryIndex();
+    return;
+  }
+  await runBackgroundEmbed(docId, linkTarget, true);
+}
+
 async function saveCapturedWebPage(
   tab: chrome.tabs.Tab,
   scraped: ScrapedPage,
@@ -165,22 +209,13 @@ async function saveCapturedWebPage(
 
   if (linkTarget) await linkDocumentToProject(linkTarget, docId);
 
-  void embedChunksForDoc(docId)
-    .then(async embedded => { if (linkTarget && embedded.length) await addChunksToVectorStore(linkTarget, embedded); })
-    .catch(e => console.warn('[capture] background embed failed (doc still lexically searchable):', e));
+  if (scraped.kind === 'youtube') {
+    void runYouTubePostCapture(docId, linkTarget, scraped);
+  } else {
+    void runBackgroundEmbed(docId, linkTarget);
+  }
 
   handleSyncToDrive().catch(() => {});
-
-  if (scraped.kind === 'youtube') {
-    void synthesizeYouTubeCapture({
-      docId,
-      linkTarget,
-      title: scraped.title,
-      author: scraped.author || '',
-      url: scraped.url,
-      rawMarkdown: scraped.markdown
-    });
-  }
 
   return { docId, title: scraped.title, chunkCount: chunks.length, linkedTo: linkTarget };
 }
@@ -350,7 +385,7 @@ async function saveProcessedDoc(
 async function importSingleLocalMd(projectId: string, file: { name: string; content: string }): Promise<void> {
   const title = file.name.replace(/\.(md|markdown)$/i, '');
   const docShortId = makeDocShortId(crypto.randomUUID?.() ?? `${Date.now()}`);
-  const withFm = hasFrontmatter(file.content) ? file.content : null;
+  const hasFm = hasFrontmatter(file.content);
   const extracted: Array<{ imgId: string; dataUrl: string }> = [];
   const stripped = file.content.replace(/!\[([^\]]*)\]\((data:image\/[^)\s]+)\)/g, (_m, alt, du) => {
     const imgId = `md.${extracted.length + 1}`;
@@ -358,7 +393,9 @@ async function importSingleLocalMd(projectId: string, file: { name: string; cont
     return `![${alt}](magpie-img://${imgId})`;
   });
   const wordCount = stripped.split(/\s+/).filter(Boolean).length;
-  const content = withFm ?? (buildFrontmatter({ title, type: 'local-import', source: 'local-file', wordCount }) + stripped);
+  const content = hasFm
+    ? stripped
+    : (buildFrontmatter({ title, type: 'local-import', source: 'local-file', wordCount }) + stripped);
   const chunks = chunkDocument({ docShortId, content });
 
   const { id: docId, chunks: savedChunks } = await saveDocument({
@@ -521,7 +558,7 @@ export async function captureSelectionFromContextMenu(
     const docShortId = makeDocShortId(crypto.randomUUID?.() ?? `${Date.now()}`);
     const chunks = chunkDocument({ docShortId, content });
     const { id: docId, chunks: savedChunks } = await saveDocument({
-      title, url, favicon: tab?.favIconUrl, content, wordCount, syncedToDrive: false, capturedAt
+      title, url: '', favicon: tab?.favIconUrl, content, wordCount, syncedToDrive: false, capturedAt
     }, chunks);
 
     const linkTarget = await resolveLinkTarget();

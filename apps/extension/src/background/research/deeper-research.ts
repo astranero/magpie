@@ -1,3 +1,5 @@
+import { getDocument, type StoredDocument } from '../../lib/db';
+import { contentHasTag } from '../../lib/frontmatter';
 import { getJob, updateJob } from '../../lib/research-store';
 import { crumb } from '../../lib/crash-log';
 import { formatOutlineSkeleton } from '../../lib/outline';
@@ -31,8 +33,8 @@ import {
   synthesizeFinalPaper,
   synthesizeSectionedPaper,
 } from './section-synthesis';
-import { dedupeSourceRecords, renderSourceEntry } from './sources';
-import { GATHER_WALL_BUDGET_MS, type AgentLabel, type AgentOutcome } from './types';
+import { dedupeSourceRecords, qualityBoostValue, renderSourceEntry, sourceTier } from './sources';
+import { GATHER_WALL_BUDGET_MS, type AgentLabel, type SourceRecord } from './types';
 
 export { planStageAgents, type DeeperResearchOptions };
 
@@ -193,13 +195,61 @@ function createDeepRunState(
   };
 }
 
-function logSourceMix(agents: AgentOutcome[], onProgress: (s: string) => void): void {
-  const mixSummary = agents.reduce((acc: Record<string, number>, a) => {
-    acc[a.label] = (acc[a.label] || 0) + a.sources.length;
+function logSourceMix(sources: SourceRecord[], onProgress: (s: string) => void): void {
+  const mixSummary = sources.reduce((acc: Record<string, number>, s) => {
+    acc[s.label] = (acc[s.label] || 0) + 1;
     return acc;
   }, {});
   const mixStr = Object.entries(mixSummary).map(([l, n]) => `${l} ${n}`).join(' · ');
   onProgress(`[AGENTS] Source mix — ${mixStr}`);
+}
+
+function inferAgentLabel(doc: StoredDocument): AgentLabel {
+  if (contentHasTag(doc.content, 'academic') || doc.bibtex) return 'ACADEMIC';
+  if (contentHasTag(doc.content, 'news')) return 'NEWS';
+  if (contentHasTag(doc.content, 'mcp')) return 'MCP';
+  return 'WEB';
+}
+
+function parseDocCitations(content: string): number | undefined {
+  const m = /^\*\*Citations:\*\*\s*(\d+)/m.exec(content || '');
+  return m ? Number(m[1]) : undefined;
+}
+
+function documentToSourceRecord(doc: StoredDocument): SourceRecord {
+  const url = doc.url || '';
+  const label = inferAgentLabel(doc);
+  const citations = label === 'ACADEMIC' ? parseDocCitations(doc.content) : undefined;
+  return {
+    url,
+    title: doc.title || url || 'Untitled',
+    label,
+    docId: doc.id,
+    tier: label === 'MCP' ? 'standard' : sourceTier(url, citations),
+    ...(citations !== undefined ? { citations } : {}),
+  };
+}
+
+async function reconstructPriorSources(
+  gatheredDocIds: Set<string>,
+  liveSources: SourceRecord[]
+): Promise<SourceRecord[]> {
+  const liveDocIds = new Set(liveSources.map(s => s.docId).filter(Boolean));
+  const missingIds = Array.from(gatheredDocIds).filter(id => id && !liveDocIds.has(id));
+  if (missingIds.length === 0) return [];
+  const docs = await Promise.all(missingIds.map(id => getDocument(id).catch(() => undefined)));
+  return docs
+    .filter((d): d is StoredDocument => Boolean(d && d.url))
+    .map(documentToSourceRecord);
+}
+
+function applyRestoredSourceMetadata(state: DeepRunState, restoredSources: SourceRecord[]): void {
+  for (const s of restoredSources) {
+    if (!state.labelByDoc.has(s.docId)) state.labelByDoc.set(s.docId, s.label);
+    if (!state.qualityByDoc.has(s.docId)) {
+      state.qualityByDoc.set(s.docId, qualityBoostValue(s.tier, s.citations, s.url));
+    }
+  }
 }
 
 const ACADEMIC_CORPUS_NOTE =
@@ -215,16 +265,19 @@ export async function runDeeperResearch(
   if (await runGatherStagesLoop(state)) return { synthesis: '', sources: [] };
 
   const allDocIds = state.agents.flatMap(a => a.docIds);
-  const allSources = dedupeSourceRecords(state.agents.flatMap(a => a.sources));
+  const allDocIdsForSynthesis = Array.from(new Set([...state.gatheredDocIds, ...allDocIds]));
+  const liveSources = state.agents.flatMap(a => a.sources);
+  const restoredSources = await reconstructPriorSources(state.gatheredDocIds, liveSources);
+  applyRestoredSourceMetadata(state, restoredSources);
+  const allSources = dedupeSourceRecords([...restoredSources, ...liveSources]);
   const completedBriefs = state.stageBriefs.filter(Boolean);
-  if (completedBriefs.length === 0 && allDocIds.length === 0) {
+  if (completedBriefs.length === 0 && allDocIdsForSynthesis.length === 0) {
     throw new Error('No agent could gather any sources.');
   }
 
-  logSourceMix(state.agents, opts.onProgress);
+  logSourceMix(allSources, opts.onProgress);
   await updateJob({ phase: 'synthesizing' }).catch(() => {});
 
-  const allDocIdsForSynthesis = allDocIds.length > 0 ? Array.from(new Set(allDocIds)) : Array.from(state.gatheredDocIds);
   crumb('research', 'synthesis phase', {
     briefs: completedBriefs.length, ofStages: state.rounds, docs: allDocIdsForSynthesis.length,
     outlineSections: state.outline?.sections.length ?? 0,

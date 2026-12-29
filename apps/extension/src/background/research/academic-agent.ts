@@ -14,7 +14,7 @@ import {
   searchSemanticScholar,
 } from './academic-api';
 import { indexResearchDoc } from './indexing';
-import { cleanPdfText, isGarbledPdf } from './pdf-quality';
+import { buildCleanedPdfDoc, cleanPdfText, isGarbledPdf } from './pdf-quality';
 import {
   getActiveAcademicDepth,
   getActiveLimits,
@@ -209,8 +209,9 @@ async function tryOpenAccessPdfBody(
     const cleaned = llmChatFn && isGarbledPdf(body)
       ? await cleanPdfText(body, llmChatFn).catch(() => body)
       : body;
-    onProgress(`[ACADEMIC] ✓ Open-access full text captured: "${p.title.slice(0, 60)}"`);
-    return cleaned;
+    const result = cleaned !== body ? buildCleanedPdfDoc(cleaned, body) : body;
+    onProgress(`[ACADEMIC] ✓ Open-access full text captured${cleaned !== body ? ' (cleaned)' : ''}: "${p.title.slice(0, 60)}"`);
+    return result;
   } catch {
     onProgress(`[ACADEMIC] ✗ Full-text fetch failed, using abstract: "${p.title.slice(0, 60)}"`);
     return null;
@@ -229,7 +230,7 @@ async function resolvePaperFullText(
     onProgress(`[ACADEMIC] Fetching full text: "${p.title.slice(0, 60)}"`);
     const fullText = await fetchArxivFullText(arxivId, signal, llmChatFn);
     if (fullText) {
-      const wasClean = fullText.includes('<details>');
+      const wasClean = fullText.includes('## Raw PDF extraction');
       onProgress(`[ACADEMIC] ✓ Full text captured${wasClean ? ' (cleaned)' : ''}: "${p.title.slice(0, 60)}"`);
       return fullText;
     }

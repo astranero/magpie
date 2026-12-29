@@ -9,9 +9,18 @@ import { crumb } from '../../lib/crash-log';
 import {
   startJob as startResearchJob, getJob as getResearchJob,
   clearJob as clearResearchJob, appendJobLog, incrementResumeAttempts,
-  markJobActive, markJobFinished, updateHeartbeat, JOB_MAX_AGE_MS, HEARTBEAT_STALE_MS
+  markJobActive, markJobFinished, updateHeartbeat, JOB_MAX_AGE_MS, HEARTBEAT_STALE_MS,
+  type ResearchJob
 } from '../../lib/research-store';
-import { enqueueResearch, dequeueResearch, getResearchQueue, clearResearchQueue } from '../../lib/research-queue';
+import { enqueueResearch, dequeueResearch } from '../../lib/research-queue';
+import {
+  parseDeepResearchRequest,
+  removeQueuedResearchForProject,
+  resolveResearchErrorMessage,
+  type DeepResearchRequest
+} from './research-runner-helpers';
+
+export { resolveResearchErrorMessage };
 import { runDeepResearch, generateSubQuestions } from '../deep-researcher';
 import { getProviderSettings, chatWithCustom, chatWithCustomStream } from '../llm-client';
 import {
@@ -119,6 +128,8 @@ async function isResearchActive(): Promise<boolean> {
   return false;
 }
 
+const pendingStartControllers = new Map<string, AbortController>();
+
 async function startResearchRun(params: {
   projectId: string;
   chatId?: string;
@@ -129,20 +140,30 @@ async function startResearchRun(params: {
 }): Promise<Record<string, unknown>> {
   const { projectId, chatId, topic, mode, sourceMode = 'auto', preResolved } = params;
   researchStartsPending.add(projectId);
+  const startCtl = new AbortController();
+  pendingStartControllers.set(projectId, startCtl);
   try {
-    const chatFn = (s: string, u: string) => chatWithCustom(s, [], u);
+    const chatFn = (s: string, u: string) => chatWithCustom(s, [], u, startCtl.signal);
     let effectiveTopic = topic;
     if (!preResolved) {
       try {
         effectiveTopic = await resolveResearchTopic(topic, chatId, projectId, chatFn);
       } catch (e) {
-        console.warn('Topic resolution failed, using raw topic', e);
+        if (!startCtl.signal.aborted) console.warn('Topic resolution failed, using raw topic', e);
       }
+    }
+    if (startCtl.signal.aborted || !researchStartsPending.has(projectId)) {
+      return { success: false, error: 'Cancelled' };
     }
     await startResearchJob({ projectId, chatId, topic, effectiveTopic, mode, sourceMode }).catch(() => {});
     await markJobActive().catch(() => {});
+    if (startCtl.signal.aborted || !researchStartsPending.has(projectId)) {
+      await finishJobRecords(projectId);
+      return { success: false, error: 'Cancelled' };
+    }
     return await executeResearch({ projectId, chatId, topic, effectiveTopic, mode, sourceMode });
   } finally {
+    if (pendingStartControllers.get(projectId) === startCtl) pendingStartControllers.delete(projectId);
     researchStartsPending.delete(projectId);
   }
 }
@@ -210,27 +231,32 @@ async function queueBusyResearch(params: {
   return { success: true, queued: true, position };
 }
 
-export async function handleDeepResearch(request: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const projectId = request.projectId as string;
-  const topic = request.topic as string;
-  const chatId = request.chatId as string | undefined;
-  const mode = (request.mode as 'quick' | 'deep') || 'quick';
-  const sourceMode = (request.sourceMode as string) === 'academic' ? 'academic' as const : 'auto' as const;
-  const preResolved = request.preResolved === true;
-  if (!projectId || !topic) throw new Error('projectId and topic are required');
-
-  const claimed = !researchStartsPending.has(projectId) && !researchControllers.has(projectId);
-  if (claimed) researchStartsPending.add(projectId);
-
-  await persistResearchCommand(chatId, topic, mode, sourceMode);
-
-  const busy = !claimed || researchControllers.has(projectId) || await isResearchActive();
-  if (busy) {
-    if (claimed) researchStartsPending.delete(projectId);
-    return queueBusyResearch({ projectId, chatId, topic, mode, sourceMode, preResolved });
+async function tryClaimAndRunResearch(params: DeepResearchRequest): Promise<Record<string, unknown>> {
+  const { projectId } = params;
+  researchStartsPending.add(projectId);
+  let handedOff = false;
+  try {
+    await persistResearchCommand(params.chatId, params.topic, params.mode, params.sourceMode);
+    if (!researchStartsPending.has(projectId)) return { success: false, error: 'Cancelled' };
+    if (researchControllers.size > 0 || await isResearchActive()) {
+      researchStartsPending.delete(projectId);
+      return await queueBusyResearch(params);
+    }
+    if (!researchStartsPending.has(projectId)) return { success: false, error: 'Cancelled' };
+    handedOff = true;
+    return await startResearchRun(params);
+  } finally {
+    if (!handedOff) researchStartsPending.delete(projectId);
   }
+}
 
-  return startResearchRun({ projectId, chatId, topic, mode, sourceMode, preResolved });
+export async function handleDeepResearch(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const params = parseDeepResearchRequest(request);
+  if (researchStartsPending.size > 0 || researchControllers.size > 0) {
+    await persistResearchCommand(params.chatId, params.topic, params.mode, params.sourceMode);
+    return await queueBusyResearch(params);
+  }
+  return tryClaimAndRunResearch(params);
 }
 
 async function buildResearchRules(projectId: string, effectiveTopic: string): Promise<string> {
@@ -313,14 +339,6 @@ function startResearchWatchdog(
   }, 20000);
 }
 
-function resolveResearchErrorMessage(err: any, controller: AbortController): string {
-  if (err?.message !== 'AbortError') return err?.message || String(err);
-  const reason = controller.signal.reason as any;
-  if (reason?.message === 'watchdog') return 'Research stalled — no progress for 8 minutes.';
-  if (reason?.name === 'AbortError' || /aborted/i.test(reason?.message || '')) return 'Cancelled';
-  return reason?.message || 'Cancelled';
-}
-
 async function persistResearchResult(params: ResearchParams, synthesis: string, researchModel: string): Promise<void> {
   if (!params.chatId) return;
   const interpretedNote = params.effectiveTopic !== params.topic ? `*Interpreted as: "${params.effectiveTopic}"*\n\n` : '';
@@ -335,14 +353,25 @@ async function persistResearchResult(params: ResearchParams, synthesis: string, 
   });
 }
 
-async function finishJobRecords(): Promise<void> {
+async function finishJobRecords(projectId?: string): Promise<void> {
+  if (projectId) {
+    const job = await getResearchJob().catch(() => null);
+    if (job && job.projectId !== projectId) return;
+  }
   await markJobFinished().catch(() => {});
   await clearResearchJob().catch(() => {});
 }
 
-function finalizeResearchRun(projectId: string, chatId: string | undefined, doneError?: string): void {
-  researchControllers.delete(projectId);
-  resetSessionIndex(projectId);
+function finalizeResearchRun(
+  projectId: string,
+  chatId: string | undefined,
+  controller: AbortController,
+  doneError?: string
+): void {
+  if (researchControllers.get(projectId) === controller) {
+    researchControllers.delete(projectId);
+    resetSessionIndex(projectId);
+  }
   chrome.runtime.sendMessage({
     action: 'DEEP_RESEARCH_DONE',
     projectId,
@@ -355,49 +384,64 @@ function finalizeResearchRun(projectId: string, chatId: string | undefined, done
   handleSyncToDrive().catch(() => {});
 }
 
+async function recordResearchFailure(
+  projectId: string,
+  chatId: string | undefined,
+  message: string,
+  err: unknown
+): Promise<void> {
+  if (message !== 'Cancelled') console.error('[executeResearch] failure', message, (err as Error)?.stack);
+  if (chatId) {
+    await saveChatMessage({
+      chatId, role: 'system',
+      text: message === 'Cancelled' ? 'Research cancelled.' : `Deep research failed: ${message}`,
+      timestamp: new Date().toISOString(), provider: 'custom'
+    }).catch(() => {});
+  }
+  await finishJobRecords(projectId);
+}
+
 /** Run (or resume) a research job. Job checkpoint must already exist. */
 export async function executeResearch(params: ResearchParams): Promise<Record<string, unknown>> {
   const { projectId, chatId, topic, effectiveTopic, mode, sourceMode = 'auto' } = params;
   const controller = new AbortController();
   researchControllers.set(projectId, controller);
-  const researchModel = (await getProviderSettings().catch(() => ({ model: '' }))).model || 'custom';
-  const researchRules = await buildResearchRules(projectId, effectiveTopic);
-  const chatFn = createResearchChatFn(researchRules, controller.signal);
-  const synthesisFn = createResearchSynthesisFn(projectId, researchRules, controller.signal, chatFn);
+  researchStartsPending.delete(projectId);
 
-  let lastProgressAt = Date.now();
-  const onProgress = (status: string) => {
-    lastProgressAt = Date.now();
-    crumb('research', status.slice(0, 200));
-    chrome.runtime.sendMessage({ action: 'DEEP_RESEARCH_LOG', projectId, status }).catch(() => {});
-    appendJobLog(status).catch(() => {});
-  };
-  if (effectiveTopic !== topic) onProgress(`[PLANNING] Interpreted request as: "${effectiveTopic}"`);
-
-  const heartbeatInterval = startResearchWatchdog(controller, () => lastProgressAt, Date.now(), onProgress);
+  let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
   let doneError: string | undefined;
 
   try {
+    const researchModel = (await getProviderSettings().catch(() => ({ model: '' }))).model || 'custom';
+    const researchRules = await buildResearchRules(projectId, effectiveTopic);
+    if (controller.signal.aborted) {
+      throw (controller.signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    }
+    const chatFn = createResearchChatFn(researchRules, controller.signal);
+    const synthesisFn = createResearchSynthesisFn(projectId, researchRules, controller.signal, chatFn);
+
+    let lastProgressAt = Date.now();
+    const onProgress = (status: string) => {
+      lastProgressAt = Date.now();
+      crumb('research', status.slice(0, 200));
+      chrome.runtime.sendMessage({ action: 'DEEP_RESEARCH_LOG', projectId, status }).catch(() => {});
+      appendJobLog(status).catch(() => {});
+    };
+    if (effectiveTopic !== topic) onProgress(`[PLANNING] Interpreted request as: "${effectiveTopic}"`);
+
+    heartbeatInterval = startResearchWatchdog(controller, () => lastProgressAt, Date.now(), onProgress);
     const result = await runDeepResearch(projectId, effectiveTopic, chatFn, onProgress, controller.signal, mode, synthesisFn, undefined, sourceMode);
     await persistResearchResult(params, result.synthesis, researchModel);
-    await finishJobRecords();
+    await finishJobRecords(projectId);
     return { success: true, synthesis: result.synthesis, sources: result.sources };
-  } catch (err: any) {
+  } catch (err: unknown) {
     const message = resolveResearchErrorMessage(err, controller);
-    if (message !== 'Cancelled') console.error('[executeResearch] failure', message, err?.stack);
     doneError = message;
-    if (chatId) {
-      await saveChatMessage({
-        chatId, role: 'system',
-        text: message === 'Cancelled' ? 'Research cancelled.' : `Deep research failed: ${message}`,
-        timestamp: new Date().toISOString(), provider: 'custom'
-      }).catch(() => {});
-    }
-    await finishJobRecords();
+    await recordResearchFailure(projectId, chatId, message, err);
     return { success: false, error: message };
   } finally {
-    clearInterval(heartbeatInterval);
-    finalizeResearchRun(projectId, chatId, doneError);
+    if (heartbeatInterval !== undefined) clearInterval(heartbeatInterval);
+    finalizeResearchRun(projectId, chatId, controller, doneError);
   }
 }
 
@@ -429,13 +473,13 @@ async function announceResumedResearch(job: any, attemptCount: number): Promise<
   }
 }
 
-async function shouldResumeJob(job: any): Promise<boolean> {
+export async function shouldResumeJob(job: ResearchJob): Promise<boolean> {
+  if (researchControllers.size > 0 || researchStartsPending.size > 0) return false;
   if (!job.active) {
     console.log('[Research Diagnostics] Job not marked active — clearing stale record');
     await clearResearchJob().catch(() => {});
     return false;
   }
-  if (researchControllers.has(job.projectId) || researchStartsPending.has(job.projectId)) return false;
   if (Date.now() - new Date(job.startedAt).getTime() > JOB_MAX_AGE_MS) {
     await clearResearchJob();
     return false;
@@ -454,24 +498,64 @@ export async function resumePendingResearch(): Promise<void> {
     console.log('[Research Diagnostics] Detected pending job:', job);
     if (!await shouldResumeJob(job)) return;
 
-    const attemptCount = await incrementResumeAttempts();
-    if (attemptCount > 12) {
-      await handleExceededResumeAttempts(job);
-      return;
+    researchStartsPending.add(job.projectId);
+    try {
+      const attemptCount = await incrementResumeAttempts();
+      if (attemptCount > 12) {
+        await handleExceededResumeAttempts(job);
+        return;
+      }
+      if (!researchStartsPending.has(job.projectId)) return;
+      await announceResumedResearch(job, attemptCount);
+      if (!researchStartsPending.has(job.projectId)) return;
+      await executeResearch({
+        projectId: job.projectId,
+        chatId: job.chatId,
+        topic: job.topic,
+        effectiveTopic: job.effectiveTopic,
+        mode: job.mode,
+        sourceMode: job.sourceMode
+      });
+    } finally {
+      researchStartsPending.delete(job.projectId);
     }
-
-    await announceResumedResearch(job, attemptCount);
-    await executeResearch({
-      projectId: job.projectId,
-      chatId: job.chatId,
-      topic: job.topic,
-      effectiveTopic: job.effectiveTopic,
-      mode: job.mode,
-      sourceMode: job.sourceMode
-    });
   } catch (e) {
     console.warn('Research resume failed', e);
   } finally {
+    scheduleQueueDrain();
+  }
+}
+
+async function cancelProjectResearch(projectId: string): Promise<void> {
+  const activeController = researchControllers.get(projectId);
+  const wasPending = researchStartsPending.delete(projectId);
+  pendingStartControllers.get(projectId)?.abort();
+
+  const removedCount = await removeQueuedResearchForProject(projectId);
+  if (removedCount > 0) {
+    chrome.runtime.sendMessage({
+      action: 'DEEP_RESEARCH_LOG',
+      projectId,
+      status: `[QUEUE] Stopped — cleared ${removedCount} queued research run(s).`
+    }).catch(() => {});
+  }
+
+  if (activeController) {
+    activeController.abort();
+    return;
+  }
+
+  const storedJob = await getResearchJob().catch(() => null);
+  const ownsStoredJob = storedJob?.projectId === projectId;
+  if (ownsStoredJob) await finishJobRecords(projectId);
+
+  if (wasPending || ownsStoredJob || removedCount > 0) {
+    chrome.runtime.sendMessage({
+      action: 'DEEP_RESEARCH_DONE',
+      projectId,
+      chatId: ownsStoredJob ? storedJob?.chatId : undefined,
+      cancelled: true
+    }).catch(() => {});
     scheduleQueueDrain();
   }
 }
@@ -485,20 +569,7 @@ export async function handleCancelTask(request: Record<string, unknown>): Promis
     abortControllers.delete(chatId);
   }
   if (projectId) {
-    researchControllers.get(projectId)?.abort();
-    researchControllers.delete(projectId);
-    researchStartsPending.delete(projectId);
-    await finishJobRecords();
-    const queuedBeforeStop = await getResearchQueue().catch(() => []);
-    await clearResearchQueue().catch(() => {});
-    if (queuedBeforeStop.length > 0) {
-      chrome.runtime.sendMessage({
-        action: 'DEEP_RESEARCH_LOG',
-        projectId,
-        status: `[QUEUE] Stopped — cleared ${queuedBeforeStop.length} queued research run(s).`
-      }).catch(() => {});
-    }
-    chrome.runtime.sendMessage({ action: 'DEEP_RESEARCH_DONE', projectId, cancelled: true }).catch(() => {});
+    await cancelProjectResearch(projectId);
   }
   return {};
 }

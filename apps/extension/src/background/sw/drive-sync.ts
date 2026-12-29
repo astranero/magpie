@@ -11,14 +11,31 @@ import { assertSafeDriveFolderCreation } from '../../lib/drive-guard';
 import { chunkDocument, makeDocShortId } from '../../lib/chunker';
 import { PROJECT_FOLDERS, folderForDocument, frontmatterType } from '../../lib/vault-layout';
 import { addChunksToVectorStore } from '../../lib/vector-store';
+import {
+  type DriveAuthSession,
+  type SyncRunOptions,
+  sanitizeSegment,
+  isVisibleDriveFolder,
+  isMarkdownFileName,
+  buildDriveFolderSearchQuery,
+  buildDriveChildrenQuery,
+  buildDriveDirectFilesQuery,
+  createDriveOperationQueue,
+} from './drive-sync-helpers';
+import {
+  type DriveFileEntry,
+  getToken,
+  clearToken,
+  createAuthSession,
+  driveRequest,
+  findFolderByQuery,
+  fetchAllDriveQueryFiles,
+  listDriveTree,
+  uploadMarkdown,
+  runBoundedQueue,
+} from './drive-sync-client';
 
-export interface DriveFileEntry {
-  id: string;
-  name: string;
-  mimeType: string;
-  createdTime: string;
-  parents?: string[];
-}
+export { type DriveFileEntry, getToken, clearToken };
 
 interface DriveMarkdownSummary {
   id: string;
@@ -27,99 +44,59 @@ interface DriveMarkdownSummary {
   alreadyImported?: boolean;
 }
 
+interface ReconcileState {
+  byTitle: Map<string, string>;
+  known: Set<string>;
+  imported: number;
+  projectsCreated: number;
+  errors: string[];
+}
+
+const driveQueue = createDriveOperationQueue();
+
 const reportSyncProgress = (text: string): void => {
   chrome.runtime.sendMessage({ action: 'SYNC_PROGRESS', text }).catch(() => {});
 };
 
-export function getToken(interactive: boolean): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (!chrome.identity?.getAuthToken) {
-      reject(new Error('Google sign-in is not available. Grant the optional identity permission.'));
-      return;
-    }
-    chrome.identity.getAuthToken({ interactive }, (token) => {
-      if (chrome.runtime.lastError || !token) {
-        reject(new Error(chrome.runtime.lastError?.message || 'Not authenticated'));
-      } else {
-        resolve(token);
-      }
-    });
-  });
-}
-
-export async function clearToken(): Promise<void> {
+async function verifyCachedFolder(
+  auth: DriveAuthSession,
+  folderId: string,
+  expectedName: string
+): Promise<string | null> {
   try {
-    const token = await getToken(false);
-    await new Promise<void>((resolve) => {
-      chrome.identity.removeCachedAuthToken({ token }, () => resolve());
-    });
-    await fetch(`https://accounts.google.com/o/oauth2/revoke?token=${token}`).catch(() => {});
-  } catch {
-    // No token cached
-  }
-}
-
-async function driveRequest(path: string, token: string, init?: RequestInit): Promise<Response> {
-  const signal = init?.signal ?? AbortSignal.timeout(45_000);
-  let res: Response;
-  try {
-    res = await fetch(`https://www.googleapis.com${path}`, {
-      ...init,
-      signal,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(init?.headers ?? {})
-      }
-    });
-  } catch (e: any) {
-    if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
-      throw new Error('Drive request timed out — check your connection and try again.');
-    }
-    throw e;
-  }
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`Drive API ${res.status}: ${res.statusText}. ${body}`);
-  }
-  return res;
-}
-
-async function verifyCachedFolder(token: string, folderId: string): Promise<string | null> {
-  try {
-    const checkRes = await driveRequest(`/drive/v3/files/${folderId}?fields=id,trashed`, token);
+    const checkRes = await driveRequest(`/drive/v3/files/${folderId}?fields=id,name,trashed`, auth);
     const checkData = await checkRes.json();
-    return checkData.trashed ? null : folderId;
-  } catch {
+    if (checkData.trashed || checkData.name !== expectedName) return null;
+    return folderId;
+  } catch (err) {
+    if (err instanceof Error && /Drive API 401|Not authenticated/i.test(err.message)) throw err;
     return null;
   }
 }
 
-async function ensureFolder(token: string): Promise<string> {
+async function ensureFolder(auth: DriveAuthSession, allowCreateDuplicate = false): Promise<string> {
   const storage = await chrome.storage.local.get(['driveFolderName', 'driveFolderId']);
-  const folderName = storage.driveFolderName || 'Magpie';
+  const folderName = (storage.driveFolderName as string) || 'Magpie';
 
   if (storage.driveFolderId) {
-    const valid = await verifyCachedFolder(token, storage.driveFolderId);
+    const valid = await verifyCachedFolder(auth, storage.driveFolderId as string, folderName);
     if (valid) return valid;
   }
 
-  const q = encodeURIComponent(
-    `name='${folderName}' and mimeType='application/vnd.google-apps.folder' and trashed=false`
-  );
-  const searchRes = await driveRequest(`/drive/v3/files?q=${q}&fields=files(id)`, token);
-  const searchData = await searchRes.json();
-  if (searchData.files?.length > 0) {
-    const id = searchData.files[0].id;
-    await chrome.storage.local.set({ driveFolderId: id });
-    return id;
+  const existingId =
+    (await findFolderByQuery(auth, buildDriveFolderSearchQuery(folderName, 'root')))
+    ?? (await findFolderByQuery(auth, buildDriveFolderSearchQuery(folderName)));
+  if (existingId) {
+    await chrome.storage.local.set({ driveFolderId: existingId });
+    return existingId;
   }
 
   // Wrong-folder guard: never silently create a brand-new empty Drive folder
   // when local documents already reference previously synced Drive files.
   const knownDriveIds = await getKnownDriveFileIds();
-  assertSafeDriveFolderCreation(folderName, knownDriveIds.size);
+  assertSafeDriveFolderCreation(folderName, knownDriveIds.size, allowCreateDuplicate);
 
-  const createRes = await driveRequest('/drive/v3/files', token, {
+  const createRes = await driveRequest('/drive/v3/files', auth, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: folderName, mimeType: 'application/vnd.google-apps.folder' })
@@ -132,15 +109,11 @@ async function ensureFolder(token: string): Promise<string> {
 /**
  * Ensure a subfolder exists inside a parent folder.
  */
-async function ensureSubfolder(token: string, parentId: string, name: string): Promise<string> {
-  const q = encodeURIComponent(
-    `name='${name}' and mimeType='application/vnd.google-apps.folder' and '${parentId}' in parents and trashed=false`
-  );
-  const searchRes = await driveRequest(`/drive/v3/files?q=${q}&fields=files(id)`, token);
-  const searchData = await searchRes.json();
-  if (searchData.files?.length > 0) return searchData.files[0].id;
+async function ensureSubfolder(auth: DriveAuthSession, parentId: string, name: string): Promise<string> {
+  const existing = await findFolderByQuery(auth, buildDriveFolderSearchQuery(name, parentId));
+  if (existing) return existing;
 
-  const createRes = await driveRequest('/drive/v3/files', token, {
+  const createRes = await driveRequest('/drive/v3/files', auth, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', parents: [parentId] })
@@ -149,52 +122,8 @@ async function ensureSubfolder(token: string, parentId: string, name: string): P
   return createData.id;
 }
 
-/** Keep one path segment (folder or filename stem) safe across OSes and Drive. */
-function sanitizeSegment(name: string): string {
-  return (name || '')
-    .replace(/[/\\?%*:|"<>]+/g, '-')
-    .replace(/^\.+/, '')
-    .replace(/\.+$/, '')
-    .substring(0, 120)
-    .trim() || 'untitled';
-}
-
-async function uploadMarkdown(
-  token: string,
-  folderId: string,
-  fileName: string,
-  content: string,
-  existingFileId?: string
-): Promise<string> {
-  const boundary = '----MAGPIE_BOUNDARY';
-  const metadata: Record<string, unknown> = existingFileId
-    ? { name: fileName, mimeType: 'text/markdown' }
-    : { name: fileName, mimeType: 'text/markdown', parents: [folderId] };
-
-  const body =
-    `--${boundary}\r\n` +
-    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-    JSON.stringify(metadata) +
-    `\r\n--${boundary}\r\n` +
-    `Content-Type: text/markdown; charset=UTF-8\r\n\r\n` +
-    content +
-    `\r\n--${boundary}--`;
-
-  const path = existingFileId
-    ? `/upload/drive/v3/files/${existingFileId}?uploadType=multipart`
-    : '/upload/drive/v3/files?uploadType=multipart';
-
-  const res = await driveRequest(path, token, {
-    method: existingFileId ? 'PATCH' : 'POST',
-    headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
-    body
-  });
-  const data = await res.json();
-  return data.id;
-}
-
 async function getOrCreateCachedSubfolder(
-  token: string,
+  auth: DriveAuthSession,
   parentId: string,
   name: string,
   cacheKey: string,
@@ -202,13 +131,13 @@ async function getOrCreateCachedSubfolder(
 ): Promise<string> {
   const existing = cache.get(cacheKey);
   if (existing) return existing;
-  const created = await ensureSubfolder(token, parentId, name);
+  const created = await ensureSubfolder(auth, parentId, name);
   cache.set(cacheKey, created);
   return created;
 }
 
 async function resolveDocTargetFolder(
-  token: string,
+  auth: DriveAuthSession,
   magpieFolderId: string,
   doc: any,
   projectMap: Map<string, string>,
@@ -219,7 +148,7 @@ async function resolveDocTargetFolder(
   if (!projectName) return magpieFolderId;
 
   const projectSubId = await getOrCreateCachedSubfolder(
-    token, magpieFolderId, sanitizeSegment(projectName), doc.projectId, subfolderCache
+    auth, magpieFolderId, sanitizeSegment(projectName), doc.projectId, subfolderCache
   );
   const leaf = folderForDocument({
     url: doc.url,
@@ -228,28 +157,27 @@ async function resolveDocTargetFolder(
     frontmatterType: frontmatterType(doc.content || ''),
   });
   return getOrCreateCachedSubfolder(
-    token, projectSubId, leaf, `${doc.projectId}/${leaf}`, subfolderCache
+    auth, projectSubId, leaf, `${doc.projectId}/${leaf}`, subfolderCache
   );
 }
 
 async function uploadDocWithFallback(
-  token: string,
+  auth: DriveAuthSession,
   targetFolderId: string,
   fileName: string,
   doc: { content: string; driveFileId?: string }
 ): Promise<string> {
   try {
-    return await uploadMarkdown(token, targetFolderId, fileName, doc.content, doc.driveFileId);
+    return await uploadMarkdown(auth, targetFolderId, fileName, doc.content, doc.driveFileId);
   } catch (err) {
     if (!doc.driveFileId) throw err;
-    return uploadMarkdown(token, targetFolderId, fileName, doc.content);
+    return uploadMarkdown(auth, targetFolderId, fileName, doc.content);
   }
 }
 
-export async function handleSyncToDrive(request?: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const interactive = !!(request?.interactive);
-  const token = await getToken(interactive);
-  const magpieFolderId = await ensureFolder(token);
+async function runSyncToDrivePass(opts: SyncRunOptions): Promise<Record<string, unknown>> {
+  const auth = await createAuthSession(opts.interactive);
+  const magpieFolderId = await ensureFolder(auth, opts.allowCreateDuplicate);
   const unsynced = await getUnsyncedDocuments();
 
   const projects = await listProjects();
@@ -263,8 +191,8 @@ export async function handleSyncToDrive(request?: Record<string, unknown>): Prom
   for (const doc of unsynced) {
     try {
       const fileName = doc.title.replace(/[/\\?%*:|"<>]+/g, '-').substring(0, 120) + '.md';
-      const targetFolderId = await resolveDocTargetFolder(token, magpieFolderId, doc, projectMap, subfolderCache);
-      const driveFileId = await uploadDocWithFallback(token, targetFolderId, fileName, doc);
+      const targetFolderId = await resolveDocTargetFolder(auth, magpieFolderId, doc, projectMap, subfolderCache);
+      const driveFileId = await uploadDocWithFallback(auth, targetFolderId, fileName, doc);
       await updateDocumentSync(doc.id, true, driveFileId);
       reportSyncProgress(`Uploading ${synced + 1}/${unsynced.length} to Drive…`);
       synced++;
@@ -279,93 +207,42 @@ export async function handleSyncToDrive(request?: Record<string, unknown>): Prom
   return { synced, total: unsynced.length, errors };
 }
 
-async function fetchDriveFolderPage(
-  token: string,
-  encodedQuery: string,
-  pageToken?: string
-): Promise<{ files: DriveFileEntry[]; nextPageToken?: string }> {
-  const params =
-    `q=${encodedQuery}&fields=nextPageToken,files(id,name,mimeType,createdTime,parents)` +
-    `&orderBy=createdTime desc&pageSize=1000` +
-    (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
-  const res = await driveRequest(`/drive/v3/files?${params}`, token);
-  const data = await res.json();
-  return { files: data.files || [], nextPageToken: data.nextPageToken || undefined };
+export function handleSyncToDrive(request?: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const opts: SyncRunOptions = {
+    interactive: !!(request?.interactive),
+    allowCreateDuplicate: !!(request?.allowCreateDuplicate),
+  };
+  return driveQueue.enqueueSync(opts, runSyncToDrivePass);
 }
 
-function classifyFolderEntries(
-  files: DriveFileEntry[],
-  out: DriveFileEntry[],
-  toScan: string[],
-  onFolder?: (f: { id: string; name: string }) => boolean
-): void {
-  for (const f of files) {
-    if (f.mimeType === 'application/vnd.google-apps.folder') {
-      if (!onFolder || onFolder(f)) toScan.push(f.id);
-    } else {
-      out.push(f);
-    }
-  }
-}
-
-/**
- * Every non-folder file under `rootFolderId`, following subfolders AND pages.
- */
-async function listDriveTree(
-  token: string,
-  rootFolderId: string,
-  onFolder?: (f: { id: string; name: string }) => boolean,
-): Promise<DriveFileEntry[]> {
-  const out: DriveFileEntry[] = [];
-  const toScan = [rootFolderId];
-  const seen = new Set<string>();
-
-  while (toScan.length > 0) {
-    const parentId = toScan.pop()!;
-    if (seen.has(parentId)) continue;
-    seen.add(parentId);
-
-    const encodedQuery = encodeURIComponent(`'${parentId}' in parents and trashed=false`);
-    let pageToken: string | undefined;
-    do {
-      const page = await fetchDriveFolderPage(token, encodedQuery, pageToken);
-      classifyFolderEntries(page.files, out, toScan, onFolder);
-      pageToken = page.nextPageToken;
-    } while (pageToken);
-  }
-  return out;
-}
-
-async function findProjectSubfolderId(token: string, rootId: string, projectId: string): Promise<string | null> {
+async function findProjectSubfolderId(
+  auth: DriveAuthSession,
+  rootId: string,
+  projectId: string
+): Promise<string | null> {
   const project = await getProject(projectId).catch(() => null);
   const name = project?.title;
-  if (!name || name === 'Default Session') return null;
-  const q = encodeURIComponent(
-    `name='${sanitizeSegment(name)}' and mimeType='application/vnd.google-apps.folder' and '${rootId}' in parents and trashed=false`
-  );
-  const res = await driveRequest(`/drive/v3/files?q=${q}&fields=files(id)`, token);
-  const data = await res.json();
-  return data.files?.[0]?.id ?? null;
+  if (!name) return null;
+  return findFolderByQuery(auth, buildDriveFolderSearchQuery(sanitizeSegment(name), rootId));
 }
 
 async function listProjectMarkdown(
-  token: string,
-  rootId: string,
+  auth: DriveAuthSession,
   subfolderId: string | null,
 ): Promise<DriveMarkdownSummary[]> {
-  const scanId = subfolderId ?? rootId;
-  const tree = await listDriveTree(token, scanId, () => false);
+  if (!subfolderId) return [];
+  const tree = await listDriveTree(auth, subfolderId, isVisibleDriveFolder);
   return tree
-    .filter(f => f.name?.endsWith('.md'))
+    .filter(f => isMarkdownFileName(f.name))
     .map(f => ({ id: f.id, name: f.name, createdTime: f.createdTime }));
 }
 
 async function downloadAndSaveDriveMarkdown(
-  token: string,
-  projectId: string,
+  auth: DriveAuthSession,
+  projectId: string | null,
   file: { id: string; name: string; createdTime?: string }
 ): Promise<void> {
-  const contentRes = await driveRequest(`/drive/v3/files/${file.id}?alt=media`, token);
+  const contentRes = await driveRequest(`/drive/v3/files/${file.id}?alt=media`, auth);
   const content = await contentRes.text();
   const docShortId = makeDocShortId(crypto.randomUUID?.() ?? `${Date.now()}`);
   const chunks = chunkDocument({ docShortId, content });
@@ -380,88 +257,88 @@ async function downloadAndSaveDriveMarkdown(
     driveFileId: file.id,
   }, chunks);
 
-  await linkDocumentToProject(projectId, docId);
-  await addChunksToVectorStore(projectId, savedChunks);
+  if (projectId) {
+    await linkDocumentToProject(projectId, docId);
+    await addChunksToVectorStore(projectId, savedChunks);
+  }
 }
 
-async function runBoundedQueue<T>(items: T[], concurrency: number, task: (item: T) => Promise<void>): Promise<void> {
-  let idx = 0;
-  const worker = async (): Promise<void> => {
-    while (idx < items.length) {
-      await task(items[idx++]);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
-}
+export function handleImportFromDrive(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return driveQueue.withLock(async () => {
+    const auth = await createAuthSession(false);
+    const rootFolderId = await ensureFolder(auth, !!(request?.allowCreateDuplicate));
+    const projectId = request.projectId as string;
+    if (!projectId) throw new Error('projectId is required for importing');
 
-export async function handleImportFromDrive(request: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const token = await getToken(false);
-  const rootFolderId = await ensureFolder(token);
-  const projectId = request.projectId as string;
-  if (!projectId) throw new Error('projectId is required for importing');
+    const wanted = Array.isArray(request.fileIds) ? new Set(request.fileIds as string[]) : null;
+    const subfolderId = await findProjectSubfolderId(auth, rootFolderId, projectId);
+    let allFiles = await listProjectMarkdown(auth, subfolderId);
+    if (wanted) allFiles = allFiles.filter(f => wanted.has(f.id));
 
-  const wanted = Array.isArray(request.fileIds) ? new Set(request.fileIds as string[]) : null;
-  const subfolderId = await findProjectSubfolderId(token, rootFolderId, projectId);
-  let allFiles = await listProjectMarkdown(token, rootFolderId, subfolderId);
-  if (wanted) allFiles = allFiles.filter(f => wanted.has(f.id));
+    const known = await getKnownDriveFileIds();
+    const skipped = allFiles.filter(f => known.has(f.id)).length;
+    allFiles = allFiles.filter(f => !known.has(f.id));
 
-  const known = await getKnownDriveFileIds();
-  const skipped = allFiles.filter(f => known.has(f.id)).length;
-  allFiles = allFiles.filter(f => !known.has(f.id));
+    let imported = 0;
+    reportSyncProgress(allFiles.length ? `Importing 0/${allFiles.length} from Drive…` : 'Nothing new to import.');
 
-  let imported = 0;
-  reportSyncProgress(allFiles.length ? `Importing 0/${allFiles.length} from Drive…` : 'Nothing new to import.');
+    await runBoundedQueue(allFiles, 3, async (file) => {
+      try {
+        await downloadAndSaveDriveMarkdown(auth, projectId, file);
+        imported++;
+        reportSyncProgress(`Importing ${imported}/${allFiles.length} from Drive…`);
+      } catch {
+        // Skip files that fail to import
+      }
+    });
 
-  await runBoundedQueue(allFiles, 3, async (file) => {
-    try {
-      await downloadAndSaveDriveMarkdown(token, projectId, file);
-      imported++;
-      reportSyncProgress(`Importing ${imported}/${allFiles.length} from Drive…`);
-    } catch {
-      // Skip files that fail to import
-    }
+    return { imported, total: allFiles.length, skipped };
   });
-
-  return { imported, total: allFiles.length, skipped };
 }
 
-async function listRootSubfolders(token: string, rootId: string): Promise<Array<{ id: string; name: string }>> {
-  const fq = encodeURIComponent(
-    `'${rootId}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`
+async function listRootSubfolders(
+  auth: DriveAuthSession,
+  rootId: string
+): Promise<Array<{ id: string; name: string }>> {
+  const folders = await fetchAllDriveQueryFiles(
+    auth,
+    buildDriveChildrenQuery(rootId, true),
+    'nextPageToken,files(id,name)'
   );
-  const foldersRes = await driveRequest(`/drive/v3/files?q=${fq}&fields=files(id,name)&pageSize=1000`, token);
-  return (await foldersRes.json()).files || [];
+  return folders.filter(isVisibleDriveFolder);
 }
 
 async function listUnimportedSubfolderFiles(
-  token: string,
+  auth: DriveAuthSession,
   folderId: string,
   known: Set<string>
 ): Promise<Array<{ id: string; name: string; createdTime?: string }>> {
-  const mq = encodeURIComponent(`'${folderId}' in parents and trashed=false`);
-  const filesRes = await driveRequest(
-    `/drive/v3/files?q=${mq}&fields=files(id,name,createdTime)&pageSize=1000`, token,
-  );
-  const files = (await filesRes.json()).files || [];
-  return files.filter((f: any) => f.name?.endsWith('.md') && !known.has(f.id));
+  const files = await listDriveTree(auth, folderId, isVisibleDriveFolder);
+  return files.filter(f => isMarkdownFileName(f.name) && !known.has(f.id));
 }
 
-async function reconcileOneSubfolder(
-  token: string,
-  folder: { id: string; name: string },
-  state: { byTitle: Map<string, string>; known: Set<string>; imported: number; projectsCreated: number; errors: string[] }
-): Promise<void> {
-  let projectId = state.byTitle.get(folder.name.toLowerCase());
-  if (!projectId) {
-    projectId = await createProject(folder.name);
-    state.byTitle.set(folder.name.toLowerCase(), projectId);
-    state.projectsCreated++;
-  }
+async function listUnimportedRootMarkdownFiles(
+  auth: DriveAuthSession,
+  rootId: string,
+  known: Set<string>
+): Promise<Array<{ id: string; name: string; createdTime?: string }>> {
+  const files = await fetchAllDriveQueryFiles(
+    auth,
+    buildDriveDirectFilesQuery(rootId),
+    'nextPageToken,files(id,name,createdTime)'
+  );
+  return files.filter(f => isMarkdownFileName(f.name) && !known.has(f.id));
+}
 
-  const mdFiles = await listUnimportedSubfolderFiles(token, folder.id, state.known);
+async function importReconcileFiles(
+  auth: DriveAuthSession,
+  projectId: string | null,
+  mdFiles: Array<{ id: string; name: string; createdTime?: string }>,
+  state: ReconcileState
+): Promise<void> {
   for (const file of mdFiles) {
     try {
-      await downloadAndSaveDriveMarkdown(token, projectId, file);
+      await downloadAndSaveDriveMarkdown(auth, projectId, file);
       state.known.add(file.id);
       state.imported++;
       reportSyncProgress(`Restoring ${state.imported} from Drive…`);
@@ -471,70 +348,93 @@ async function reconcileOneSubfolder(
   }
 }
 
-/**
- * Two-way reconcile: pull EVERY project back from Drive.
- */
-export async function handleReconcileFromDrive(request?: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const token = await getToken(!!(request?.interactive));
-  const rootId = await ensureFolder(token);
-  reportSyncProgress('Scanning Drive…');
-
-  const subfolders = await listRootSubfolders(token, rootId);
-  const projects = await listProjects();
-  const state = {
-    byTitle: new Map(projects.map(p => [p.title.toLowerCase(), p.id])),
-    known: await getKnownDriveFileIds(),
-    imported: 0,
-    projectsCreated: 0,
-    errors: [] as string[],
-  };
-
-  for (const folder of subfolders) {
-    await reconcileOneSubfolder(token, folder, state);
+async function reconcileOneSubfolder(
+  auth: DriveAuthSession,
+  folder: { id: string; name: string },
+  state: ReconcileState
+): Promise<void> {
+  let projectId = state.byTitle.get(folder.name.toLowerCase());
+  if (!projectId) {
+    projectId = await createProject(folder.name);
+    state.byTitle.set(folder.name.toLowerCase(), projectId);
+    state.projectsCreated++;
   }
 
-  reportSyncProgress(state.imported ? `Restored ${state.imported} document(s) from Drive.` : 'Everything already in sync.');
-  return {
-    imported: state.imported,
-    projectsCreated: state.projectsCreated,
-    folders: subfolders.length,
-    errors: state.errors
-  };
+  const mdFiles = await listUnimportedSubfolderFiles(auth, folder.id, state.known);
+  await importReconcileFiles(auth, projectId, mdFiles, state);
+}
+
+/**
+ * Two-way reconcile: pull EVERY project (and root-level `.md` files) back from Drive.
+ */
+export function handleReconcileFromDrive(request?: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return driveQueue.withLock(async () => {
+    const auth = await createAuthSession(!!(request?.interactive));
+    const rootId = await ensureFolder(auth, !!(request?.allowCreateDuplicate));
+    reportSyncProgress('Scanning Drive…');
+
+    const subfolders = await listRootSubfolders(auth, rootId);
+    const projects = await listProjects();
+    const state: ReconcileState = {
+      byTitle: new Map(projects.map(p => [p.title.toLowerCase(), p.id])),
+      known: await getKnownDriveFileIds(),
+      imported: 0,
+      projectsCreated: 0,
+      errors: [],
+    };
+
+    for (const folder of subfolders) {
+      await reconcileOneSubfolder(auth, folder, state);
+    }
+
+    const rootMdFiles = await listUnimportedRootMarkdownFiles(auth, rootId, state.known);
+    await importReconcileFiles(auth, null, rootMdFiles, state);
+
+    reportSyncProgress(state.imported ? `Restored ${state.imported} document(s) from Drive.` : 'Everything already in sync.');
+    return {
+      imported: state.imported,
+      projectsCreated: state.projectsCreated,
+      folders: subfolders.length,
+      errors: state.errors
+    };
+  });
 }
 
 /**
  * Create the Drive subfolder for a project up front.
  */
-export async function handleEnsureProjectSubfolder(request?: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const projectId = typeof request?.projectId === 'string' ? request.projectId : '';
-  if (!projectId) return { ok: false };
-  try {
-    const project = await getProject(projectId);
-    if (!project?.title) return { ok: false };
-    const token = await getToken(false);
-    const rootId = await ensureFolder(token);
-    const subId = await ensureSubfolder(token, rootId, sanitizeSegment(project.title));
-    for (const name of PROJECT_FOLDERS) {
-      await ensureSubfolder(token, subId, name).catch(() => {});
+export function handleEnsureProjectSubfolder(request?: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return driveQueue.withLock(async () => {
+    const projectId = typeof request?.projectId === 'string' ? request.projectId : '';
+    if (!projectId) return { ok: false };
+    try {
+      const project = await getProject(projectId);
+      if (!project?.title) return { ok: false };
+      const auth = await createAuthSession(false);
+      const rootId = await ensureFolder(auth, !!(request?.allowCreateDuplicate));
+      const subId = await ensureSubfolder(auth, rootId, sanitizeSegment(project.title));
+      for (const name of PROJECT_FOLDERS) {
+        await ensureSubfolder(auth, subId, name).catch(() => {});
+      }
+      return { ok: true, subId };
+    } catch {
+      return { ok: false };
     }
-    return { ok: true, subId };
-  } catch {
-    return { ok: false };
-  }
+  });
 }
 
 export async function handleListDriveFiles(request?: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const token = await getToken(false);
-  const rootId = await ensureFolder(token);
+  const auth = await createAuthSession(false);
+  const rootId = await ensureFolder(auth, !!(request?.allowCreateDuplicate));
   const projectId = typeof request?.projectId === 'string' ? request.projectId : undefined;
 
   let files: Array<{ id: string; name: string; createdTime: string }>;
   if (projectId) {
-    const subfolderId = await findProjectSubfolderId(token, rootId, projectId);
-    files = await listProjectMarkdown(token, rootId, subfolderId);
+    const subfolderId = await findProjectSubfolderId(auth, rootId, projectId);
+    files = await listProjectMarkdown(auth, subfolderId);
   } else {
-    files = (await listDriveTree(token, rootId, f => !!f.name && !f.name.startsWith('.')))
-      .filter(f => f.name?.endsWith('.md'))
+    files = (await listDriveTree(auth, rootId, isVisibleDriveFolder))
+      .filter(f => isMarkdownFileName(f.name))
       .map(f => ({ id: f.id, name: f.name, createdTime: f.createdTime }));
   }
 
@@ -542,9 +442,11 @@ export async function handleListDriveFiles(request?: Record<string, unknown>): P
   return { files: files.map(f => ({ ...f, alreadyImported: known.has(f.id) })) };
 }
 
-export async function handleResetSyncStatus(): Promise<Record<string, unknown>> {
-  const resetCount = await resetSyncStatus();
-  return { resetCount };
+export function handleResetSyncStatus(): Promise<Record<string, unknown>> {
+  return driveQueue.withLock(async () => {
+    const resetCount = await resetSyncStatus();
+    return { resetCount };
+  });
 }
 
 export async function handleSyncStatus(): Promise<Record<string, unknown>> {

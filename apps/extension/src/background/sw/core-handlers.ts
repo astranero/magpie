@@ -20,7 +20,7 @@ import {
 import { handleReindexLibrary } from './reindex';
 import {
   handleCopilotStartDeviceFlow, handleCopilotPollToken, handleCopilotStatus,
-  handleCopilotSignOut, handleCopilotFetchModels
+  handleCopilotSignOut, handleCopilotCancelDeviceFlow, handleCopilotFetchModels
 } from './copilot-handlers';
 import {
   handleFetchUrlPreview, handleCaptureUrl, handleCapture,
@@ -38,6 +38,7 @@ export const coreMessageHandlers: Record<string, MessageHandler> = {
   COPILOT_POLL_TOKEN: handleCopilotPollToken,
   COPILOT_STATUS: handleCopilotStatus,
   COPILOT_SIGN_OUT: handleCopilotSignOut,
+  COPILOT_CANCEL_DEVICE_FLOW: handleCopilotCancelDeviceFlow,
   COPILOT_FETCH_MODELS: handleCopilotFetchModels,
 
   // ── Projects & Chats ──

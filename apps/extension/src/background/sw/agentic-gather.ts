@@ -11,6 +11,7 @@ import { isChatWebFallbackEnabled } from './media-utils';
 import { fetchRepoFileBlock, fetchLinkBlock, type RepoTree } from './repo-context';
 
 const MAX_TOOL_ROUNDS = 3;
+const GATHER_TOOL_MSG_MAX_CHARS = 10_000;
 
 export interface AgenticGatherParams {
   question: string;
@@ -253,11 +254,17 @@ function runReadLinesTool(ctx: GatherToolContext, call: ToolCallItem): ToolCallO
 
 async function runSearchWebTool(ctx: GatherToolContext, call: ToolCallItem): Promise<ToolCallOutcome> {
   const web = await gatherWebSnippets(String(call.args?.query || ctx.question), { signal: ctx.signal });
-  if (!web.context || ctx.getUsed() + web.context.length > TOTAL_CTX_BUDGET) {
+  if (!web.context) {
     return { call, result: 'no useful web results', block: null, src: null, charCount: 0 };
   }
   const block = `\n\n--- WEB RESULTS ---\n${web.context}\n--- END WEB RESULTS ---`;
-  return { call, result: 'web results added', block, src: web.sources?.[0] || null, charCount: web.context.length };
+  return { call, result: 'web results added', block, src: web.sources?.[0] || null, charCount: block.length };
+}
+
+function formatGatherToolContent(block: string): string {
+  const trimmed = block.trim();
+  if (trimmed.length <= GATHER_TOOL_MSG_MAX_CHARS) return trimmed;
+  return trimmed.slice(0, GATHER_TOOL_MSG_MAX_CHARS) + '\n… (truncated for tool loop; full content saved for final answer)';
 }
 
 const unknownToolOutcome = (call: ToolCallItem): ToolCallOutcome => ({
@@ -292,20 +299,42 @@ interface GatherBudgetState {
   sources: Array<{ title: string; url: string }>;
 }
 
+function shortStatus(text: string): string {
+  return text.length > 60 ? text.slice(0, 60) + '…' : text;
+}
+
+function applySingleGatherOutcome(
+  outcome: ToolCallOutcome,
+  state: GatherBudgetState,
+  messages: any[],
+  onStatus?: (s: string) => void
+): void {
+  const { call, result, block, src, charCount } = outcome;
+  if (!block) {
+    onStatus?.(shortStatus(result));
+    messages.push({ role: 'tool', tool_call_id: call.id, content: result });
+    return;
+  }
+  if (state.used + charCount > TOTAL_CTX_BUDGET) {
+    onStatus?.('context budget full');
+    messages.push({ role: 'tool', tool_call_id: call.id, content: 'context budget full' });
+    return;
+  }
+  state.blocks.push(block);
+  state.used += charCount;
+  if (src) state.sources.push(src);
+  onStatus?.(shortStatus(result));
+  messages.push({ role: 'tool', tool_call_id: call.id, content: formatGatherToolContent(block) });
+}
+
 function applyGatherOutcomes(
   settled: ToolCallOutcome[],
   state: GatherBudgetState,
   messages: any[],
   onStatus?: (s: string) => void
 ): void {
-  for (const { call, result, block, src, charCount } of settled) {
-    if (block && state.used + charCount <= TOTAL_CTX_BUDGET) {
-      state.blocks.push(block);
-      state.used += charCount;
-      if (src) state.sources.push(src);
-    }
-    onStatus?.(result.length > 60 ? result.slice(0, 60) + '…' : result);
-    messages.push({ role: 'tool', tool_call_id: call.id, content: result });
+  for (const outcome of settled) {
+    applySingleGatherOutcome(outcome, state, messages, onStatus);
   }
 }
 

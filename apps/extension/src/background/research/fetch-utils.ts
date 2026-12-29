@@ -1,34 +1,21 @@
 import { crumb } from '../../lib/crash-log';
+import { sendToOffscreen } from '../../lib/offscreen-client';
+import { ensureOffscreen } from '../../lib/pdf-parser';
 import { assertFetchOk } from '../../lib/prompt-guard';
 import { parseRetryAfterMs } from '../../lib/research-perf';
 import { BLOCKED_DOMAINS, isJunkUrl } from './sources';
 import { apiSignal, throwIfAborted } from './runtime-state';
 import type { ParsedPage } from './types';
 
-let offscreenReady: Promise<void> | null = null;
-
-async function ensureOffscreenDocument(): Promise<void> {
-  if (!offscreenReady) {
-    offscreenReady = (async () => {
-      const hasDoc = await chrome.offscreen.hasDocument?.();
-      if (!hasDoc) {
-        await chrome.offscreen.createDocument({
-          url: 'offscreen.html',
-          reasons: [chrome.offscreen.Reason.DOM_PARSER],
-          justification: 'Parse fetched HTML into readable Markdown for deep research',
-        });
-      }
-    })().catch(err => {
-      offscreenReady = null;
-      throw err;
-    });
-  }
-  return offscreenReady;
-}
-
 export async function parseHtmlOffscreen(html: string, url: string): Promise<ParsedPage | null> {
-  await ensureOffscreenDocument();
-  const res = await chrome.runtime.sendMessage({ action: 'OFFSCREEN_PARSE_HTML', html, url });
+  let res: any;
+  try {
+    res = await sendToOffscreen({ action: 'OFFSCREEN_PARSE_HTML', html, url });
+  } catch (err: any) {
+    if (err?.message !== 'Offscreen ensure function not initialized') throw err;
+    await ensureOffscreen();
+    res = await chrome.runtime.sendMessage({ action: 'OFFSCREEN_PARSE_HTML', html, url });
+  }
   if (res?.ok && res.markdown) {
     return { title: res.title, markdown: res.markdown, wordCount: res.wordCount };
   }

@@ -39,11 +39,64 @@ export function isGarbledPdf(text: string): boolean {
   return signals.filter(Boolean).length >= 2;
 }
 
+const PDF_CLEAN_CHUNK_CHARS = 14_000;
+
+function findPdfChunkBreak(window: string): { cut: number; skip: number } {
+  const minPageCut = Math.floor(window.length * 0.3);
+  const pageBreak = window.lastIndexOf('\n\n## Page ');
+  if (pageBreak >= minPageCut) return { cut: pageBreak, skip: 2 };
+  const minSoftCut = Math.floor(window.length * 0.5);
+  const paraBreak = window.lastIndexOf('\n\n');
+  if (paraBreak >= minSoftCut) return { cut: paraBreak, skip: 2 };
+  const lineBreak = window.lastIndexOf('\n');
+  if (lineBreak >= minSoftCut) return { cut: lineBreak, skip: 1 };
+  const spaceBreak = window.lastIndexOf(' ');
+  if (spaceBreak >= minSoftCut) return { cut: spaceBreak, skip: 1 };
+  return { cut: window.length, skip: 0 };
+}
+
 /**
- * LLM-powered cleanup of garbled PDF text. Returns cleaned markdown only.
+ * Split extracted PDF markdown into <= maxChars chunks along page, paragraph,
+ * line, or word boundaries without dropping any content.
+ */
+export function splitPdfIntoChunks(raw: string, maxChars = PDF_CLEAN_CHUNK_CHARS): string[] {
+  if (raw.length <= maxChars) return [raw];
+  const chunks: string[] = [];
+  let offset = 0;
+  while (offset < raw.length) {
+    if (raw.length - offset <= maxChars) {
+      chunks.push(raw.slice(offset));
+      break;
+    }
+    const window = raw.slice(offset, offset + maxChars);
+    const { cut, skip } = findPdfChunkBreak(window);
+    chunks.push(window.slice(0, cut));
+    offset += cut + skip;
+  }
+  return chunks;
+}
+
+async function cleanSinglePdfChunk(
+  chunk: string,
+  sys: string,
+  llmChatFn: LlmChatFn
+): Promise<string> {
+  const minLen = chunk.length >= 400 ? 201 : Math.max(1, Math.floor(chunk.length * 0.5));
+  try {
+    const cleaned = (await llmChatFn(sys, chunk)).trim();
+    return cleaned.length >= minLen ? cleaned : chunk;
+  } catch {
+    return chunk;
+  }
+}
+
+/**
+ * LLM-powered cleanup of garbled PDF text. Processes the entire document in
+ * <= 14,000-character chunks so long papers are never silently truncated.
  * The caller is responsible for appending the raw text as a reference block.
  */
 export async function cleanPdfText(raw: string, llmChatFn: LlmChatFn): Promise<string> {
+  if (!raw.trim()) return raw;
   const sys =
     `You are a document editor cleaning up academic paper text extracted from a PDF by pdf.js.
 The extraction is often garbled: broken words like "T a b l e" instead of "Table", letter-spaced
@@ -58,13 +111,12 @@ Your job:
 5. Preserve ALL original content — do not summarise or omit anything.
 6. Output ONLY the cleaned paper text in markdown, nothing else.`;
 
-  const excerpt = raw.slice(0, 14_000);
-  try {
-    const cleaned = await llmChatFn(sys, excerpt);
-    return cleaned.length > 200 ? cleaned : raw;
-  } catch {
-    return raw;
+  const chunks = splitPdfIntoChunks(raw, PDF_CLEAN_CHUNK_CHARS);
+  const cleanedChunks: string[] = [];
+  for (const chunk of chunks) {
+    cleanedChunks.push(await cleanSinglePdfChunk(chunk, sys, llmChatFn));
   }
+  return cleanedChunks.join('\n\n');
 }
 
 /**

@@ -92,6 +92,23 @@ async function resolvePdfPageContext(url: string, title: string): Promise<PageCo
   return local ?? tryJinaPdfContext(url, title);
 }
 
+async function resolveScrapedTabContext(
+  tab: chrome.tabs.Tab
+): Promise<{ ctx: PageContext | null; triedPdfUrl: string | null }> {
+  const scraped = await scrapeTabViaContentScript(tab);
+  let ctx: PageContext | null = null;
+  let triedPdfUrl: string | null = null;
+
+  if (scraped?.pdfUrl && /^https?:/.test(scraped.pdfUrl)) {
+    triedPdfUrl = scraped.pdfUrl;
+    ctx = await resolvePdfPageContext(scraped.pdfUrl, scraped.title || tab.title || tab.url!);
+  }
+  if (!ctx && scraped?.markdown) {
+    ctx = { title: scraped.title, url: tab.url!, markdown: scraped.markdown };
+  }
+  return { ctx, triedPdfUrl };
+}
+
 export async function getPageContext(): Promise<PageContext | null> {
   const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const tab = tabs[0];
@@ -101,16 +118,14 @@ export async function getPageContext(): Promise<PageContext | null> {
   if (cached) return cached;
 
   let ctx: PageContext | null = null;
+  let triedPdfUrl: string | null = null;
   const looksPdf = /\.pdf($|\?)/i.test(tab.url);
 
   if (!looksPdf) {
-    const scraped = await scrapeTabViaContentScript(tab);
-    if (scraped?.markdown) {
-      ctx = { title: scraped.title, url: tab.url, markdown: scraped.markdown };
-    }
+    ({ ctx, triedPdfUrl } = await resolveScrapedTabContext(tab));
   }
 
-  if (!ctx && (looksPdf || await urlIsPdf(tab.url))) {
+  if (!ctx && triedPdfUrl !== tab.url && (looksPdf || await urlIsPdf(tab.url))) {
     ctx = await resolvePdfPageContext(tab.url, tab.title || tab.url);
   }
 

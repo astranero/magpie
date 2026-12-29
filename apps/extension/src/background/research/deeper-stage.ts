@@ -316,19 +316,12 @@ async function handleReflectInconclusive(
   return false;
 }
 
-export async function runStageSynthesisAndReflect(
+async function runStageBriefSynthesis(
   stage: number,
-  stageDocIds: string[],
+  uniqueStageDocIds: string[],
   state: DeepRunState
-): Promise<boolean> {
-  const { projectId, topic, llmChatFn, synthesisFn, onProgress } = state.opts;
-  const uniqueStageDocIds = Array.from(new Set(stageDocIds));
-  if (uniqueStageDocIds.length === 0) {
-    onProgress(`[STAGE ${stage}/${state.rounds}] No new sources — skipping brief`);
-    if (stage < state.rounds) state.stageQueries = state.subQuestions.slice(0, getActiveLimits().webQueries);
-    return false;
-  }
-
+): Promise<string> {
+  const { projectId, topic, llmChatFn, synthesisFn, onProgress, signal } = state.opts;
   onProgress(`[STAGE ${stage}/${state.rounds}] Synthesizing brief from ${uniqueStageDocIds.length} source(s)…`);
   await updateJob({ phase: 'synthesizing' }).catch(() => {});
 
@@ -350,10 +343,29 @@ export async function runStageSynthesisAndReflect(
     synthesisFn,
     onProgress,
   }).catch(err => {
+    if (signal?.aborted || err?.name === 'AbortError') throw err;
     onProgress(`[STAGE ${stage}/${state.rounds}] Brief synthesis failed: ${err?.message || err}`);
     return '';
   });
+  if (signal?.aborted) throwIfAborted(signal);
+  return brief;
+}
 
+export async function runStageSynthesisAndReflect(
+  stage: number,
+  stageDocIds: string[],
+  state: DeepRunState
+): Promise<boolean> {
+  const { projectId, topic, llmChatFn, onProgress, signal } = state.opts;
+  if (signal?.aborted) throwIfAborted(signal);
+  const uniqueStageDocIds = Array.from(new Set(stageDocIds));
+  if (uniqueStageDocIds.length === 0) {
+    onProgress(`[STAGE ${stage}/${state.rounds}] No new sources — skipping brief`);
+    if (stage < state.rounds) state.stageQueries = state.subQuestions.slice(0, getActiveLimits().webQueries);
+    return false;
+  }
+
+  const brief = await runStageBriefSynthesis(stage, uniqueStageDocIds, state);
   if (!brief) {
     onProgress(`[STAGE ${stage}/${state.rounds}] ⚠ No brief generated — moving on`);
     if (stage < state.rounds) state.stageQueries = state.subQuestions.slice(0, getActiveLimits().webQueries);
@@ -364,7 +376,11 @@ export async function runStageSynthesisAndReflect(
   onProgress(`[STAGE ${stage}/${state.rounds}] ✓ Brief: ${wordCount} words from ${uniqueStageDocIds.length} sources`);
   onProgress(`[STAGE ${stage}/${state.rounds}] Reflecting: updating outline & planning next queries…`);
 
-  const r = await reflectOnStage(stage, state.rounds, topic, state.subQuestions, brief, state.outline, llmChatFn, onProgress).catch(() => null);
+  const r = await reflectOnStage(stage, state.rounds, topic, state.subQuestions, brief, state.outline, llmChatFn, onProgress).catch(err => {
+    if (signal?.aborted || err?.name === 'AbortError') throw err;
+    return null;
+  });
+  if (signal?.aborted) throwIfAborted(signal);
   const stoppedEarly = r
     ? await applyReflectSuccess(stage, uniqueStageDocIds, brief, r, state)
     : await handleReflectInconclusive(stage, uniqueStageDocIds, brief, state);

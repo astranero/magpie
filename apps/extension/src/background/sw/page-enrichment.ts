@@ -12,6 +12,7 @@ import {
 import { harvestReferences } from '../../lib/reference-harvest';
 import { fetchWithinBudget, type LinkRef, type Selection } from '../../lib/context-retrieval';
 import { looksLikeBuildLog, looksLikeDebugPage, extractLogHighlights } from '../../lib/log-highlights';
+import { wrapUntrustedContent } from '../../lib/prompt-guard';
 import type { PageContext } from './page-context';
 import {
   getRepoTree, getPageContextStrategy, selectPageContext,
@@ -43,7 +44,7 @@ function formatPageHeadAndIndex(md: string): string {
 }
 
 function buildPageBaseBlock(pageContext: PageContext): string {
-  const pageBlock = formatPageHeadAndIndex(pageContext.markdown);
+  const pageBlock = wrapUntrustedContent('CURRENT_PAGE', formatPageHeadAndIndex(pageContext.markdown));
   const guidance = looksLikeDebugPage(pageContext.markdown)
     ? `You are a smart debugger. Analyze the page content above to find the ROOT CAUSE. ` +
       `Start by looking at any error message, traceback, or diff shown above. ` +

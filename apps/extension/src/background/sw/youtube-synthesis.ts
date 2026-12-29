@@ -2,11 +2,13 @@
 // YouTube Transcript Background Synthesis
 // ─────────────────────────────────────────────
 
-import { listDocuments, listProjects, updateDocumentContent } from '../../lib/db';
+import { isPrimaryCapture, listDocuments, listProjects, updateDocumentContent, type StoredDocument } from '../../lib/db';
 import { chunkDocument, makeDocShortId } from '../../lib/chunker';
-import { buildFrontmatter } from '../../lib/frontmatter';
+import { buildFrontmatter, contentHasTag, parseFrontmatterFields, splitFrontmatter } from '../../lib/frontmatter';
 import { addChunksToVectorStore, invalidateDocInVectorStore } from '../../lib/vector-store';
 import { chatWithCustom } from '../llm-client';
+
+const synthesizingDocIds = new Set<string>();
 
 const YOUTUBE_SYNTHESIS_SYSTEM_PROMPT =
   `You are an expert technical researcher and note-taker. ` +
@@ -34,8 +36,9 @@ export interface SynthesizeYouTubeParams {
   rawMarkdown: string;
 }
 
-function buildSynthesizedMarkdown(params: SynthesizeYouTubeParams, synthesis: string): string {
+export function buildSynthesizedMarkdown(params: SynthesizeYouTubeParams, synthesis: string): string {
   const { title, author, url, rawMarkdown } = params;
+  const cleanRawBody = splitFrontmatter(rawMarkdown).body.trimStart();
   const now = new Date().toISOString();
   const updatedBody =
     `# ${title}\n\n` +
@@ -43,7 +46,7 @@ function buildSynthesizedMarkdown(params: SynthesizeYouTubeParams, synthesis: st
     `## Overview & Synthesized Notes\n\n` +
     synthesis.trim() +
     `\n\n---\n\n## Full Raw Transcript\n\n` +
-    rawMarkdown;
+    cleanRawBody;
   const newWordCount = updatedBody.split(/\s+/).filter(Boolean).length;
 
   return buildFrontmatter({
@@ -81,11 +84,14 @@ async function reindexSynthesizedDoc(
  */
 export async function synthesizeYouTubeCapture(params: SynthesizeYouTubeParams): Promise<void> {
   const { docId, linkTarget, title, author, url, rawMarkdown } = params;
+  if (synthesizingDocIds.has(docId)) return;
+  synthesizingDocIds.add(docId);
   try {
     console.log('[YOUTUBE SYNTHESIS] Starting background synthesis:', title, docId);
-    const transcriptForLlm = rawMarkdown.length > 60000
-      ? rawMarkdown.slice(0, 60000) + '\n\n[... transcript truncated for synthesis ...]'
-      : rawMarkdown;
+    const cleanRawBody = splitFrontmatter(rawMarkdown).body.trimStart();
+    const transcriptForLlm = cleanRawBody.length > 60000
+      ? cleanRawBody.slice(0, 60000) + '\n\n[... transcript truncated for synthesis ...]'
+      : cleanRawBody;
     const userPrompt = `Title: ${title}\nChannel: ${author || 'Unknown'}\nURL: ${url}\n\n${transcriptForLlm}`;
 
     const synthesis = await chatWithCustom(YOUTUBE_SYNTHESIS_SYSTEM_PROMPT, [], userPrompt);
@@ -99,20 +105,58 @@ export async function synthesizeYouTubeCapture(params: SynthesizeYouTubeParams):
     console.log('[YOUTUBE SYNTHESIS] Synthesized and re-indexed:', title, docId, 'chunks:', chunkCount);
   } catch (e) {
     console.warn('[YOUTUBE SYNTHESIS] Background synthesis failed:', docId, e);
+  } finally {
+    synthesizingDocIds.delete(docId);
   }
 }
 
-function isUnsynthesizedYouTubeDoc(doc: { url?: string; title?: string; content?: string }): boolean {
-  if (doc.content?.includes('## Overview & Synthesized Notes')) return false;
-  const isYouTubeUrl = !!doc.url?.includes('youtube.com/watch');
-  const isYouTubeTitle = !!doc.title?.toLowerCase().includes('youtube');
-  const hasTranscriptHeading = !!doc.content?.includes('## Transcript');
-  return isYouTubeUrl || isYouTubeTitle || hasTranscriptHeading;
+export function isYouTubeVideoUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'youtu.be') {
+    return parsed.pathname.length > 1;
+  }
+  if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+    return parsed.pathname === '/watch' || parsed.pathname.startsWith('/shorts/');
+  }
+  return false;
+}
+
+export function isUnsynthesizedYouTubeDoc(
+  doc: Pick<StoredDocument, 'url' | 'title' | 'content' | 'isResearchSource'>
+): boolean {
+  if (!isPrimaryCapture(doc as StoredDocument)) return false;
+  const content = doc.content || '';
+  if (contentHasTag(content, 'research-source')) return false;
+
+  const { yaml, body } = splitFrontmatter(content);
+  if (body.includes('## Overview & Synthesized Notes')) return false;
+
+  if (yaml) {
+    const { fields } = parseFrontmatterFields(yaml);
+    const isSynthesized = fields.some(([k, v]) => k === 'synthesized' && v !== '0' && v !== 'false');
+    if (isSynthesized) return false;
+    const docType = fields.find(([k]) => k === 'type')?.[1];
+    return docType === 'youtube';
+  }
+
+  return isYouTubeVideoUrl(doc.url) && body.includes('## Transcript');
 }
 
 function extractYouTubeAuthor(content: string | undefined): string {
-  const text = content || '';
-  const match = /\*\*Channel:\*\*\s*(.+)/.exec(text) || /author:\s*(.+)/.exec(text);
+  const { yaml, body } = splitFrontmatter(content || '');
+  if (yaml) {
+    const fmAuthor = parseFrontmatterFields(yaml).fields.find(([k]) => k === 'author')?.[1];
+    if (fmAuthor) return fmAuthor;
+  }
+  const match = /\*\*Channel:\*\*\s*(.+)/.exec(body);
   return match ? match[1].trim() : '';
 }
 

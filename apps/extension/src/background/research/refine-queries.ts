@@ -14,11 +14,14 @@ function parseJsonStringArray(res: string, maxLen: number, requireNonEmpty: bool
   try {
     const start = res.indexOf('[');
     const end = res.lastIndexOf(']');
-    if (start === -1 || end === -1) return null;
+    if (start === -1 || end === -1 || end <= start) return null;
     const json = JSON.parse(res.slice(start, end + 1));
     if (!Array.isArray(json)) return null;
-    if (requireNonEmpty && json.length === 0) return null;
-    return json.slice(0, maxLen);
+    const items = json
+      .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      .map(x => x.trim());
+    if (requireNonEmpty && items.length === 0) return null;
+    return items.slice(0, maxLen);
   } catch {
     return null;
   }
@@ -39,7 +42,7 @@ LANGUAGE: if the topic is not in English, write MOST queries in the topic's own 
 
 Return ONLY a JSON array of strings, nothing else. Example: ["query 1", "query 2"]`;
   const res = await llmChatFn(sysPrompt, topic);
-  const parsed = parseJsonStringArray(res, 7, false);
+  const parsed = parseJsonStringArray(res, 7, true);
   if (parsed) return parsed;
   console.warn('Failed to parse search queries from LLM:', res);
   return [topic];

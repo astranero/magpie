@@ -4,11 +4,11 @@
 // Extracted from service-worker.ts. Depends only on chrome.storage config +
 // fetch — no DB, caches, or worker state. Guarded by e2e/chat.spec.ts.
 
-import { BUILTIN_GEMINI_SENTINEL } from '../lib/provider-detect';
 import { COPILOT_EDITOR_HEADERS } from '../lib/copilot-auth';
 import {
   UserContentPart,
   resolveChatEndpoint,
+  resolveModelsEndpoint,
   resolveApiKey,
   parseProviderErrorPayload,
   providerStatusLabel,
@@ -252,22 +252,13 @@ export function extractModelContextLengths(rawModels: unknown): Record<string, n
 }
 
 export async function handleFetchCustomModels(request: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const url = request.url as string;
-  if (url === BUILTIN_GEMINI_SENTINEL) {
-    throw new Error('Built-in Gemini removed. Configure an OpenAI-compatible API endpoint in Settings.');
-  }
-  const apiKey = request.apiKey as string;
-  if (!url) throw new Error('Missing Custom Base URL');
-
-  const headers: Record<string, string> = {};
-  if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-
-  // standard OpenAI models endpoint
-  const endpoint = url.endsWith('/v1') ? `${url}/models` : url.endsWith('/models') ? url : `${url.replace(/\/+$/, '')}/models`;
+  const endpoint = resolveModelsEndpoint(request.url);
+  const { apiKey, isCopilot } = await resolveApiKey(request.apiKey);
+  const headers = buildProviderHeaders(apiKey, isCopilot);
 
   const res = await fetch(endpoint, {
     headers,
-    signal: AbortSignal.timeout(5000)
+    signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) throw new Error(`Custom provider error: ${res.status}`);
   const data = await res.json();

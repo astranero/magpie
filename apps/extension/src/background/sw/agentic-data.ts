@@ -10,6 +10,7 @@ import { TOTAL_CTX_BUDGET } from '../../lib/context-retrieval';
 const DATA_MAX_ROUNDS = 6;
 const DATA_MAX_FETCHES = 30;
 const DATA_PER_CALL_CHARS = 8_000;
+const DATA_TOOL_MSG_MAX_CHARS = 8_000;
 const DATA_HOST_MIN_GAP_MS = 400;
 
 export interface DataGatherParams {
@@ -101,6 +102,8 @@ function buildDataAgentPrompt(host: string): string {
   );
 }
 
+const ALLOWED_OBSERVED_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+
 /** Read the MAIN-world network observer's buffer for a tab, filtered + redacted. */
 export async function getObservedApiCalls(tabId: number): Promise<string[]> {
   try {
@@ -114,7 +117,9 @@ export async function getObservedApiCalls(tabId: number): Promise<string[]> {
     const seen = new Set<string>();
     for (const e of raw) {
       if (!e?.url || !isAllowedFetchUrl(e.url)) continue;
-      const line = `${e.method || 'GET'} ${redactObservedUrl(e.url)}`;
+      const rawMethod = typeof e.method === 'string' ? e.method.toUpperCase() : 'GET';
+      const method = ALLOWED_OBSERVED_METHODS.has(rawMethod) ? rawMethod : 'GET';
+      const line = `${method} ${redactObservedUrl(e.url)}`;
       if (seen.has(line)) continue;
       seen.add(line);
       out.push(line);
@@ -254,11 +259,17 @@ async function runFetchPageTool(state: DataGatherState, call: DataToolCall): Pro
 
 async function runDataSearchWebTool(state: DataGatherState, call: DataToolCall): Promise<DataToolOutcome> {
   const web = await gatherWebSnippets(String(call.args?.query || state.question), { signal: state.signal });
-  if (!web.context || state.used + web.context.length > TOTAL_CTX_BUDGET) {
+  if (!web.context) {
     return { call, result: 'no useful web results', block: null, src: null, charCount: 0 };
   }
   const block = `\n\n--- WEB RESULTS ---\n${web.context}\n--- END WEB RESULTS ---`;
-  return { call, result: 'web results added', block, src: web.sources?.[0] || null, charCount: web.context.length };
+  return { call, result: 'web results added', block, src: web.sources?.[0] || null, charCount: block.length };
+}
+
+function formatDataToolContent(block: string): string {
+  const trimmed = block.trim();
+  if (trimmed.length <= DATA_TOOL_MSG_MAX_CHARS) return trimmed;
+  return trimmed.slice(0, DATA_TOOL_MSG_MAX_CHARS) + '\n… (truncated for tool loop; full content saved for final answer)';
 }
 
 async function dispatchDataToolCall(state: DataGatherState, call: DataToolCall): Promise<DataToolOutcome> {
@@ -274,6 +285,36 @@ async function dispatchDataToolCall(state: DataGatherState, call: DataToolCall):
   }
 }
 
+function shortStatus(text: string): string {
+  return text.length > 60 ? text.slice(0, 60) + '…' : text;
+}
+
+function applySingleDataOutcome(
+  outcome: DataToolOutcome,
+  state: DataGatherState,
+  blocks: string[],
+  sources: Array<{ title: string; url: string }>,
+  messages: any[],
+  onStatus?: (s: string) => void
+): void {
+  const { call, result, block, src, charCount } = outcome;
+  if (!block) {
+    onStatus?.(shortStatus(result));
+    messages.push({ role: 'tool', tool_call_id: call.id, content: result });
+    return;
+  }
+  if (state.used + charCount > TOTAL_CTX_BUDGET) {
+    onStatus?.('skipped: context budget full');
+    messages.push({ role: 'tool', tool_call_id: call.id, content: 'skipped: context budget full' });
+    return;
+  }
+  blocks.push(block);
+  state.used += charCount;
+  if (src) sources.push(src);
+  onStatus?.(shortStatus(result));
+  messages.push({ role: 'tool', tool_call_id: call.id, content: formatDataToolContent(block) });
+}
+
 function applyDataToolOutcomes(
   settled: DataToolOutcome[],
   state: DataGatherState,
@@ -282,14 +323,8 @@ function applyDataToolOutcomes(
   messages: any[],
   onStatus?: (s: string) => void
 ): void {
-  for (const { call, result, block, src, charCount } of settled) {
-    if (block && state.used + charCount <= TOTAL_CTX_BUDGET) {
-      blocks.push(block);
-      state.used += charCount;
-      if (src) sources.push(src);
-    }
-    onStatus?.(result.length > 60 ? result.slice(0, 60) + '…' : result);
-    messages.push({ role: 'tool', tool_call_id: call.id, content: result });
+  for (const outcome of settled) {
+    applySingleDataOutcome(outcome, state, blocks, sources, messages, onStatus);
   }
 }
 

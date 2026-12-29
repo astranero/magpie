@@ -240,9 +240,15 @@ export function removeMissionBlock(rules: string | undefined): string {
 
 /** Read a single frontmatter field. Tolerates quoted and bare values. */
 export function frontmatterField(content: string, key: string): string {
-  const m = new RegExp(`^${key}:\\s*(.+)$`, 'm').exec(content.slice(0, 1200));
-  if (!m) return '';
-  return m[1].trim().replace(/^["']|["']$/g, '');
+  if (!key) return '';
+  const prefix = `${key}:`;
+  for (const line of (content || '').slice(0, 1200).split(/\r?\n/)) {
+    if (!line.startsWith(prefix)) continue;
+    const value = line.slice(prefix.length).trim();
+    if (!value) continue;
+    return value.replace(/^["']|["']$/g, '');
+  }
+  return '';
 }
 
 /**

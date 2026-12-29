@@ -15,14 +15,24 @@ import { resumePendingResearch } from './research-runner';
 
 let offscreenHealthCheckInterval: number | null = null;
 
+interface OffscreenApiWithHasDocument {
+  hasDocument?: () => Promise<boolean>;
+}
+
+export async function runOffscreenHealthCheck(): Promise<void> {
+  try {
+    const offscreen = chrome.offscreen as unknown as OffscreenApiWithHasDocument | undefined;
+    if (!(await offscreen?.hasDocument?.())) return;
+    await sendToOffscreen({ action: 'OFFSCREEN_HEALTH_CHECK' });
+  } catch {
+    console.warn('[SW] Offscreen health check failed');
+  }
+}
+
 function startOffscreenHealthCheck(): void {
   if (offscreenHealthCheckInterval) return;
-  offscreenHealthCheckInterval = self.setInterval(async () => {
-    try {
-      await sendToOffscreen({ action: 'OFFSCREEN_HEALTH_CHECK' });
-    } catch {
-      console.warn('[SW] Offscreen health check failed');
-    }
+  offscreenHealthCheckInterval = self.setInterval(() => {
+    void runOffscreenHealthCheck();
   }, 60000);
 }
 
@@ -90,11 +100,38 @@ function registerGlobalErrorHandlers(): void {
   });
 }
 
+const NET_OBSERVER_SCRIPT_ID = 'magpie-net-observer';
+
+export async function syncNetObserverRegistration(explicitEnabled?: boolean): Promise<void> {
+  if (!chrome.scripting?.registerContentScripts) return;
+  let enabled = explicitEnabled;
+  if (enabled === undefined) {
+    const s = await chrome.storage.local.get(['webDataAgentEnabled']).catch(() => ({} as Record<string, unknown>));
+    enabled = s.webDataAgentEnabled === true;
+  }
+  try {
+    await chrome.scripting.unregisterContentScripts({ ids: [NET_OBSERVER_SCRIPT_ID] });
+  } catch { /* not currently registered */ }
+  if (!enabled) return;
+  try {
+    await chrome.scripting.registerContentScripts([{
+      id: NET_OBSERVER_SCRIPT_ID,
+      matches: ['<all_urls>'],
+      js: ['net-observer.js'],
+      runAt: 'document_start',
+      world: 'MAIN',
+    }]);
+  } catch (e) {
+    console.warn('[SW] Failed to register net-observer content script:', e);
+  }
+}
+
 function registerStartupTasks(): void {
   setEnsureOffscreen(ensureOffscreenDoc);
   setRecreateOffscreen(recreateOffscreen);
   startOffscreenHealthCheck();
   startSidepanelHealthCheck();
+  void syncNetObserverRegistration();
 
   installCrashHandlers('sw');
   installCrumbReceiver();
@@ -115,8 +152,13 @@ function registerStartupTasks(): void {
   scheduleEmbeddingModelMigration();
 
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !('inferenceDevice' in changes)) return;
-    chrome.runtime.sendMessage({ action: 'SET_INFERENCE_DEVICE', device: 'wasm' }).catch(() => {});
+    if (area !== 'local') return;
+    if ('inferenceDevice' in changes) {
+      chrome.runtime.sendMessage({ action: 'SET_INFERENCE_DEVICE', device: 'wasm' }).catch(() => {});
+    }
+    if ('webDataAgentEnabled' in changes) {
+      void syncNetObserverRegistration(changes.webDataAgentEnabled?.newValue === true);
+    }
   });
 }
 
@@ -132,12 +174,13 @@ function registerSidepanelActionHandlers(): void {
       sidePanelOpen.set(tabId, false);
       chrome.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
     } else {
-      chrome.sidePanel.setOptions({ tabId, path: 'sidepanel.html', enabled: true });
-      chrome.sidePanel.open({ tabId }).catch((e) => {
-        console.warn('sidePanel.open failed:', e);
-        chrome.runtime.reload();
-      });
-      sidePanelOpen.set(tabId, true);
+      chrome.sidePanel.setOptions({ tabId, path: 'sidepanel.html', enabled: true })?.catch?.(() => {});
+      chrome.sidePanel.open({ tabId })
+        .then(() => { sidePanelOpen.set(tabId, true); })
+        .catch((e) => {
+          console.warn('sidePanel.open failed:', e);
+          sidePanelOpen.set(tabId, false);
+        });
     }
   });
 }
@@ -146,6 +189,7 @@ function registerInstallAndAlarmHandlers(): void {
   chrome.runtime.onInstalled.addListener(async () => {
     await installDnrRules();
     await installContextMenus();
+    await syncNetObserverRegistration();
     chrome.alarms.create('sync-workspace', { periodInMinutes: 5 });
     const storage = await chrome.storage.local.get(['driveFolderName']);
     if (storage.driveFolderName === 'AI Research Assistant') {

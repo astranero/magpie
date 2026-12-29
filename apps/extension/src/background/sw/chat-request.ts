@@ -15,7 +15,7 @@ import {
 import { wikipediaSearch, wikipediaPageSummary } from '../../lib/free-apis';
 import { gatherWebSnippets } from '../deep-researcher';
 import { MAX_HISTORY_TURNS, embedOpts } from './state';
-import { isChatWebFallbackEnabled } from './media-utils';
+import { isChatWebFallbackEnabled, isWebDataAgentEnabled } from './media-utils';
 import type { PageContext } from './page-context';
 import { getObservedApiCalls, discoverPageEndpoints, agenticDataGather } from './agentic-data';
 import {
@@ -116,12 +116,49 @@ async function collectActiveTabEndpoints(): Promise<{ observed: string[]; discov
   }
 }
 
+function buildDataDisabledResult(
+  ctx: LoadedSessionContext,
+  onStatus?: (s: string) => void
+): ChatRequestResult {
+  onStatus?.('Writing the answer…');
+  return {
+    systemPrompt: LANGUAGE_DIRECTIVE + ctx.rulesBlock + ctx.localeBlock +
+      `The Web-data agent (/data) is currently disabled in Settings. ` +
+      `Tell the user plainly in 1-2 friendly sentences (in the SAME language as their request) ` +
+      `that /data is off by default and they can enable "Web-data agent (/data)" in Settings → Answering, then retry. ` +
+      `Do NOT invent prices, listings, API responses, or web data.`,
+    formattedHistory: ctx.formattedHistory,
+    grounded: false,
+    branch: 'general',
+    place: undefined,
+  };
+}
+
+function buildDataSystemPrompt(blocks: string[]): string {
+  const header =
+    `You are a data analyst. You were given data gathered from public APIs and/or web search (below). ` +
+    `Answer the user's request using ONLY that data — build the table/ranking/summary they asked for, and ` +
+    `include the LINK for each listing/item so the user can open it. Cite the sources/endpoints you used, and ` +
+    `state plainly if the data is incomplete or a call failed. Do not invent rows, prices, or links.\n\n`;
+  const body = blocks.length
+    ? `GATHERED DATA:\n${blocks.join('\n')}`
+    : `NO DATA WAS FETCHED THIS TURN. Report ONLY that, honestly. HARD RULES:\n` +
+      `- Do NOT claim whether the site has or lacks an API — you did NOT verify that.\n` +
+      `- Do NOT invent prices, listings, or any data.\n` +
+      `State that neither the site's API nor a web search returned usable data this turn, and suggest the ` +
+      `user reload the page and retry, or try a more specific query. Offer that one next step and nothing more.`;
+  return header + body;
+}
+
 async function handleDataCommandBranch(
   q: string,
   ctx: LoadedSessionContext,
   signal: AbortSignal,
   onStatus?: (s: string) => void
 ): Promise<ChatRequestResult> {
+  if (!(await isWebDataAgentEnabled())) {
+    return buildDataDisabledResult(ctx, onStatus);
+  }
   try {
     const { observed, discovered, host } = await collectActiveTabEndpoints();
     const gathered = await agenticDataGather({ question: q, observed, discovered, host, signal, onStatus }).catch((e) => {
@@ -139,21 +176,8 @@ async function handleDataCommandBranch(
       }
     }
 
-    const dataSys =
-      `You are a data analyst. You were given data gathered from public APIs and/or web search (below). ` +
-      `Answer the user's request using ONLY that data — build the table/ranking/summary they asked for, and ` +
-      `include the LINK for each listing/item so the user can open it. Cite the sources/endpoints you used, and ` +
-      `state plainly if the data is incomplete or a call failed. Do not invent rows, prices, or links.\n\n` +
-      (blocks.length
-        ? `GATHERED DATA:\n${blocks.join('\n')}`
-        : `NO DATA WAS FETCHED THIS TURN. Report ONLY that, honestly. HARD RULES:\n` +
-          `- Do NOT claim whether the site has or lacks an API — you did NOT verify that.\n` +
-          `- Do NOT invent prices, listings, or any data.\n` +
-          `State that neither the site's API nor a web search returned usable data this turn, and suggest the ` +
-          `user reload the page and retry, or try a more specific query. Offer that one next step and nothing more.`);
-
     return {
-      systemPrompt: LANGUAGE_DIRECTIVE + ctx.rulesBlock + ctx.localeBlock + dataSys +
+      systemPrompt: LANGUAGE_DIRECTIVE + ctx.rulesBlock + ctx.localeBlock + buildDataSystemPrompt(blocks) +
         `\n\nWRITE THE ENTIRE ANSWER IN THE SAME LANGUAGE AS THE USER'S REQUEST above (the /data question). ` +
         `The gathered sources may be in other languages — translate as needed, but the answer's language must match the request, not the data.`,
       formattedHistory: ctx.formattedHistory,
@@ -538,7 +562,9 @@ export async function buildChatRequest(params: BuildChatRequestParams): Promise<
 
   const fastPath = tryFastPathBranch(prompt, sourceMode, ctx, onStatus);
   if (fastPath) return fastPath;
-  if (isGeneralKnowledgeQuestion(prompt)) return handleGeneralKnowledgeBranch(prompt, ctx, signal, onStatus);
+  if (sourceMode === 'auto' && isGeneralKnowledgeQuestion(prompt)) {
+    return handleGeneralKnowledgeBranch(prompt, ctx, signal, onStatus);
+  }
 
   if (needsIntentResolution(prompt, ctx.formattedHistory.length)) onStatus?.('Understanding the question…');
   const effectiveQuery = await resolveQuestionIntent(prompt, ctx.formattedHistory, pageContext?.title, signal);

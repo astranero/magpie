@@ -35,8 +35,10 @@ async function trySearchProviders(query: string, signal?: AbortSignal): Promise<
   const limits = getActiveLimits();
   try {
     const hits = await searchWithProviders(query, limits.urlsPerQuery * 2, signal);
+    throwIfAborted(signal);
     return hits.length > 0 ? sortHitsByQuality(hits, limits.urlsPerQuery) : null;
   } catch (e) {
+    if (signal?.aborted) throw e;
     console.warn('Search providers failed, falling back to Jina search', e);
     return null;
   }
@@ -46,10 +48,13 @@ async function tryJinaSearch(query: string, signal?: AbortSignal): Promise<Searc
   const limits = getActiveLimits();
   try {
     const keys = await getSearchApiKeys();
+    throwIfAborted(signal);
     if (!keys.jina || !(await isJinaEnabled())) return null;
     const hits = await jinaWebSearch(query, limits.urlsPerQuery * 2, signal, keys.jina);
+    throwIfAborted(signal);
     return hits.length > 0 ? sortHitsByQuality(hits, limits.urlsPerQuery) : null;
   } catch (e) {
+    if (signal?.aborted) throw e;
     console.warn('Jina search failed, falling back to free APIs + DDG chain', e);
     return null;
   }
@@ -59,37 +64,45 @@ async function tryFreeApiSearch(query: string, signal?: AbortSignal): Promise<Se
   const limits = getActiveLimits();
   try {
     const hits = await searchFreeAPIs(query, signal, 'medium');
+    throwIfAborted(signal);
     return hits.length > 0 ? sortHitsByQuality(hits, limits.urlsPerQuery) : null;
   } catch (e) {
+    if (signal?.aborted) throw e;
     console.warn('Free API search failed, falling back to DDG scrape chain', e);
     return null;
   }
 }
 
-async function fetchDdgUrls(query: string, signal?: AbortSignal): Promise<Set<string>> {
-  const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-  let urls = new Set<string>();
+async function tryFetchSearchUrls(
+  url: string,
+  timeoutMs: number,
+  logMsg: string | null,
+  signal?: AbortSignal
+): Promise<Set<string>> {
   try {
-    urls = extractSearchUrls(await fetchText(ddgUrl, 10000, signal));
+    return extractSearchUrls(await fetchText(url, timeoutMs, signal));
   } catch (e) {
-    console.warn('Direct web search failed for query:', query, e);
+    if (signal?.aborted) throw e;
+    if (logMsg) console.warn(logMsg, e);
+    return new Set<string>();
   }
+}
+
+async function fetchDdgUrls(query: string, signal?: AbortSignal): Promise<Set<string>> {
+  throwIfAborted(signal);
+  const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+  let urls = await tryFetchSearchUrls(ddgUrl, 10000, `Direct web search failed for query: ${query}`, signal);
+  throwIfAborted(signal);
   if (urls.size > 0 || !(await isJinaEnabled())) return urls;
 
-  try {
-    urls = extractSearchUrls(await fetchText(`https://r.jina.ai/${ddgUrl}`, 20000, signal));
-  } catch (e) {
-    console.warn('Jina-proxied web search failed for query:', query, e);
-  }
+  urls = await tryFetchSearchUrls(`https://r.jina.ai/${ddgUrl}`, 20000, `Jina-proxied web search failed for query: ${query}`, signal);
+  throwIfAborted(signal);
   if (urls.size > 0 || !/\bsite:\S+/i.test(query)) return urls;
 
   const bare = query.replace(/\bsite:\S+\s*/gi, '').trim();
   if (bare.length <= 3) return urls;
-  try {
-    return extractSearchUrls(await fetchText(`https://r.jina.ai/https://html.duckduckgo.com/html/?q=${encodeURIComponent(bare)}`, 20000, signal));
-  } catch {
-    return urls;
-  }
+  const bareUrl = `https://r.jina.ai/https://html.duckduckgo.com/html/?q=${encodeURIComponent(bare)}`;
+  return tryFetchSearchUrls(bareUrl, 20000, null, signal);
 }
 
 function rankDdgUrls(urls: Set<string>, query: string): SearchHit[] {
@@ -108,12 +121,16 @@ function rankDdgUrls(urls: Set<string>, query: string): SearchHit[] {
 
 /** Tab-free web search across providers, Jina, free APIs, and DDG scrape chain. */
 export async function performWebSearch(query: string, signal?: AbortSignal): Promise<SearchHit[]> {
+  throwIfAborted(signal);
   const fromProviders = await trySearchProviders(query, signal);
   if (fromProviders) return fromProviders;
+  throwIfAborted(signal);
   const fromJina = await tryJinaSearch(query, signal);
   if (fromJina) return fromJina;
+  throwIfAborted(signal);
   const fromFree = await tryFreeApiSearch(query, signal);
   if (fromFree) return fromFree;
+  throwIfAborted(signal);
   const urls = await fetchDdgUrls(query, signal);
   return rankDdgUrls(urls, query);
 }
@@ -135,6 +152,7 @@ function resolveNewsLocale(): { hl: string; gl: string; ceid: string } {
 
 /** News discovery via Google News RSS (keyless). */
 async function searchGoogleNewsRss(query: string, signal?: AbortSignal): Promise<string[]> {
+  throwIfAborted(signal);
   const limits = getActiveLimits();
   try {
     const { hl, gl, ceid } = resolveNewsLocale();
@@ -152,6 +170,7 @@ async function searchGoogleNewsRss(query: string, signal?: AbortSignal): Promise
     }
     return urls;
   } catch (e) {
+    if (signal?.aborted) throw e;
     console.warn('Google News RSS failed for query:', query, e);
     return [];
   }
@@ -162,7 +181,9 @@ async function resolveGoogleNewsRedirect(url: string, signal?: AbortSignal): Pro
   try {
     const res = await fetch(url, { redirect: 'follow', signal, headers: FETCH_HEADERS });
     if (res.ok && res.url && !/news\.google\.com/i.test(res.url)) return res.url;
-  } catch { /* keep original URL */ }
+  } catch (e) {
+    if (signal?.aborted) throw e;
+  }
   return url;
 }
 
@@ -181,6 +202,7 @@ async function tryJinaReader(url: string, signal?: AbortSignal): Promise<ParsedP
       wordCount: body.split(/\s+/).filter(Boolean).length,
     };
   } catch (e) {
+    if (signal?.aborted) throw e;
     console.warn('Jina Reader failed, falling back:', url, e);
     return null;
   }
@@ -193,6 +215,7 @@ async function tryLocalHtmlScrape(url: string, signal?: AbortSignal): Promise<Pa
     crumb('scrape', 'offscreen html parse', { kb: Math.round(html.length / 1024), url: url.slice(0, 70) });
     return await parseHtmlOffscreen(html, url);
   } catch (e) {
+    if (signal?.aborted) throw e;
     console.warn('Failed to fetch URL:', url, e);
     return null;
   }
@@ -248,11 +271,18 @@ function createDeadlineController(deadlineMs: number, signal?: AbortSignal): {
 } {
   const ac = new AbortController();
   const deadline = setTimeout(() => ac.abort(new Error('web-fallback deadline')), deadlineMs);
+  const onAbort = () => ac.abort(signal?.reason ?? new Error('AbortError'));
   if (signal) {
-    if (signal.aborted) ac.abort();
-    else signal.addEventListener('abort', () => ac.abort(), { once: true });
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
   }
-  return { signal: ac.signal, cleanup: () => clearTimeout(deadline) };
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      clearTimeout(deadline);
+      signal?.removeEventListener('abort', onAbort);
+    },
+  };
 }
 
 function collectGoodSnippets(

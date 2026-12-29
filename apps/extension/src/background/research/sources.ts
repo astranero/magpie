@@ -13,7 +13,7 @@ import { stripLeadingTitle, stripStageBriefPseudoCitations } from './prompts';
 import { AGENT_LABEL_NAMES, type AgentLabel, type SourceRecord, type SourceTier } from './types';
 
 /** Domains to actively exclude from search results (low-quality content farms). */
-export const BLOCKED_DOMAINS = /duckduckgo\.com|youtube\.com|google\.com|pinterest\.com|quora\.com|reddit\.com\/r\/|facebook\.com|instagram\.com|tiktok\.com|twitter\.com|x\.com/;
+export const BLOCKED_DOMAINS = /^(?:(?:https?:)?\/\/)?(?:[a-z0-9-]+\.)*(?:(?:duckduckgo|youtube|google|pinterest|quora|facebook|instagram|tiktok|twitter|x)\.com(?:[/:?#]|$)|reddit\.com\/r\/)/i;
 
 /** High-quality domains prioritized in search result ordering and tiering. */
 export const HIGH_QUALITY_DOMAINS = /arxiv\.org|nature\.com|science\.org|acm\.org|ieee\.org|springer\.com|wiley\.com|nih\.gov|gov\.\w+|edu$|\.ac\.|nytimes\.com|wired\.com|arstechnica\.com|hbr\.org|mckinsey\.com|mit\.edu|stanford\.edu|anthropic\.com|openai\.com|deepmind\.com|blog\.google|huggingface\.co|openalex\.org|pubmed\.ncbi\.nlm\.nih\.gov|github\.com|readthedocs\.io|docs\./;

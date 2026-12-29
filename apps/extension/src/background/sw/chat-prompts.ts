@@ -9,6 +9,7 @@ import {
 } from '../../lib/query-intent';
 import { INTENT_LLM_TIMEOUT_MS, withTimeout } from './state';
 import { classificationModel } from './media-utils';
+import { wrapUntrustedContent } from '../../lib/prompt-guard';
 import type { PageContext } from './page-context';
 
 /** Which pipeline produced the turn's system prompt. */
@@ -54,6 +55,7 @@ export const RESPONSE_STYLE =
   `•${LANGUAGE_RULE}`;
 
 export function buildLiveWebPrompt(webContext: string): string {
+  const framedWeb = wrapUntrustedContent('WEB_RESULTS', webContext);
   return (
     `You are a friendly, knowledgeable assistant. The excerpts below were pulled from a live web search just now — treat them as your facts. ` +
     `Answer the way a sharp, helpful friend would: lead with the direct answer in natural, plain language, then just enough detail — no more. ` +
@@ -61,7 +63,7 @@ export function buildLiveWebPrompt(webContext: string): string {
     `Use only what the excerpts support; if they don't actually answer the question, say so plainly rather than padding. ` +
     `Do NOT end your reply with a "Sources:" line or a list of URLs — the app shows sources separately.` +
     RESPONSE_STYLE +
-    `\n--- WEB RESULTS ---\n${webContext}\n--- END WEB RESULTS ---`
+    `\n--- WEB RESULTS ---\n${framedWeb}\n--- END WEB RESULTS ---`
   );
 }
 

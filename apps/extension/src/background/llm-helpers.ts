@@ -24,6 +24,25 @@ export function resolveChatEndpoint(customUrl: unknown): string {
     : `${effectiveUrl.replace(/\/+$/, '')}/chat/completions`;
 }
 
+/** Validate provider URL (HTTPS or loopback HTTP) and normalize to a `/models` endpoint. */
+export function resolveModelsEndpoint(customUrl: unknown): string {
+  if (customUrl === BUILTIN_GEMINI_SENTINEL) {
+    throw new Error('Built-in Gemini removed. Configure an OpenAI-compatible API endpoint in Settings.');
+  }
+  if (!customUrl || (typeof customUrl === 'string' && !customUrl.trim())) {
+    throw new Error('Missing Custom Base URL');
+  }
+  if (typeof customUrl !== 'string') {
+    throw new Error('Provider URL must use https:// (or http:// for localhost).');
+  }
+  const trimmed = customUrl.trim();
+  if (!isAllowedProviderUrl(trimmed) && trimmed !== COPILOT_API_URL) {
+    throw new Error('Provider URL must use https:// (or http:// for localhost).');
+  }
+  const normalized = trimmed.replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
+  return /\/models$/i.test(normalized) ? normalized : `${normalized}/models`;
+}
+
 /** Resolve plain API key or exchange GitHub Copilot SSO sentinel for a session token. */
 export async function resolveApiKey(rawKey: unknown): Promise<{ apiKey: string; isCopilot: boolean }> {
   const apiKey = (rawKey as string) || '';
@@ -178,16 +197,24 @@ export async function consumeSseStream(
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let streamDone = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        streamDone = true;
+        buffer += decoder.decode();
+        if (buffer.trim()) processSseLine(buffer, sink);
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
       if (lines.some(line => processSseLine(line, sink))) return;
     }
   } finally {
+    if (!streamDone) await reader.cancel().catch(() => {});
+    reader.releaseLock();
     sink.flushAll();
   }
 }

@@ -3,12 +3,16 @@
 // ─────────────────────────────────────────────
 
 import { sanitizeCliOutput, isCliErrorOutput, composeCliPrompt } from '../../lib/cli-output';
+import { isAllowedMcpUrl } from '../../lib/mcp-client';
 
 export async function callCompanion(
   companionUrl: string,
   args: Record<string, unknown>,
   toolName = 'execute_command',
 ): Promise<any> {
+  if (!isAllowedMcpUrl(companionUrl)) {
+    throw new Error(`Blocked companion URL (${companionUrl}) — use https://, or http:// only for localhost/127.0.0.1.`);
+  }
   const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || 30_000, 5_000), 300_000) + 5_000;
   const { companionToken } = await chrome.storage.local.get(['companionToken']);
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -37,8 +41,10 @@ export async function callCompanion(
 
 /** Does the running companion accept a `stdin` argument (v1.1+)? */
 async function companionSupportsStdin(companionUrl: string): Promise<boolean> {
+  if (!isAllowedMcpUrl(companionUrl)) return false;
   try {
     const healthUrl = companionUrl.replace(/\/mcp\/?$/, '/health').replace(/\/$/, '/health');
+    if (!isAllowedMcpUrl(healthUrl)) return false;
     const r = await fetch(healthUrl, { signal: AbortSignal.timeout(1000) });
     if (!r.ok) return false;
     const j = await r.json();

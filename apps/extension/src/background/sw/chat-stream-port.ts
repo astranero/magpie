@@ -8,6 +8,7 @@ import { shouldSuggestFollowUps, parseFollowUps, FOLLOW_UP_PROMPT } from '../../
 import { isRefusalAnswer, isLocationDependent } from '../../lib/query-intent';
 import { stripAnySourcesFooter } from '../../lib/format';
 import { DEFAULT_COMPANION_MCP_URL, CLI_TEMPLATE_AUTO } from '../../lib/settings';
+import { isAllowedMcpUrl } from '../../lib/mcp-client';
 import { getProviderSettings, chatWithCustom, chatWithCustomStream, chatWithImages } from '../llm-client';
 import { gatherWebSnippets } from '../deep-researcher';
 import { abortControllers, liveChatStreams, beginInteractiveTurn, endInteractiveTurn } from './state';
@@ -150,10 +151,12 @@ async function resolveCliRouting(
   const companionUrl = storage.localMcpCompanionUrl || DEFAULT_COMPANION_MCP_URL;
 
   if (imageDataUrl || allowImageOutput) return { useCli: false, companionUrl, cmdTemplate };
+  if (!isAllowedMcpUrl(companionUrl)) return { useCli: false, companionUrl, cmdTemplate };
   if (routeChat === 'enabled' || routeChat === true) return { useCli: true, companionUrl, cmdTemplate };
   if (routeChat === 'auto') {
     try {
       const healthUrl = companionUrl.replace(/\/mcp\/?$/, '/health');
+      if (!isAllowedMcpUrl(healthUrl)) return { useCli: false, companionUrl, cmdTemplate };
       const probe = await fetch(healthUrl, { method: 'GET', signal: AbortSignal.timeout(1000) });
       return { useCli: probe.ok, companionUrl, cmdTemplate };
     } catch {
@@ -285,7 +288,7 @@ function scheduleFollowUps(params: {
   safePost: (m: ChatStreamPortMessage) => void;
 }): void {
   const { branch, hasOverride, chatId, prompt, full, signal, safePost } = params;
-  if (!shouldSuggestFollowUps(branch, hasOverride) || full.trim().length <= 200) return;
+  if (!shouldSuggestFollowUps(branch, hasOverride) || full.trim().length <= 200 || signal.aborted) return;
   chatWithCustom(
     FOLLOW_UP_PROMPT, [], `USER ASKED:\n${prompt}\n\nANSWER GIVEN:\n${full.slice(0, 3000)}`, signal,
   ).then(raw => {
@@ -356,8 +359,9 @@ async function persistAndFinishAssistantTurn(params: {
   generatedImages: string[];
   signal: AbortSignal;
   emitter: StreamEmitter;
+  onTurnFinished?: () => void;
 }): Promise<void> {
-  const { chatId, prompt, built, hasOverride, generatedImages, signal, emitter } = params;
+  const { chatId, prompt, built, hasOverride, generatedImages, signal, emitter, onTurnFinished } = params;
   const full = finalizeAnswerText(emitter);
   if (full.trim() || generatedImages.length) {
     const { model: usedModel } = await getProviderSettings();
@@ -368,6 +372,7 @@ async function persistAndFinishAssistantTurn(params: {
       ...(built.groundingSources?.length ? { sources: built.groundingSources } : {}),
     });
   }
+  onTurnFinished?.();
   emitter.safePost({ type: 'DONE', fullText: full, images: generatedImages });
   scheduleFollowUps({
     branch: built.branch, hasOverride, chatId, prompt, full, signal, safePost: emitter.safePost
@@ -377,7 +382,8 @@ async function persistAndFinishAssistantTurn(params: {
 async function runChatStreamTurn(
   req: Record<string, unknown>,
   localController: AbortController,
-  safePost: (m: ChatStreamPortMessage) => void
+  safePost: (m: ChatStreamPortMessage) => void,
+  onTurnFinished?: () => void
 ): Promise<void> {
   const prompt = req.prompt as string;
   const chatId = req.chatId as string;
@@ -416,7 +422,7 @@ async function runChatStreamTurn(
     });
     await persistAndFinishAssistantTurn({
       chatId, prompt, built, hasOverride: !!systemPromptOverride, generatedImages,
-      signal: localController.signal, emitter,
+      signal: localController.signal, emitter, onTurnFinished,
     });
   } catch (err) {
     await handleTurnError(err, chatId, localController.signal.aborted, emitter);
@@ -432,6 +438,7 @@ async function runChatStreamTurn(
 export function attachChatStreamPort(port: chrome.runtime.Port): void {
   let controller: AbortController | null = null;
   let disconnected = false;
+  let turnFinished = false;
 
   const safePost = (m: ChatStreamPortMessage) => {
     if (disconnected) return;
@@ -440,7 +447,7 @@ export function attachChatStreamPort(port: chrome.runtime.Port): void {
 
   port.onDisconnect.addListener(() => {
     disconnected = true;
-    controller?.abort();
+    if (!turnFinished) controller?.abort();
   });
 
   port.onMessage.addListener(async (req) => {
@@ -449,8 +456,9 @@ export function attachChatStreamPort(port: chrome.runtime.Port): void {
       safePost({ type: 'ERROR', error: 'prompt, chatId and projectId are required' });
       return;
     }
+    turnFinished = false;
     controller = new AbortController();
     abortControllers.set(req.chatId as string, controller);
-    await runChatStreamTurn(req, controller, safePost);
+    await runChatStreamTurn(req, controller, safePost, () => { turnFinished = true; });
   });
 }

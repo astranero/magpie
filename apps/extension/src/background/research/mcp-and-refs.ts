@@ -11,6 +11,29 @@ import { extractArxivId, sourceTier } from './sources';
 import { scrapeUrl } from './web-gathering';
 import type { AgentLabel, AgentOutcome, SourceRecord } from './types';
 
+let mcpUrlSeq = 0;
+
+/**
+ * Build a distinct per-tool / per-run URL under the MCP server's host so
+ * saveDocument (exact URL dedup) and dedupeSourceRecords (canonicalSourceKey
+ * on pathname) do not collapse separate tools or subsequent research runs.
+ */
+export function buildMcpResultUrl(serverUrl: string, toolName: string, topic: string): string {
+  const safeTool = encodeURIComponent(toolName || 'tool');
+  const topicSlug = encodeURIComponent((topic || 'query').trim().slice(0, 40) || 'query');
+  const unique = `${Date.now().toString(36)}-${(++mcpUrlSeq).toString(36)}`;
+  const pathSuffix = `/tool/${safeTool}/${topicSlug}-${unique}`;
+  try {
+    const parsed = new URL(serverUrl);
+    parsed.pathname = parsed.pathname.replace(/\/+$/, '') + pathSuffix;
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return `${serverUrl.replace(/\/+$/, '')}${pathSuffix}`;
+  }
+}
+
 async function runSingleMcpTool(opts: {
   conn: McpConnection;
   server: { name: string; url: string };
@@ -34,11 +57,12 @@ async function runSingleMcpTool(opts: {
       return null;
     }
     const title = `MCP: ${server.name} — ${tool.name} ("${topic.slice(0, 60)}")`;
-    const mcpDocId = await indexResearchDoc(projectId, title, server.url, text, 'MCP');
+    const mcpUrl = buildMcpResultUrl(server.url, tool.name, topic);
+    const mcpDocId = await indexResearchDoc(projectId, title, mcpUrl, text, 'MCP');
     onProgress(`[MCP] ✓ ${server.name}/${tool.name} returned usable content`);
     return {
       docId: mcpDocId,
-      source: { url: server.url, title, label: 'MCP', docId: mcpDocId, tier: 'standard' },
+      source: { url: mcpUrl, title, label: 'MCP', docId: mcpDocId, tier: 'standard' },
     };
   } catch (e: any) {
     onProgress(`[MCP] ✗ ${server.name}/${tool.name}: ${e.message}`);

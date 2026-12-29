@@ -66,19 +66,31 @@ async function lexicalSearch(query: string, limit: number): Promise<LexicalHit[]
  * rank first. An exact phrase the user can see in their own document must never
  * miss, and it must not depend on the embedding model being warm.
  */
+/**
+ * Bound semantic search against cold-embedder stalls and runtime errors so
+ * library search and /recall always degrade gracefully to lexical/metadata hits.
+ */
+async function boundedSemanticSearch(query: string, limit: number): Promise<LexicalHit[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      searchLibrary(query, limit).catch(() => [] as LexicalHit[]),
+      new Promise<LexicalHit[]>(resolve => {
+        timer = setTimeout(() => resolve([]), SEMANTIC_SEARCH_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function handleSearchLibrary(request: Record<string, unknown>): Promise<Record<string, unknown>> {
   const query = String(request.query || '').trim();
   if (query.length < 3) return { results: [] };
 
   const [lexical, semantic] = await Promise.all([
     lexicalSearch(query, 10).catch(() => [] as LexicalHit[]),
-    // A cold embedder can HANG rather than reject (model load stalls), which
-    // used to leave the panel on "Searching contents…" forever. Bound it: the
-    // literal hits are already good, so ship them rather than wait indefinitely.
-    Promise.race([
-      searchLibrary(query, 10).catch(() => [] as LexicalHit[]),
-      new Promise<LexicalHit[]>(resolve => setTimeout(() => resolve([]), SEMANTIC_SEARCH_TIMEOUT_MS)),
-    ]),
+    boundedSemanticSearch(query, 10),
   ]);
 
   const seen = new Set<string>();
@@ -122,10 +134,10 @@ export async function handleRecallDocs(request: Record<string, unknown>): Promis
   const [allDocs, project] = await Promise.all([listDocuments(), getProject(projectId)]);
   const linkedSet = new Set(project?.documentIds || []);
 
-  // Metadata ranking (all docs) + content ranking (library search)
+  // Metadata ranking (all docs) + content ranking (bounded library search)
   const metas = allDocs.map(d => buildDocMeta(d));
   const metaRanked = scoreDocsByMetadata(query, metas).map(m => m.docId);
-  const contentHits = await searchLibrary(query, 20);
+  const contentHits = await boundedSemanticSearch(query, 20);
   const contentRanked = contentHits.map(h => h.docId);
   const snippetByDoc = new Map(contentHits.map(h => [h.docId, h.snippet]));
 
