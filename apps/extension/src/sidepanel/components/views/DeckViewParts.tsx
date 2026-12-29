@@ -182,7 +182,7 @@ export function useDeckKeyboard(handlers: DeckKeyHandlers): void {
   const { flipped, onFlip, onAdvance, onStep, onBack } = handlers;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (isEditableTarget(target)) return;
       const action = resolveDeckKeyAction(e.key, isInteractiveControl(target), {

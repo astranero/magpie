@@ -67,7 +67,12 @@ export const LoreView: React.FC<LoreViewProps> = (props) => {
       {!showLore && (
         <>
           <LoreImportTools importing={props.importing} importMarkdownFiles={props.importMarkdownFiles} importMarkdownFolder={props.importMarkdownFolder} importPdfFiles={props.importPdfFiles} />
-          <LoreBulkToggleBar activeCount={activeCuratedCount} totalCount={curatedDocs.length} onToggleAll={handleToggleAll} />
+          <LoreBulkToggleBar
+            activeCount={activeCuratedCount}
+            totalCount={curatedDocs.length}
+            filtered={Boolean(searchQuery.trim())}
+            onToggleAll={handleToggleAll}
+          />
         </>
       )}
       <LoreDocumentList

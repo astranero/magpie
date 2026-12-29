@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Button } from '@/components/ui/button';
+import { Button } from '../../../components/ui/button';
 import { detectBrowserTarget } from '../../../lib/browser-compat';
 import { Section } from '../Section';
 
@@ -13,15 +13,28 @@ const PANEL_SHORTCUTS: ReadonlyArray<readonly [string, string]> = [
   ['Esc', 'Return from Document / Flashcards'],
 ];
 
-function openBrowserShortcuts(): boolean {
+const SHORTCUT_HINTS = {
+  firefox: 'In Firefox, open about:addons → ⚙️ → Manage Extension Shortcuts.',
+  safari: 'In Safari, customize extension permissions under Safari → Settings → Extensions.',
+  chromium: 'Open chrome://extensions/shortcuts in your address bar to customize shortcuts.',
+} as const;
+
+/** Attempt to open the browser's native shortcut settings; return an inline hint if manual navigation is required. */
+export function openBrowserShortcuts(): string | null {
   const target = detectBrowserTarget();
-  if (target === 'safari') return false;
+  if (target === 'safari') return SHORTCUT_HINTS.safari;
+  // Firefox forbids WebExtensions from opening privileged `about:` URLs via tabs.create.
+  if (target === 'firefox') return SHORTCUT_HINTS.firefox;
   if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
-    const url = target === 'firefox' ? 'about:addons' : 'chrome://extensions/shortcuts';
-    chrome.tabs.create({ url });
-    return true;
+    try {
+      const maybePromise = chrome.tabs.create({ url: 'chrome://extensions/shortcuts' }) as unknown as Promise<unknown> | undefined;
+      maybePromise?.catch?.(() => {});
+      return null;
+    } catch {
+      return SHORTCUT_HINTS.chromium;
+    }
   }
-  return false;
+  return SHORTCUT_HINTS.chromium;
 }
 
 const PanelShortcutsList: React.FC = () => (
@@ -41,8 +54,8 @@ const PanelShortcutsList: React.FC = () => (
 );
 
 export const ShortcutsSection: React.FC = () => {
-  const [safariHint, setSafariHint] = useState(false);
-  const handleConfigure = () => { if (!openBrowserShortcuts()) setSafariHint(true); };
+  const [hint, setHint] = useState<string | null>(null);
+  const handleConfigure = () => { setHint(openBrowserShortcuts()); };
 
   return (
     <Section id="shortcuts" title="Keyboard Shortcuts" subtitle="Quick access keyboard triggers." defaultOpen={false}>
@@ -53,9 +66,9 @@ export const ShortcutsSection: React.FC = () => {
             <p className="text-[10px] text-muted-foreground font-mono mt-0.5 leading-normal">
               Press <kbd className={KBD_CLASS}>Alt + V</kbd> (Mac: <kbd className={KBD_CLASS}>Option + V</kbd>).
             </p>
-            {safariHint && (
+            {hint && (
               <p className="text-[10px] text-primary font-mono mt-1">
-                In Safari, customize extension permissions under Safari → Settings → Extensions.
+                {hint}
               </p>
             )}
           </div>

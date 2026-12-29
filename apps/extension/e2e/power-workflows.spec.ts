@@ -69,6 +69,7 @@ test.afterAll(async () => {
 
 test('keyboard shortcuts, bulk source toggle, in-doc find, ask-about-source, and save-note workflow', async () => {
   const page = await context.newPage();
+  await page.setViewportSize({ width: 400, height: 720 });
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await expect(page.getByText('Default Session').first()).toBeVisible({ timeout: 10000 });
 
@@ -81,7 +82,7 @@ test('keyboard shortcuts, bulk source toggle, in-doc find, ask-about-source, and
     files: [
       {
         name: 'electrolytes.md',
-        content: '# Solid Electrolytes\n\nSulfide argyrodite hits 12.4 mS/cm.\n\nSecond sulfide paragraph for find.',
+        content: '# Solid Electrolytes\n\n> Sulfide argyrodite hits 12.4 mS/cm.\n\nSecond sulfide paragraph for find.',
       },
       {
         name: 'anodes.md',
@@ -110,14 +111,21 @@ test('keyboard shortcuts, bulk source toggle, in-doc find, ask-about-source, and
   await page.keyboard.press(`${MOD}+2`);
   await expect(page.getByPlaceholder(/Search sources/i)).toBeVisible({ timeout: 8000 });
 
-  // 2. Bulk source toggle: 2/2 -> Mute all -> 0/2 -> Enable all -> 2/2
+  // 2. Bulk source toggle: 2/2 -> Mute all -> 0/2 -> Enable all -> 2/2, plus partial 1/2 offers both buttons
   await expect(page.getByText('2/2 active in chat')).toBeVisible({ timeout: 8000 });
   await page.getByRole('button', { name: 'Mute all' }).click();
   await expect(page.getByText('0/2 active in chat')).toBeVisible({ timeout: 5000 });
   await page.getByRole('button', { name: 'Enable all' }).click();
   await expect(page.getByText('2/2 active in chat')).toBeVisible({ timeout: 5000 });
+  await page.getByRole('switch').first().click();
+  await expect(page.getByText('1/2 active in chat')).toBeVisible({ timeout: 5000 });
+  await expect(page.getByRole('button', { name: 'Enable all' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Mute all' })).toBeVisible();
+  await page.getByRole('button', { name: 'Enable all' }).click();
+  await expect(page.getByText('2/2 active in chat')).toBeVisible({ timeout: 5000 });
 
-  // 3. Document Reader: In-document Find (Mod+F), match highlights, Escape closes find, then Ask about source
+  // 3. Document Reader: In-document Find (Mod+F) deduplicates blockquote>p (1/2, not 1/3),
+  //    Escape closes Find even when focus is on Next button without leaving DocumentView
   await page.getByText(/electrolytes/i).first().click();
   await expect(page.getByRole('button', { name: 'Find in document' })).toBeVisible({ timeout: 8000 });
 
@@ -125,13 +133,16 @@ test('keyboard shortcuts, bulk source toggle, in-doc find, ask-about-source, and
   const findInput = page.getByRole('textbox', { name: 'Find in document' });
   await expect(findInput).toBeVisible();
   await findInput.fill('sulfide');
+  await expect(page.locator('.vesper-find-match')).toHaveCount(2);
   await expect(page.locator('.vesper-find-active')).toHaveCount(1);
   await expect(page.getByText('1/2', { exact: true })).toBeVisible();
 
-  await page.keyboard.press('Enter');
+  // Click Next match button (moves focus out of input), then press Escape -> closes Find bar, stays in doc!
+  await page.getByRole('button', { name: 'Next match' }).click();
   await expect(page.getByText('2/2', { exact: true })).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(findInput).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Ask Vesper about this source' })).toBeVisible();
 
   // Click Ask Vesper about this source -> jumps to Chat with pre-filled prompt
   await page.getByRole('button', { name: 'Ask Vesper about this source' }).click();
@@ -144,6 +155,9 @@ test('keyboard shortcuts, bulk source toggle, in-doc find, ask-about-source, and
   await chatInput.press('Enter');
   await expect(page.getByText(/Sulfide Key Finding/i)).toBeVisible({ timeout: 15000 });
   await expect(page.getByRole('button', { name: 'Export conversation as Markdown' })).toBeVisible();
+  // Verify zero horizontal overflow at 400px sidepanel width
+  const overflowPx = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(overflowPx).toBeLessThanOrEqual(0);
 
   const saveNoteBtn = page.getByRole('button', { name: 'Save answer as workspace note' }).last();
   await expect(saveNoteBtn).toBeVisible();

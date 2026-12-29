@@ -68,7 +68,7 @@ function isPlainModChord(e: KeyboardEvent): boolean {
 function shouldCloseSubviewOnEscape(e: KeyboardEvent, view: View): boolean {
   if (e.key !== 'Escape') return false;
   if (view !== 'document' && view !== 'flashcards') return false;
-  return !isEditableElement(document.activeElement) && !hasOpenModalDialog();
+  return !isEditableElement(document.activeElement);
 }
 
 /** Register keyboard-first navigation shortcuts inside the Vesper side panel. */
@@ -78,7 +78,7 @@ export function useSidepanelHotkeys(args: UseSidepanelHotkeysArgs): void {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isImeComposing(e) || e.defaultPrevented) return;
+      if (isImeComposing(e) || e.defaultPrevented || hasOpenModalDialog()) return;
       const { view, setView, onCloseSubview } = ref.current;
       if (isPlainModChord(e) && handleModChord(e, setView)) return;
       if (shouldCloseSubviewOnEscape(e, view)) {

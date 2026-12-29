@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { ArrowUp, Image as ImageIcon, Loader2, Sparkles, Square, XCircle } from 'lucide-react';
 import { Button } from '../../../components/ui/button';
 import { paletteEntries, SlashCommand } from '../../../lib/commands';
+import { extractPastedImage } from '../../../lib/file-picker-fallback';
 import { isImeComposing } from '../../../lib/ime';
 import { continueList } from '../../../lib/list-continue';
 import { ModelSelect } from '../ModelSelect';
@@ -143,7 +144,7 @@ const ComposerContextMeta: React.FC<{
   onExportChat,
   onClearChat,
 }) => (
-  <div className="flex items-center gap-1 min-w-0 shrink-0">
+  <div className="flex items-center justify-end gap-1 min-w-0 flex-1">
     {pageContextTitle && onTogglePageContext && (
       <PageContextToggle
         title={pageContextTitle}
@@ -175,7 +176,7 @@ const ComposerTopStrip: React.FC<{
   if (!p.onSourceModeChange && !showMeta) return null;
 
   return (
-    <div className="flex items-center justify-between gap-1.5 px-2.5 pt-2 pb-1.5 border-b border-border/50">
+    <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 px-2.5 pt-2 pb-1.5 border-b border-border/50">
       {p.onSourceModeChange ? (
         <SourceModeRadios sourceMode={p.sourceMode} onSourceModeChange={p.onSourceModeChange} />
       ) : (
@@ -461,18 +462,6 @@ function useComposerInputState(
   return {
     paletteMatches, safePaletteIdx, setPaletteIdx, handleSelectPalette, handleInputChange, handleKeyDown,
   };
-}
-
-function extractPastedImage(clipboardData: DataTransfer | null | undefined): File | null {
-  const items = clipboardData?.items;
-  if (!items) return null;
-  for (let i = 0; i < items.length; i++) {
-    if (items[i].type.startsWith('image/')) {
-      const file = items[i].getAsFile();
-      if (file) return file;
-    }
-  }
-  return null;
 }
 
 /** Floating Linear / Arc precision composer with top mode strip, clean textarea, and bottom action bar. */

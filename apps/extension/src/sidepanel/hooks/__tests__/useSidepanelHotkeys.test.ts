@@ -94,4 +94,25 @@ describe('useSidepanelHotkeys', () => {
     });
     expect(onCloseSubview).toHaveBeenCalledTimes(1);
   });
+
+  it('blocks Cmd/Ctrl+1/2/3 and Cmd/Ctrl+K while a modal dialog is open', () => {
+    const setView = vi.fn();
+    const onCloseSubview = vi.fn();
+    mountHarness('chat', { setView, onCloseSubview });
+
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    document.body.appendChild(dialog);
+
+    try {
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', metaKey: true, cancelable: true }));
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }));
+      });
+      expect(setView).not.toHaveBeenCalled();
+    } finally {
+      dialog.remove();
+    }
+  });
 });

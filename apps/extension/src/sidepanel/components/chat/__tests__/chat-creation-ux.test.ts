@@ -10,10 +10,14 @@ vi.mock('../../../../components/ui/button', () => ({
   Button: ({ children, ...rest }: React.ButtonHTMLAttributes<HTMLButtonElement>) =>
     React.createElement('button', rest, children),
 }));
+vi.mock('../ErrorRecovery', () => ({
+  ErrorRecovery: () => null,
+}));
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
 import { ChatComposer } from '../ChatComposer';
+import { ChatView } from '../../ChatView';
 import { SaveNoteButton } from '../MessageActionButtons';
 
 describe('Slice 2 chat creation UX (paste image, capture-from-chat, export chat, save note)', () => {
@@ -125,5 +129,53 @@ describe('Slice 2 chat creation UX (paste image, capture-from-chat, export chat,
     await act(async () => { btn.click(); });
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(btn.textContent).toContain('Saved');
+  });
+
+  it('ChatView ignores non-file text drags and clears file drop overlay on window dragend', () => {
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    const onDropFiles = vi.fn();
+    act(() => {
+      root.render(
+        React.createElement(ChatView, {
+          messages: [],
+          input: '',
+          setInput: vi.fn(),
+          send: vi.fn(),
+          clearChat: vi.fn(),
+          cancelTask: vi.fn(),
+          activeChatId: 'c1',
+          activeProjectId: 'p1',
+          generating: {},
+          researching: {},
+          researchLogs: {},
+          documents: [],
+          resolveCitations: vi.fn(async () => []),
+          isActive: true,
+          onDropFiles,
+        }),
+      );
+    });
+
+    const container = host.firstElementChild as HTMLDivElement;
+
+    // Non-file text drop must NOT preventDefault
+    const textDrop = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(textDrop, 'dataTransfer', {
+      value: { types: ['text/plain'], files: [] },
+    });
+    act(() => { container.dispatchEvent(textDrop); });
+    expect(textDrop.defaultPrevented).toBe(false);
+    expect(onDropFiles).not.toHaveBeenCalled();
+
+    // File dragenter shows overlay, window dragend resets it so it can never get stuck
+    const fileEnter = new Event('dragenter', { bubbles: true, cancelable: true });
+    Object.defineProperty(fileEnter, 'dataTransfer', {
+      value: { types: ['Files'], files: [] },
+    });
+    act(() => { container.dispatchEvent(fileEnter); });
+    expect(host.textContent).toContain('Drop to add to Vesper');
+
+    act(() => { window.dispatchEvent(new Event('dragend')); });
+    expect(host.textContent).not.toContain('Drop to add to Vesper');
   });
 });

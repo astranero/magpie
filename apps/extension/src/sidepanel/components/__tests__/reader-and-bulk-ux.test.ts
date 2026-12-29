@@ -16,6 +16,7 @@ vi.mock('../../../components/ui/button', () => ({
 
 import { DocumentView } from '../DocumentView';
 import { LoreView } from '../LoreView';
+import { openBrowserShortcuts, ShortcutsSection } from '../settings/AppInfoSections';
 
 function makeDoc(id: string, title: string, content: string, enabled = true): LocalDocument {
   return {
@@ -183,5 +184,133 @@ describe('Slice 3 reader find bar, reader actions, and bulk source toggle', () =
     expect(enableBtn).toBeDefined();
     act(() => { enableBtn.click(); });
     expect(toggleAllDocs).toHaveBeenCalledWith(['d1', 'd2'], true);
+
+    // Partial state (1/2 active) offers BOTH Enable all and Mute all; search filter labels as matching active
+    act(() => {
+      root.render(
+        React.createElement(LoreView, {
+          documents: [
+            makeDoc('d1', 'First Paper', '# First', true),
+            makeDoc('d2', 'Second Paper', '# Second', false),
+          ],
+          globalDocuments: docs,
+          authed: false,
+          syncing: false,
+          toggleDoc: vi.fn(),
+          toggleAllDocs,
+          downloadDoc: vi.fn(),
+          deleteDoc: vi.fn(),
+          linkDocument: vi.fn(),
+          unlinkDocument: vi.fn(),
+          syncToDrive: vi.fn(),
+          importFromDrive: vi.fn(),
+          importing: false,
+          importMarkdownFiles: vi.fn(),
+          importMarkdownFolder: vi.fn(),
+          importPdfFiles: vi.fn(),
+          timeAgo: () => 'now',
+          onDocumentClick: vi.fn(),
+          searchQuery: 'Paper',
+          setSearchQuery: vi.fn(),
+        }),
+      );
+    });
+    expect(host.textContent).toContain('1/2 matching active');
+    const btns = Array.from(host.querySelectorAll('button')).map((b) => b.textContent?.trim());
+    expect(btns).toContain('Enable all');
+    expect(btns).toContain('Mute all');
+  });
+
+  it('deduplicates nested blockquote/list blocks in DocumentFindBar, closes Find on Esc from anywhere, and re-focuses on repeat Cmd+F', () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+    const doc = makeDoc(
+      'doc-nested',
+      'Nested Doc',
+      '> Quoted argyrodite finding.\n\n- Loose argyrodite item\n\n- Second loose item\n\n- Argyrodite parent\n  - Argyrodite child',
+    );
+    const parentEscSpy = vi.fn();
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) parentEscSpy();
+    });
+
+    act(() => {
+      root.render(
+        React.createElement(DocumentView, {
+          document: doc,
+          onBack: vi.fn(),
+          timeAgo: () => 'now',
+        }),
+      );
+    });
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true, cancelable: true }));
+    });
+    const findInput = host.querySelector('input[aria-label="Find in document"]') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(findInput, 'argyrodite');
+      findInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Blockquote>p (1) + loose li>p (1) + nested parent li (1) + child li (1) = 4 (NOT 6!)
+    expect(host.querySelectorAll('.vesper-find-match').length).toBe(4);
+    expect(host.textContent).toContain('1/4');
+
+    // Click Next button so focus leaves the input, then press Cmd+F -> must re-focus input
+    const nextBtn = host.querySelector('button[aria-label="Next match"]') as HTMLButtonElement;
+    nextBtn.focus();
+    expect(document.activeElement).toBe(nextBtn);
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(findInput);
+
+    // Move focus back to Next button and press Escape -> closes Find bar WITHOUT bubbling to parent hotkeys
+    nextBtn.focus();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    });
+    expect(host.querySelector('input[aria-label="Find in document"]')).toBeNull();
+    expect(parentEscSpy).not.toHaveBeenCalled();
+    rafSpy.mockRestore();
+  });
+
+  it('openBrowserShortcuts shows inline Firefox about:addons guidance without illegal tabs.create', () => {
+    const origChrome = (globalThis as Record<string, unknown>).chrome;
+    const origBrowser = (globalThis as Record<string, unknown>).browser;
+    const createTab = vi.fn();
+
+    try {
+      // Firefox target
+      (globalThis as Record<string, unknown>).chrome = { tabs: { create: createTab } };
+      (globalThis as Record<string, unknown>).browser = { sidebarAction: { open: vi.fn() } };
+      const ffHint = openBrowserShortcuts();
+      expect(ffHint).toContain('about:addons');
+      expect(createTab).not.toHaveBeenCalled();
+
+      // Safari target
+      delete (globalThis as Record<string, unknown>).browser;
+      (globalThis as Record<string, unknown>).chrome = { tabs: { create: createTab } };
+      const safariHint = openBrowserShortcuts();
+      expect(safariHint).toContain('Safari');
+      expect(createTab).not.toHaveBeenCalled();
+
+      // Chromium target
+      (globalThis as Record<string, unknown>).chrome = {
+        sidePanel: { open: vi.fn() },
+        tabs: { create: createTab },
+      };
+      expect(openBrowserShortcuts()).toBeNull();
+      expect(createTab).toHaveBeenCalledWith({ url: 'chrome://extensions/shortcuts' });
+      expect(ShortcutsSection).toBeDefined();
+    } finally {
+      (globalThis as Record<string, unknown>).chrome = origChrome;
+      (globalThis as Record<string, unknown>).browser = origBrowser;
+    }
   });
 });

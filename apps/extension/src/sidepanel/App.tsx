@@ -124,6 +124,10 @@ function DocumentPanel({ ctrl }: { ctrl: SidepanelController }) {
           }}
           onDownloadDoc={ctrl.workspace.downloadDoc}
           onAskAboutDocument={(doc) => {
+            const inWorkspace = ctrl.workspace.documents.find((d) => d.id === doc.id);
+            if (inWorkspace && inWorkspace.enabled === false) {
+              void ctrl.workspace.toggleDoc(doc.id, true);
+            }
             ctrl.workspace.setActiveDocumentId(null);
             ctrl.workspace.setHighlightAnchorId(null);
             ctrl.panel.setView('chat');

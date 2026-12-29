@@ -255,25 +255,36 @@ export const ResearchSourcesGroup: React.FC<{
   </details>
 );
 
+const BULK_BTN_CLS =
+  'font-medium text-muted-foreground hover:text-primary transition-colors rounded px-1.5 py-0.5 hover:bg-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
 export const LoreBulkToggleBar: React.FC<{
   activeCount: number;
   totalCount: number;
+  filtered?: boolean;
   onToggleAll: (enabled: boolean) => void;
-}> = ({ activeCount, totalCount, onToggleAll }) => {
+}> = ({ activeCount, totalCount, filtered, onToggleAll }) => {
   if (totalCount < 2) return null;
-  const allMuted = activeCount === 0;
+  const showEnable = activeCount < totalCount;
+  const showMute = activeCount > 0;
+  const suffix = filtered ? 'matching active' : 'active in chat';
   return (
     <div className="flex items-center justify-between px-3 py-1.5 border-b border-border/50 text-[10.5px] shrink-0">
       <span className="font-mono tabular-nums text-muted-foreground">
-        {activeCount}/{totalCount} active in chat
+        {activeCount}/{totalCount} {suffix}
       </span>
-      <button
-        type="button"
-        onClick={() => onToggleAll(allMuted)}
-        className="font-medium text-muted-foreground hover:text-primary transition-colors rounded px-1.5 py-0.5 hover:bg-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        {allMuted ? 'Enable all' : 'Mute all'}
-      </button>
+      <div className="flex items-center gap-1">
+        {showEnable && (
+          <button type="button" onClick={() => onToggleAll(true)} className={BULK_BTN_CLS}>
+            Enable all
+          </button>
+        )}
+        {showMute && (
+          <button type="button" onClick={() => onToggleAll(false)} className={BULK_BTN_CLS}>
+            Mute all
+          </button>
+        )}
+      </div>
     </div>
   );
 };

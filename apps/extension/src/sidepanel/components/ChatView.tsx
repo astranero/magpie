@@ -185,13 +185,41 @@ function eventCarriesFiles(e: React.DragEvent): boolean {
   return Array.from(e.dataTransfer?.types || []).includes('Files');
 }
 
-function useFileDropHandlers(onDropFiles?: (files: File[]) => void) {
-  const [dragging, setDragging] = useState(false);
-  const depthRef = useRef(0);
+function useWindowDragReset(active: boolean, onReset: () => void): void {
+  useEffect(() => {
+    if (!active) return undefined;
+    window.addEventListener('dragend', onReset);
+    window.addEventListener('blur', onReset);
+    return () => {
+      window.removeEventListener('dragend', onReset);
+      window.removeEventListener('blur', onReset);
+    };
+  }, [active, onReset]);
+}
 
-  if (!onDropFiles) return { dragging: false, handlers: {} };
+function handleFileDragLeave(
+  e: React.DragEvent,
+  depthRef: React.MutableRefObject<number>,
+  setDragging: (v: boolean) => void,
+): void {
+  if (!eventCarriesFiles(e) && depthRef.current === 0) return;
+  e.preventDefault();
+  const next = e.relatedTarget as Node | null;
+  if (!next || !e.currentTarget.contains(next)) {
+    depthRef.current = 0;
+    setDragging(false);
+    return;
+  }
+  depthRef.current = Math.max(0, depthRef.current - 1);
+  if (depthRef.current === 0) setDragging(false);
+}
 
-  const handlers = {
+function buildFileDropHandlers(
+  onDropFiles: (files: File[]) => void,
+  depthRef: React.MutableRefObject<number>,
+  setDragging: (v: boolean) => void,
+) {
+  return {
     onDragEnter: (e: React.DragEvent) => {
       if (!eventCarriesFiles(e)) return;
       e.preventDefault();
@@ -203,12 +231,9 @@ function useFileDropHandlers(onDropFiles?: (files: File[]) => void) {
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
     },
-    onDragLeave: (e: React.DragEvent) => {
-      e.preventDefault();
-      depthRef.current = Math.max(0, depthRef.current - 1);
-      if (depthRef.current === 0) setDragging(false);
-    },
+    onDragLeave: (e: React.DragEvent) => handleFileDragLeave(e, depthRef, setDragging),
     onDrop: (e: React.DragEvent) => {
+      if (!eventCarriesFiles(e)) return;
       e.preventDefault();
       depthRef.current = 0;
       setDragging(false);
@@ -216,7 +241,18 @@ function useFileDropHandlers(onDropFiles?: (files: File[]) => void) {
       if (files.length > 0) onDropFiles(files);
     },
   };
-  return { dragging, handlers };
+}
+
+function useFileDropHandlers(onDropFiles?: (files: File[]) => void, isActive = true) {
+  const [dragging, setDragging] = useState(false);
+  const depthRef = useRef(0);
+  const reset = React.useCallback(() => { depthRef.current = 0; setDragging(false); }, []);
+
+  useEffect(() => { if (!isActive) reset(); }, [isActive, reset]);
+  useWindowDragReset(dragging, reset);
+
+  if (!onDropFiles) return { dragging: false, handlers: {} };
+  return { dragging, handlers: buildFileDropHandlers(onDropFiles, depthRef, setDragging) };
 }
 
 const ChatDropOverlay: React.FC = () => (
@@ -242,7 +278,7 @@ export const ChatView: React.FC<ChatViewProps> = (props) => {
   const messagesRef = useRef(props.messages);
   messagesRef.current = props.messages;
   const handleExportChat = React.useCallback(() => onExportChat?.(messagesRef.current), [onExportChat]);
-  const fileDrop = useFileDropHandlers(props.onDropFiles);
+  const fileDrop = useFileDropHandlers(props.onDropFiles, isActive);
 
   useEffect(() => {
     if (!isActive || !onRefreshModels || lastRefreshedFnRef.current === onRefreshModels) return;
