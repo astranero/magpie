@@ -30,7 +30,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     const label = this.props.label || 'unknown';
-    console.error(`[ErrorBoundary:${label}]`, error, info.componentStack);
+    console.error('[ErrorBoundary:%s]', label, error, info.componentStack);
     // React SWALLOWS render errors — they never reach window.onerror, so
     // installCrashHandlers() never sees them and a "random" panel crash left no
     // evidence unless devtools happened to be open. Persist a breadcrumb so the

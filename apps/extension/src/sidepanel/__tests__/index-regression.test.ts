@@ -84,8 +84,11 @@ function contrastRatio(a: [number, number, number], b: [number, number, number])
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
+const HSL_TOKEN_RE = /:\s*([\d.]+)\s+([\d.]+)%\s+([\d.]+)%/;
+
 function parseHslVar(block: string, varName: string): [number, number, number] {
-  const m = block.match(new RegExp(`${varName}:\\s*([\\d.]+)\\s+([\\d.]+)%\\s+([\\d.]+)%`));
+  const line = block.split('\n').find((l) => l.trim().startsWith(`${varName}:`));
+  const m = line ? HSL_TOKEN_RE.exec(line) : null;
   expect(m, `Expected ${varName} HSL token in .ghibli`).not.toBeNull();
   return hslToRgb(Number(m![1]), Number(m![2]), Number(m![3]));
 }

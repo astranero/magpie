@@ -94,7 +94,7 @@ async function tryFetchSearchUrls(
     return extractSearchUrls(await fetchText(url, timeoutMs, signal));
   } catch (e) {
     if (signal?.aborted) throw e;
-    if (logMsg) console.warn(logMsg, e);
+    if (logMsg) console.warn('%s', logMsg, e);
     return new Set<string>();
   }
 }

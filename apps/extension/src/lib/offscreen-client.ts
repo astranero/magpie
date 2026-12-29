@@ -141,7 +141,7 @@ async function sendToOffscreenUnqueued<T>(message: Record<string, unknown>, time
     return res;
   } catch (err: any) {
     offscreenFailureCount++;
-    console.warn(`[OffscreenClient] Send failed (${offscreenFailureCount}/${OFFSCREEN_MAX_FAILURES}):`, err?.message || err);
+    console.warn('[OffscreenClient] Send failed (%d/%d):', offscreenFailureCount, OFFSCREEN_MAX_FAILURES, err?.message || err);
     
     // If too many failures, force recreation — actually CLOSE the wedged doc
     // (ensureOffscreen no-ops while it exists, which is why the old code retried

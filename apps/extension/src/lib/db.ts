@@ -56,7 +56,7 @@ async function embedBatchSlice(
   } catch (e) {
     const timedOut = /timed out/i.test(String((e as any)?.message || e));
     const suffix = timedOut ? ' (embedder stalled — skipping rest)' : '';
-    console.warn(`[embed] batch ${startIndex}-${startIndex + slice.length} failed, chunks stored vector-less${suffix}:`, e);
+    console.warn('[embed] batch %d-%d failed, chunks stored vector-less%s:', startIndex, startIndex + slice.length, suffix, e);
     return { vectors: new Array<null>(slice.length).fill(null), timedOut };
   }
 }

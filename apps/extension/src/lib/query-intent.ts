@@ -238,21 +238,37 @@ export interface RepoRef {
 
 const NON_REPO_GH_OWNERS = new Set(['topics', 'collections', 'features', 'marketplace', 'orgs', 'settings', 'notifications', 'sponsors']);
 
-function parseGitHubRepoUrl(u: string, enterpriseHost?: string): RepoRef | null {
-  const ghHosts = ['github.com'];
-  if (enterpriseHost && enterpriseHost !== 'github.com') ghHosts.push(enterpriseHost);
-  const hostAlternation = ghHosts.map(h => h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-  const ghPattern = `^https?://(?:www\\.)?(${hostAlternation})/([\\w.-]+)/([\\w.-]+?)(?:\\.git)?(?:/(?:tree|blob)/([^/?#]+))?(?:[/?#]|$)`;
+const REPO_SEGMENT_RE = /^[\w.-]+$/;
 
-  const m = u.match(new RegExp(ghPattern));
-  if (!m) return null;
-  const [, host, owner, repo, branch] = m;
+function parseGitHubRepoUrl(u: string, enterpriseHost?: string): RepoRef | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(u);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  const host = parsed.host.replace(/^www\./, '');
+  const allowedHosts = enterpriseHost && enterpriseHost !== 'github.com'
+    ? ['github.com', enterpriseHost]
+    : ['github.com'];
+  if (!allowedHosts.includes(host)) return null;
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length < 2) return null;
+  const owner = segments[0];
+  const rawRepo = segments[1].replace(/\.git$/, '');
+  if (!REPO_SEGMENT_RE.test(owner) || !REPO_SEGMENT_RE.test(rawRepo)) return null;
   if (NON_REPO_GH_OWNERS.has(owner)) return null;
+
+  const branch = (segments[2] === 'tree' || segments[2] === 'blob') && segments[3]
+    ? segments[3]
+    : undefined;
   return {
     provider: 'github',
-    label: `${owner}/${repo}`,
+    label: `${owner}/${rawRepo}`,
     owner,
-    repo,
+    repo: rawRepo,
     branch,
     ...(host !== 'github.com' ? { enterpriseHost: host } : {}),
   };

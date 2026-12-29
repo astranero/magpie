@@ -157,7 +157,7 @@ export async function searchWithProviders(query: string, maxResults: number, sig
       if (hits.length > 0) return hits;
     } catch (e) {
       if (isAbortError(e, signal)) throw e;
-      console.warn(`${name} search failed for "${query}"`, e);
+      console.warn('%s search failed for "%s"', name, query, e);
     }
   }
   return [];
