@@ -1,5 +1,6 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
 import type { RUNTIME_ACTION } from '../../lib/messages';
+import { isExtensionOriginSender, type RuntimeSenderLike } from '../../lib/sender-guard';
 import type { ChatMessage } from '../types';
 import { msg, uid, type ShowToastFn } from './sidepanelUtils';
 
@@ -31,7 +32,7 @@ export interface UseRuntimeBridgeArgs {
   runtimeAction: typeof RUNTIME_ACTION;
 }
 
-interface RuntimeMessagePayload {
+export interface RuntimeMessagePayload {
   action?: string;
   chatId?: string;
   projectId?: string;
@@ -44,10 +45,10 @@ interface RuntimeMessagePayload {
   cancelled?: boolean;
 }
 
-interface BridgeRuntimeRefs {
+export interface BridgeRuntimeRefs {
   ctxRef: MutableRefObject<UseRuntimeBridgeArgs>;
   logBufferRef: MutableRefObject<Record<string, string[]>>;
-  logFlushTimerRef: MutableRefObject<number | null>;
+  logFlushTimerRef: MutableRefObject<ReturnType<typeof setTimeout> | null>;
   doneGuardRef: MutableRefObject<Record<string, number>>;
 }
 
@@ -143,9 +144,11 @@ function flushPendingResearchLogs(
   setResearchLogs: SetStringsMapFn,
   setResearching: SetBoolMapFn
 ): void {
+  const activeEntries = Object.entries(pending).filter(([, lines]) => lines.length > 0);
+  if (activeEntries.length === 0) return;
   setResearchLogs((prev) => {
     const next = { ...prev };
-    for (const [pid, lines] of Object.entries(pending)) {
+    for (const [pid, lines] of activeEntries) {
       next[pid] = [...(next[pid] || []), ...lines].slice(-300);
     }
     return next;
@@ -153,18 +156,28 @@ function flushPendingResearchLogs(
   setResearching((prev) => {
     let changed = false;
     const next = { ...prev };
-    for (const pid of Object.keys(pending)) {
+    for (const [pid] of activeEntries) {
       if (!next[pid]) { next[pid] = true; changed = true; }
     }
     return changed ? next : prev;
   });
 }
 
+function drainBufferedProjectLogs(refs: BridgeRuntimeRefs, projectId: string): string[] {
+  const buffered = refs.logBufferRef.current[projectId] || [];
+  delete refs.logBufferRef.current[projectId];
+  if (Object.keys(refs.logBufferRef.current).length === 0 && refs.logFlushTimerRef.current !== null) {
+    clearTimeout(refs.logFlushTimerRef.current);
+    refs.logFlushTimerRef.current = null;
+  }
+  return buffered;
+}
+
 function handleResearchLogMsg(m: RuntimeMessagePayload, refs: BridgeRuntimeRefs): void {
   if (!m.projectId || !m.status) return;
   (refs.logBufferRef.current[m.projectId] ||= []).push(m.status);
-  if (refs.logFlushTimerRef.current) return;
-  refs.logFlushTimerRef.current = window.setTimeout(() => {
+  if (refs.logFlushTimerRef.current !== null) return;
+  refs.logFlushTimerRef.current = setTimeout(() => {
     refs.logFlushTimerRef.current = null;
     const pending = refs.logBufferRef.current;
     refs.logBufferRef.current = {};
@@ -194,9 +207,15 @@ function handleResearchDoneMsg(m: RuntimeMessagePayload, refs: BridgeRuntimeRefs
   const ctx = refs.ctxRef.current;
   const projectId = m.projectId;
   if (!projectId) return;
+  const buffered = drainBufferedProjectLogs(refs, projectId);
   ctx.setResearching((prev) => ({ ...prev, [projectId]: false }));
   const now = Date.now();
-  if (now - (refs.doneGuardRef.current[projectId] || 0) < 4000) return;
+  if (now - (refs.doneGuardRef.current[projectId] || 0) < 4000) {
+    if (buffered.length > 0) {
+      ctx.setResearchLogs((prev) => ({ ...prev, [projectId]: [...(prev[projectId] || []), ...buffered].slice(-300) }));
+    }
+    return;
+  }
   refs.doneGuardRef.current[projectId] = now;
 
   if (m.chatId && (m.error || m.cancelled)) {
@@ -206,14 +225,17 @@ function handleResearchDoneMsg(m: RuntimeMessagePayload, refs: BridgeRuntimeRefs
   void ctx.loadDocuments(projectId);
 
   const outcome = formatResearchDoneOutcome(m);
-  ctx.setResearchLogs((prev) => ({ ...prev, [projectId]: [...(prev[projectId] || []), outcome.logLine] }));
+  ctx.setResearchLogs((prev) => ({
+    ...prev,
+    [projectId]: [...(prev[projectId] || []), ...buffered, outcome.logLine].slice(-300),
+  }));
   ctx.showToast(outcome.toastType, outcome.toastText);
   ctx.drainQueueRef.current(projectId);
 }
 
-type RuntimeActionHandler = (m: RuntimeMessagePayload, refs: BridgeRuntimeRefs) => void;
+export type RuntimeActionHandler = (m: RuntimeMessagePayload, refs: BridgeRuntimeRefs) => void;
 
-function buildRuntimeActionMap(actions: typeof RUNTIME_ACTION): Map<string, RuntimeActionHandler> {
+export function buildRuntimeActionMap(actions: typeof RUNTIME_ACTION): Map<string, RuntimeActionHandler> {
   return new Map<string, RuntimeActionHandler>([
     [actions.CHAT_STATE, handleChatStateMsg],
     [actions.CHAT_DELTA, handleChatDeltaMsg],
@@ -225,6 +247,21 @@ function buildRuntimeActionMap(actions: typeof RUNTIME_ACTION): Map<string, Runt
     [actions.DEEP_RESEARCH_LOG, handleResearchLogMsg],
     [actions.DEEP_RESEARCH_DONE, handleResearchDoneMsg],
   ]);
+}
+
+export function dispatchRuntimeBridgeMessage(
+  m: RuntimeMessagePayload | undefined,
+  sender: RuntimeSenderLike | undefined,
+  extensionId: string,
+  actionMap: Map<string, RuntimeActionHandler>,
+  refs: BridgeRuntimeRefs
+): boolean {
+  if (!isExtensionOriginSender(sender, extensionId)) return false;
+  if (!m?.action) return false;
+  const handler = actionMap.get(m.action);
+  if (!handler) return false;
+  handler(m, refs);
+  return true;
 }
 
 function connectSidepanelLifecyclePort(): () => void {
@@ -246,25 +283,38 @@ function connectSidepanelLifecyclePort(): () => void {
 
 const RESEARCH_STALE_GRACE_MS = 90_000;
 
-function clearStaleResearchFlags(
-  prev: Record<string, boolean>,
+export function findStaleResearchProjects(
+  researching: Record<string, boolean>,
   liveProject: string | null,
   startedAtMap: Record<string, number>,
-  onDied: () => void
+  now = Date.now()
+): string[] {
+  const stale: string[] = [];
+  for (const pid of Object.keys(researching)) {
+    if (!researching[pid] || pid === liveProject) continue;
+    if (now - (startedAtMap[pid] ?? 0) < RESEARCH_STALE_GRACE_MS) continue;
+    stale.push(pid);
+  }
+  return stale;
+}
+
+function clearResearchProjects(
+  prev: Record<string, boolean>,
+  staleIds: string[]
 ): Record<string, boolean> {
+  if (staleIds.length === 0) return prev;
   let changed = false;
   const next = { ...prev };
-  for (const pid of Object.keys(next)) {
-    if (!next[pid] || pid === liveProject) continue;
-    if (Date.now() - (startedAtMap[pid] ?? 0) < RESEARCH_STALE_GRACE_MS) continue;
-    next[pid] = false;
-    changed = true;
-    onDied();
+  for (const pid of staleIds) {
+    if (next[pid]) {
+      next[pid] = false;
+      changed = true;
+    }
   }
   return changed ? next : prev;
 }
 
-function markOrphanedStartedPlansFailed(prev: Record<string, ChatMessage[]>): Record<string, ChatMessage[]> {
+export function markOrphanedStartedPlansFailed(prev: Record<string, ChatMessage[]>): Record<string, ChatMessage[]> {
   let changed = false;
   const next = { ...prev };
   const errText = 'Research was interrupted — the worker crashed or the run was lost.';
@@ -279,24 +329,31 @@ function markOrphanedStartedPlansFailed(prev: Record<string, ChatMessage[]>): Re
   return changed ? next : prev;
 }
 
-function pollResearchHealth(ctx: UseRuntimeBridgeArgs): void {
-  msg('GET_RESEARCH_STATUS')
-    .then((res) => {
-      if (!res?.success) return;
-      const job = res.job as { projectId?: string } | undefined;
-      const liveProject = res.running ? (job?.projectId ?? null) : null;
-      let died = false;
-      ctx.setResearching((prev) => clearStaleResearchFlags(prev, liveProject, ctx.researchStartedAtRef.current, () => { died = true; }));
-      if (died) ctx.setMessages(markOrphanedStartedPlansFailed);
-    })
-    .catch(() => {});
+export async function pollResearchHealth(
+  getCtx: () => UseRuntimeBridgeArgs,
+  nowFn: () => number = Date.now
+): Promise<boolean> {
+  try {
+    const res = await msg('GET_RESEARCH_STATUS');
+    if (!res?.success) return false;
+    const ctx = getCtx();
+    const job = res.job as { projectId?: string } | undefined;
+    const liveProject = res.running ? (job?.projectId ?? null) : null;
+    const staleIds = findStaleResearchProjects(ctx.researching, liveProject, ctx.researchStartedAtRef.current, nowFn());
+    if (staleIds.length === 0) return false;
+    ctx.setResearching((prev) => clearResearchProjects(prev, staleIds));
+    ctx.setMessages(markOrphanedStartedPlansFailed);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function useRuntimeBridge(args: UseRuntimeBridgeArgs): void {
   const ctxRef = useRef(args);
   ctxRef.current = args;
   const logBufferRef = useRef<Record<string, string[]>>({});
-  const logFlushTimerRef = useRef<number | null>(null);
+  const logFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const doneGuardRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
@@ -306,12 +363,16 @@ export function useRuntimeBridge(args: UseRuntimeBridgeArgs): void {
 
     const actionMap = buildRuntimeActionMap(ctxRef.current.runtimeAction);
     const refs: BridgeRuntimeRefs = { ctxRef, logBufferRef, logFlushTimerRef, doneGuardRef };
-    const listener = (m: RuntimeMessagePayload) => {
-      if (m.action) actionMap.get(m.action)?.(m, refs);
+    const listener = (m: RuntimeMessagePayload, sender: chrome.runtime.MessageSender) => {
+      dispatchRuntimeBridgeMessage(m, sender, chrome.runtime?.id || '', actionMap, refs);
     };
     chrome.runtime.onMessage.addListener(listener);
     return () => {
       chrome.runtime.onMessage.removeListener(listener);
+      if (logFlushTimerRef.current !== null) {
+        clearTimeout(logFlushTimerRef.current);
+        logFlushTimerRef.current = null;
+      }
       disconnectLifecycle();
     };
   }, []);
@@ -319,7 +380,7 @@ export function useRuntimeBridge(args: UseRuntimeBridgeArgs): void {
   const anyResearching = Object.values(args.researching).some(Boolean);
   useEffect(() => {
     if (!anyResearching) return undefined;
-    const interval = window.setInterval(() => pollResearchHealth(ctxRef.current), 5000);
-    return () => window.clearInterval(interval);
+    const interval = setInterval(() => { void pollResearchHealth(() => ctxRef.current); }, 5000);
+    return () => clearInterval(interval);
   }, [anyResearching]);
 }

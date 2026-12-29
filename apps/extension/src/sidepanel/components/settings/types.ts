@@ -39,6 +39,7 @@ export interface SettingsViewProps {
   setSyncResearchSources: (val: boolean) => void;
   forceResync: () => void;
   reconcileFromDrive: () => void;
+  driveBusy?: boolean;
   routeChatThroughCli: string;
   setRouteChatThroughCli: (val: string) => void;
   cliCommandTemplate: string;

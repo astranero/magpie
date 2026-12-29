@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { get, set } from 'idb-keyval';
+import { isExtensionOriginSender, type RuntimeSenderLike } from '../../lib/sender-guard';
 import type { LinkPreviewState } from '../components/LinkPreview';
 import type { TabInfo, View } from '../types';
 import { msg, type ActiveDeckState, type ShowToastFn, type ToastState } from './sidepanelUtils';
@@ -46,15 +47,29 @@ function attachTabRefreshListeners(refreshTabInfo: () => void): (() => void) | u
   };
 }
 
-function openUrlInActiveTab(url: string): void {
+export function isHttpUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function openUrlInActiveTab(url: string): void {
+  if (!isHttpUrl(url)) return;
+  const safeUrl = url.trim();
   if (typeof chrome !== 'undefined' && chrome.tabs?.query) {
     chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
       const t = tabs?.[0];
-      if (t?.id != null) chrome.tabs.update(t.id, { url });
-      else window.open(url, '_blank');
+      if (t?.id != null) chrome.tabs.update(t.id, { url: safeUrl });
+      else window.open(safeUrl, '_blank', 'noopener,noreferrer');
     });
   } else {
-    window.open(url, '_blank');
+    window.open(safeUrl, '_blank', 'noopener,noreferrer');
   }
 }
 
@@ -131,11 +146,22 @@ function useViewPersistence() {
   return { view, setView };
 }
 
+export function shouldCloseSidepanelForMessage(
+  message: { action?: string } | undefined,
+  sender: RuntimeSenderLike | undefined,
+  extensionId: string
+): boolean {
+  if (!isExtensionOriginSender(sender, extensionId)) return false;
+  return message?.action === 'close_sidepanel';
+}
+
 function useCloseSidepanelListener() {
   useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return undefined;
-    const handleMessage = (message: { action?: string }) => {
-      if (message.action === 'close_sidepanel') window.close();
+    const handleMessage = (message: { action?: string }, sender: chrome.runtime.MessageSender) => {
+      if (shouldCloseSidepanelForMessage(message, sender, chrome.runtime?.id || '')) {
+        window.close();
+      }
     };
     chrome.runtime.onMessage.addListener(handleMessage);
     return () => chrome.runtime.onMessage.removeListener(handleMessage);

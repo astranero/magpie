@@ -146,6 +146,7 @@ export function buildSettingsViewProps(ctrl: SidepanelController) {
     setSyncResearchSources: ctrl.settings.setSyncResearchSourcesPersisted,
     forceResync: ctrl.drive.forceResync,
     reconcileFromDrive: ctrl.drive.reconcileFromDrive,
+    driveBusy: ctrl.drive.syncing || ctrl.importing,
     routeChatThroughCli: ctrl.settings.routeChatThroughCli,
     setRouteChatThroughCli: ctrl.settings.setRouteChatThroughCliPersisted,
     cliCommandTemplate: ctrl.settings.cliCommandTemplate,

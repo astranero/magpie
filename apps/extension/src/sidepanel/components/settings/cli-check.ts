@@ -2,13 +2,27 @@ import { useEffect, useState } from 'react';
 
 const DEFAULT_COMPANION_URL = 'http://localhost:3920/mcp';
 
-async function buildProbeHeaders(): Promise<Record<string, string>> {
-  // Send the shared secret: against a token-protected companion an
-  // unauthenticated probe 401s, availableClis silently empties, and the
-  // user concludes the integration is broken.
-  const { companionToken: probeToken } = await chrome.storage.local.get(['companionToken']);
+export function isLoopbackCompanionUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+export async function buildProbeHeaders(targetUrl: string): Promise<Record<string, string>> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (probeToken) headers['Authorization'] = `Bearer ${probeToken}`;
+  if (!isLoopbackCompanionUrl(targetUrl)) return headers;
+  // Send the shared secret only to loopback companions: against a
+  // token-protected local companion an unauthenticated probe 401s, while
+  // sending it to a non-loopback URL would leak companionToken.
+  const { companionToken: probeToken } = await chrome.storage.local.get(['companionToken']);
+  if (typeof probeToken === 'string' && probeToken) {
+    headers['Authorization'] = `Bearer ${probeToken}`;
+  }
   return headers;
 }
 
@@ -22,8 +36,11 @@ export function parseDetectedClis(detected: Record<string, boolean>): string[] {
 
 export async function checkClis(localMcpCompanionUrl?: string): Promise<string[]> {
   try {
-    const headers = await buildProbeHeaders();
-    const res = await fetch(localMcpCompanionUrl || DEFAULT_COMPANION_URL, {
+    const targetUrl = new URL((localMcpCompanionUrl || '').trim() || DEFAULT_COMPANION_URL);
+    if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') return [];
+    const urlStr = targetUrl.toString();
+    const headers = await buildProbeHeaders(urlStr);
+    const res = await fetch(urlStr, {
       method: 'POST',
       headers,
       body: JSON.stringify({

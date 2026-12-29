@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Cloud, CloudDownload, ExternalLink, Library, BookOpen, FileUp, FolderUp, FileText } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Button } from '../../../components/ui/button';
 import { LocalDocument } from '../../types';
 import { contentHasTag } from '../../../lib/frontmatter';
 import { MagpieEmptyIllustration } from '../BrandMark';
+import { safeHttpUrl } from './documentHighlight';
 
 // Machine-gathered research sources (a deep run captures dozens) collapse into
 // one group so they don't bury the user's own curated docs.
@@ -182,37 +183,40 @@ export const LoreEmptyState: React.FC<{
 const ResearchSourceRow: React.FC<{
   doc: LocalDocument;
   onDocumentClick: (id: string) => void;
-}> = ({ doc, onDocumentClick }) => (
-  <div className="group/row flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent transition-colors">
-    {doc.favicon ? (
-      <img className="w-3.5 h-3.5 object-contain shrink-0" src={doc.favicon} alt="" />
-    ) : (
-      <FileText size={12} className="text-muted-foreground shrink-0" aria-hidden="true" />
-    )}
-    <button
-      type="button"
-      className="flex-1 min-w-0 text-left text-xs truncate hover:underline"
-      onClick={() => onDocumentClick(doc.id)}
-      title={doc.title}
-    >
-      {doc.title}
-    </button>
-    <span className="text-[10px] font-mono text-muted-foreground shrink-0 tabular-nums">
-      {doc.wordCount.toLocaleString()}w
-    </span>
-    {doc.url && (
+}> = ({ doc, onDocumentClick }) => {
+  const safeUrl = safeHttpUrl(doc.url);
+  return (
+    <div className="group/row flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent transition-colors">
+      {doc.favicon ? (
+        <img className="w-3.5 h-3.5 object-contain shrink-0" src={doc.favicon} alt="" />
+      ) : (
+        <FileText size={12} className="text-muted-foreground shrink-0" aria-hidden="true" />
+      )}
       <button
         type="button"
-        className="text-muted-foreground hover:text-foreground shrink-0 opacity-0 group-hover/row:opacity-100 focus:opacity-100 transition-opacity"
-        onClick={() => window.open(doc.url, '_blank')}
-        title="Open original source"
-        aria-label={`Open source for ${doc.title}`}
+        className="flex-1 min-w-0 text-left text-xs truncate hover:underline"
+        onClick={() => onDocumentClick(doc.id)}
+        title={doc.title}
       >
-        <ExternalLink size={12} />
+        {doc.title}
       </button>
-    )}
-  </div>
-);
+      <span className="text-[10px] font-mono text-muted-foreground shrink-0 tabular-nums">
+        {doc.wordCount.toLocaleString()}w
+      </span>
+      {safeUrl && (
+        <button
+          type="button"
+          className="text-muted-foreground hover:text-foreground shrink-0 opacity-0 group-hover/row:opacity-100 focus:opacity-100 transition-opacity"
+          onClick={() => window.open(safeUrl, '_blank', 'noopener,noreferrer')}
+          title="Open original source"
+          aria-label={`Open source for ${doc.title}`}
+        >
+          <ExternalLink size={12} />
+        </button>
+      )}
+    </div>
+  );
+};
 
 export const ResearchSourcesGroup: React.FC<{
   docs: LocalDocument[];

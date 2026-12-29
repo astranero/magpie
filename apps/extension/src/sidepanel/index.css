@@ -1,5 +1,3 @@
-@import "tw-animate-css";
-@import "./shadcn-tailwind.css";
 @import "@fontsource-variable/geist";
 /* Ghibli type — real bundled webfonts so it looks the same on every machine,
    not a system stack that falls back to whatever is installed. Caveat is

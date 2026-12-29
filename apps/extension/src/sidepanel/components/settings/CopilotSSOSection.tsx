@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Button } from '@/components/ui/button';
+import { Button } from '../../../components/ui/button';
 import { ModelSelect, type ModelEntry } from '../ModelSelect';
 import { COPILOT_PENDING_KEY, type CopilotPendingAuth } from '../../../lib/copilot-auth';
 import { extractErrorMessage } from './storage-helpers';
@@ -30,11 +30,36 @@ const INITIAL_AUTH_STATE: CopilotAuthState = {
   error: '',
 };
 
-function sendCopilotMessage(
+const DEFAULT_VERIFY_URL = 'https://github.com/login/device';
+
+export function sanitizeVerificationUrl(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return DEFAULT_VERIFY_URL;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    /* invalid URL — fall back to default */
+  }
+  return DEFAULT_VERIFY_URL;
+}
+
+export function sendCopilotMessage(
   action: string,
   data?: Record<string, unknown>,
 ): Promise<CopilotMessageResponse | undefined> {
-  return new Promise((res) => chrome.runtime.sendMessage({ action, ...data }, res));
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ action, ...data }, (response) => {
+      const lastError = chrome.runtime.lastError;
+      if (lastError) {
+        resolve({ success: false, error: lastError.message || 'Extension message failed' });
+        return;
+      }
+      resolve(response as CopilotMessageResponse | undefined);
+    });
+  });
 }
 
 function extractHostname(url: string): string {
@@ -45,11 +70,13 @@ function extractHostname(url: string): string {
   }
 }
 
-function reducePendingAuth(
+export function reducePendingAuth(
   prev: CopilotAuthState,
   pending: CopilotPendingAuth | null,
 ): CopilotAuthState {
-  if (!pending) return prev;
+  if (!pending) {
+    return prev.status === 'polling' ? { ...INITIAL_AUTH_STATE, configured: prev.configured } : prev;
+  }
   const base = { ...prev, userCode: pending.userCode, verifyUrl: pending.verificationUri };
   if (pending.status === 'done') return { ...base, status: 'done', configured: true };
   if (pending.status === 'error') {
@@ -67,9 +94,11 @@ function subscribeCopilotPending(onPending: (p: CopilotPendingAuth | null) => vo
   return () => chrome.storage.onChanged.removeListener(onChanged);
 }
 
-async function requestDeviceFlowCode(): Promise<{ userCode: string; verifyUrl: string }> {
+export async function requestDeviceFlowCode(): Promise<{ userCode: string; verifyUrl: string }> {
   const codes = await sendCopilotMessage('COPILOT_START_DEVICE_FLOW');
-  if (!codes?.user_code) throw new Error('No device code returned');
+  if (codes?.success === false || !codes?.user_code) {
+    throw new Error(codes?.error || 'No device code returned');
+  }
   return { userCode: codes.user_code, verifyUrl: codes.verification_uri || '' };
 }
 
@@ -95,7 +124,10 @@ function useCopilotAuth() {
     });
     chrome.storage.local
       .get(COPILOT_PENDING_KEY)
-      .then((s) => applyPending((s[COPILOT_PENDING_KEY] as CopilotPendingAuth | undefined) || null));
+      .then((s) => {
+        const pending = (s[COPILOT_PENDING_KEY] as CopilotPendingAuth | undefined) || null;
+        if (pending) applyPending(pending);
+      });
     return subscribeCopilotPending(applyPending);
   }, []);
 
@@ -114,13 +146,17 @@ function useCopilotAuth() {
   // Open the verification page WITHOUT stealing focus, so the side panel stays
   // put and the user can copy the code first, then switch when ready.
   const openVerification = () => {
-    chrome.tabs.create({ url: auth.verifyUrl || 'https://github.com/login/device', active: false });
+    chrome.tabs.create({ url: sanitizeVerificationUrl(auth.verifyUrl), active: false });
   };
   const signOut = async () => {
     await sendCopilotMessage('COPILOT_SIGN_OUT');
     setAuth(INITIAL_AUTH_STATE);
   };
-  const cancelSignIn = () => setAuth((prev) => ({ ...prev, status: 'idle', error: '' }));
+  const cancelSignIn = () => {
+    void sendCopilotMessage('COPILOT_CANCEL_DEVICE_FLOW').catch(() => {});
+    void Promise.resolve(chrome.storage.local.remove(COPILOT_PENDING_KEY)).catch(() => {});
+    setAuth((prev) => ({ ...INITIAL_AUTH_STATE, configured: prev.configured }));
+  };
 
   return { auth, copied, startSignIn, copyCode, openVerification, signOut, cancelSignIn };
 }
@@ -342,7 +378,7 @@ function CopilotDeviceFlowCard({
         className="rounded-lg text-xs w-full"
         onClick={onOpenVerification}
       >
-        Open {verifyUrl || 'github.com/login/device'} ↗
+        Open {verifyUrl ? sanitizeVerificationUrl(verifyUrl) : 'github.com/login/device'} ↗
       </Button>
       <p className="text-[10px] text-muted-foreground">
         Opens in a background tab so this panel stays open. The code also appears in any other tab's

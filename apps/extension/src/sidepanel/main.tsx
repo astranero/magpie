@@ -4,6 +4,7 @@ import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { installCrashHandlers, crumb } from '../lib/crash-log';
 import { THEME_STORAGE_KEY, THEME_CHANGED_EVENT, readThemePref, resolveTheme } from '../lib/theme';
+import { isExtensionOriginSender } from '../lib/sender-guard';
 import '../i18n'; // Initialize i18n before rendering
 
 // The sidepanel shares a renderer process with the offscreen doc and can crash on
@@ -22,7 +23,10 @@ setInterval(() => {
 // Respond to SW queries: heap report + health check.
 // The SW uses GET_HEAP to monitor combined renderer memory and
 // SIDEPANEL_HEALTH_CHECK to detect if the renderer process was killed.
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!isExtensionOriginSender(sender, chrome.runtime?.id || '')) {
+    return false;
+  }
   if (msg.action === 'GET_HEAP') {
     try {
       const m = (performance as any).memory;

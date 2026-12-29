@@ -302,8 +302,7 @@ function useCitationResolution(
         .catch(() => {});
     }, 300);
     return () => { alive = false; clearTimeout(timer); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, anchorOrder.length]);
+  }, [text, anchorOrder, resolveCitations]);
 
   return citations;
 }
@@ -380,11 +379,4 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
   );
 };
 
-export const MarkdownMessage = React.memo(
-  MarkdownMessageInner,
-  (prev, next) =>
-    prev.text === next.text &&
-    prev.compact === next.compact &&
-    prev.streaming === next.streaming &&
-    prev.renderLive === next.renderLive
-);
+export const MarkdownMessage = React.memo(MarkdownMessageInner);

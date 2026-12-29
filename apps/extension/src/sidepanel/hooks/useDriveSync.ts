@@ -15,7 +15,7 @@ interface UseDriveSyncArgs {
   setImporting: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
-interface DriveActionCtx extends UseDriveSyncArgs {
+export interface DriveActionCtx extends UseDriveSyncArgs {
   setAuthed: React.Dispatch<React.SetStateAction<boolean>>;
   setSyncing: React.Dispatch<React.SetStateAction<boolean>>;
   setSyncStatus: React.Dispatch<React.SetStateAction<string>>;
@@ -23,12 +23,23 @@ interface DriveActionCtx extends UseDriveSyncArgs {
   setProfile: React.Dispatch<React.SetStateAction<DriveProfile | null>>;
 }
 
-function fetchGoogleProfile(token: string, setProfile: (p: DriveProfile) => void): void {
+function fetchGoogleProfile(
+  token: string,
+  setProfile: (p: DriveProfile | null) => void,
+  onUnauthorized?: () => void
+): void {
   fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
     headers: { Authorization: `Bearer ${token}` },
   })
-    .then((r) => r.json())
-    .then((d: { email?: string; name?: string; picture?: string }) => {
+    .then(async (r) => {
+      if (r.status === 401) {
+        await msg('CLEAR_OAUTH_TOKEN').catch(() => {});
+        setProfile(null);
+        onUnauthorized?.();
+        return;
+      }
+      if (!r.ok) return;
+      const d = (await r.json()) as { email?: string; name?: string; picture?: string };
       if (d.email) setProfile({ name: d.name || 'User', email: d.email, picture: d.picture || '' });
     })
     .catch(() => {});
@@ -47,7 +58,23 @@ async function ensureIdentityPermission(showToast: ShowToastFn): Promise<boolean
   return true;
 }
 
-function showSyncResultToast(
+function formatSyncErrorToast(
+  verb: 'Synced' | 'Resynced',
+  synced: number,
+  total: number,
+  errors: string[]
+): string {
+  const count = errors.length;
+  const first = errors[0];
+  if (synced > 0) {
+    const denom = total || synced + count;
+    return `${verb} ${synced}/${denom} documents — ${count} failed: ${first}`;
+  }
+  const label = verb === 'Resynced' ? 'Resync' : 'Sync';
+  return `${label} failed (${count} error${count === 1 ? '' : 's'}): ${first}`;
+}
+
+export function showSyncResultToast(
   res: Record<string, unknown>,
   verb: 'Synced' | 'Resynced',
   fallbackError: string,
@@ -57,11 +84,23 @@ function showSyncResultToast(
     showToast('error', (res.error as string) || fallbackError);
     return false;
   }
-  const n = Number(res.synced) || 0;
-  const text = n > 0
-    ? `✓ ${verb} ${n}/${res.total} documents to Drive`
-    : 'Nothing to sync — every document is already up to date in Drive.';
-  showToast(n > 0 ? 'success' : 'info', text);
+  const synced = Number(res.synced) || 0;
+  const total = Number(res.total) || 0;
+  const errors = Array.isArray(res.errors) ? res.errors.map(String).filter(Boolean) : [];
+  if (errors.length > 0) {
+    showToast('error', formatSyncErrorToast(verb, synced, total, errors));
+    return synced > 0;
+  }
+  if (synced > 0) {
+    showToast('success', `✓ ${verb} ${synced}/${total || synced} documents to Drive`);
+    return true;
+  }
+  if (total > 0) {
+    const label = verb === 'Resynced' ? 'Resync' : 'Sync';
+    showToast('error', `${label} failed — 0/${total} documents uploaded.`);
+    return false;
+  }
+  showToast('info', 'Nothing to sync — every document is already up to date in Drive.');
   return true;
 }
 
@@ -87,13 +126,13 @@ async function clearCachedDriveFolderId(): Promise<void> {
   }
 }
 
-async function runSyncToDrive(ctx: DriveActionCtx): Promise<void> {
+export async function runSyncToDrive(ctx: DriveActionCtx): Promise<void> {
   ctx.setSyncing(true);
   ctx.setSyncStatus('Uploading to Drive…');
   try {
     const res = await msg('SYNC_TO_DRIVE', { interactive: true });
     if (showSyncResultToast(res, 'Synced', 'Sync failed — sign in to Google in Settings', ctx.showToast)) {
-      void ctx.loadDocuments(ctx.activeProjectId);
+      if (ctx.activeProjectId) void ctx.loadDocuments(ctx.activeProjectId);
     }
   } catch (e: unknown) {
     ctx.showToast('error', (e as Error)?.message || 'Sync failed');
@@ -103,7 +142,7 @@ async function runSyncToDrive(ctx: DriveActionCtx): Promise<void> {
   }
 }
 
-async function runForceResync(ctx: DriveActionCtx): Promise<void> {
+export async function runForceResync(ctx: DriveActionCtx): Promise<void> {
   ctx.setSyncing(true);
   try {
     await clearCachedDriveFolderId();
@@ -113,7 +152,7 @@ async function runForceResync(ctx: DriveActionCtx): Promise<void> {
     ctx.setSyncStatus(queued > 0 ? `Re-uploading ${queued} document${queued === 1 ? '' : 's'}…` : 'Checking Drive…');
     const res = await msg('SYNC_TO_DRIVE', { interactive: true });
     if (showSyncResultToast(res, 'Resynced', 'Sync failed', ctx.showToast)) {
-      void ctx.loadDocuments(ctx.activeProjectId);
+      if (ctx.activeProjectId) void ctx.loadDocuments(ctx.activeProjectId);
     }
   } catch (e: unknown) {
     ctx.showToast('error', (e as Error)?.message || 'Resync failed');
@@ -146,7 +185,7 @@ async function runDriveLogin(ctx: DriveActionCtx): Promise<void> {
   const res = await msg('GET_OAUTH_TOKEN_INTERACTIVE');
   if (res.success && res.token) {
     ctx.setAuthed(true);
-    fetchGoogleProfile(res.token as string, ctx.setProfile);
+    fetchGoogleProfile(res.token as string, ctx.setProfile, () => ctx.setAuthed(false));
     runReconcileFromDrive(ctx).then(() => runSyncToDrive(ctx)).catch(() => {});
   } else {
     ctx.showToast('error', formatLoginError(res.error));
@@ -207,7 +246,7 @@ export function useDriveSync(args: UseDriveSyncArgs) {
     msg('GET_OAUTH_TOKEN_SILENT').then((res) => {
       if (res.success && res.token) {
         setAuthed(true);
-        fetchGoogleProfile(res.token as string, setProfile);
+        fetchGoogleProfile(res.token as string, setProfile, () => setAuthed(false));
       }
     });
   }, []);

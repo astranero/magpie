@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { timeAgo } from '../../../lib/format';
+import { isExtensionOriginSender } from '../../../lib/sender-guard';
 
 // ─────────────────────────────────────────────
 // Drive sync status
@@ -33,11 +34,15 @@ function requestSyncStatus(onResult: (snap: SyncSnapshot) => void): void {
   }
 }
 
-function subscribeSyncProgress(onRefresh: () => void): () => void {
+export function subscribeSyncProgress(onRefresh: () => void): () => void {
   // A progress broadcast means counts are moving; re-query, debounced so a
   // fast burst of "Uploading i/N" lines does not fan out into N queries.
   let timer: ReturnType<typeof setTimeout> | null = null;
-  const onMsg = (m: { action?: string } | undefined) => {
+  const onMsg = (
+    m: { action?: string } | undefined,
+    sender: chrome.runtime.MessageSender,
+  ) => {
+    if (!isExtensionOriginSender(sender, chrome.runtime?.id || '')) return;
     if (m?.action !== 'SYNC_PROGRESS') return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(onRefresh, 400);

@@ -31,23 +31,34 @@ interface ImportBroadcastPayload {
   title?: string;
 }
 
+const MAGPIE_IMG_REF_RE = /magpie-img:\/\/([^\s)"'>]+)/g;
+
+export function rewriteDocImageRefs(
+  docId: string,
+  content: string,
+  imgs: Array<{ imgId: string; dataUrl: string }>
+): { content: string; images: ExportImage[] } {
+  const pathById = new Map<string, string>();
+  const images: ExportImage[] = [];
+  for (const im of imgs) {
+    const ext = im.dataUrl.startsWith('data:image/jpeg') ? 'jpg' : 'png';
+    const name = `${docId.slice(0, 8)}-${im.imgId.replace(/[^\w.-]/g, '_')}.${ext}`;
+    pathById.set(im.imgId, `images/${name}`);
+    images.push({ name, dataUrl: im.dataUrl });
+  }
+  const out = content.replace(MAGPIE_IMG_REF_RE, (match, id: string) => pathById.get(id) ?? match);
+  return { content: out, images };
+}
+
 /** Resolve magpie-img:// refs to real image files for export. */
-async function materializeDocImages(
+export async function materializeDocImages(
   docId: string,
   content: string
 ): Promise<{ content: string; images: ExportImage[] }> {
   if (!content.includes('magpie-img://')) return { content, images: [] };
   const res = await msg('LIST_DOC_IMAGES', { docId }).catch(() => null);
   const imgs = ((res as { images?: Array<{ imgId: string; dataUrl: string }> } | null)?.images || []);
-  let out = content;
-  const images: ExportImage[] = [];
-  for (const im of imgs) {
-    const ext = im.dataUrl.startsWith('data:image/jpeg') ? 'jpg' : 'png';
-    const name = `${docId.slice(0, 8)}-${im.imgId.replace(/[^\w.-]/g, '_')}.${ext}`;
-    out = out.split(`magpie-img://${im.imgId}`).join(`images/${name}`);
-    images.push({ name, dataUrl: im.dataUrl });
-  }
-  return { content: out, images };
+  return rewriteDocImageRefs(docId, content, imgs);
 }
 
 async function writeExportedImages(wsDir: FileSystemDirectoryHandle, images: ExportImage[]): Promise<number> {

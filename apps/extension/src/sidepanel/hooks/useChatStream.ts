@@ -3,11 +3,25 @@ import type { ChatStreamPortMessage, GroundingSource } from '../../lib/messages'
 import type { ChatViewProps } from '../components/ChatView';
 import type { ChatMessage } from '../types';
 import { msg, uid, type QueuedChatItem, type ShowToastFn } from './sidepanelUtils';
-
-type SetMessagesFn = React.Dispatch<React.SetStateAction<Record<string, ChatMessage[]>>>;
-type SetBoolMapFn = React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
-type SetStringMapFn = React.Dispatch<React.SetStateAction<Record<string, string>>>;
-type SetStringsMapFn = React.Dispatch<React.SetStateAction<Record<string, string[]>>>;
+import {
+  appendMirrorMessageDelta,
+  applyStreamSources,
+  attachStreamImages,
+  clearPendingBufferFor,
+  clearPendingSourcesFor,
+  finalizeBufferedMessage,
+  findPersistedMessageId,
+  pushBufferedDelta,
+  reconcileUserMessageIds,
+  replaceBufferedMessage,
+  updateAssistantField,
+  type BufferedDelta,
+  type DeltaBufferState,
+  type SetBoolMapFn,
+  type SetMessagesFn,
+  type SetStringMapFn,
+  type SetStringsMapFn,
+} from './useChatStream-helpers';
 
 interface UseChatStreamArgs {
   activeChatId: string;
@@ -22,11 +36,9 @@ interface UseChatStreamArgs {
   streamPortName: string;
 }
 
-interface DeltaBufferState {
-  deltaBufferRef: MutableRefObject<{ chatId: string; assistantId: string; text: string } | null>;
-  rafPendingRef: MutableRefObject<number | null>;
-  finalizedIdsRef: MutableRefObject<Set<string>>;
-  setMessages: SetMessagesFn;
+interface ActiveChatPort {
+  port: chrome.runtime.Port;
+  finish: () => void;
 }
 
 interface StreamPortContext {
@@ -34,6 +46,7 @@ interface StreamPortContext {
   assistantId: string;
   port: chrome.runtime.Port;
   finish: () => void;
+  reconcileHistory: (chatId: string) => Promise<void>;
   setMessages: SetMessagesFn;
   setThinkingStatus: SetStringMapFn;
   setFollowUps: SetStringsMapFn;
@@ -42,99 +55,37 @@ interface StreamPortContext {
   resetStreamingMessage: (chatId: string, assistantId: string) => void;
   replaceStreamingMessage: (chatId: string, assistantId: string, nextText: string) => void;
   finalizeStreamingMessage: (chatId: string, assistantId: string) => void;
+  applySources: (chatId: string, assistantId: string, sources: GroundingSource[]) => void;
+  attachImages: (chatId: string, assistantId: string, images: string[]) => void;
 }
 
-function patchMessageInList(
-  list: ChatMessage[],
-  targetId: string,
-  patch: (m: ChatMessage) => ChatMessage
-): ChatMessage[] | null {
-  const idx = list.findIndex((x) => x.id === targetId);
-  if (idx === -1) return null;
-  const copy = [...list];
-  copy[idx] = patch(copy[idx]);
-  return copy;
+interface StreamBufferControls {
+  pushDelta: (chatId: string, assistantId: string, text: string) => void;
+  resetStreamingMessage: (chatId: string, assistantId: string) => void;
+  replaceStreamingMessage: (chatId: string, assistantId: string, nextText: string) => void;
+  finalizeStreamingMessage: (chatId: string, assistantId: string) => void;
+  appendMirrorDelta: (chatId: string, aId: string, text: string) => void;
+  applySources: (chatId: string, assistantId: string, sources: GroundingSource[]) => void;
+  attachImages: (chatId: string, assistantId: string, images: string[]) => void;
+  clearPendingSources: (chatId: string, assistantId: string) => void;
 }
 
-function updateAssistantField(
-  setMessages: SetMessagesFn,
-  chatId: string,
-  assistantId: string,
-  patch: Partial<ChatMessage>
-): void {
-  setMessages((prev) => {
-    const next = patchMessageInList(prev[chatId] || [], assistantId, (m) => ({ ...m, ...patch }));
-    return next ? { ...prev, [chatId]: next } : prev;
-  });
-}
-
-function flushBufferedDeltas(bufState: DeltaBufferState): void {
-  bufState.rafPendingRef.current = null;
-  const buf = bufState.deltaBufferRef.current;
-  if (!buf || !buf.text) return;
-  const { chatId, assistantId, text } = buf;
-  bufState.deltaBufferRef.current = { chatId, assistantId, text: '' };
-  const stillStreaming = !bufState.finalizedIdsRef.current.has(`${chatId}::${assistantId}`);
-  bufState.setMessages((prev) => {
-    const list = prev[chatId] || [];
-    const patched = patchMessageInList(list, assistantId, (m) => ({ ...m, text: m.text + text, streaming: stillStreaming }));
-    return { ...prev, [chatId]: patched ?? [...list, { id: assistantId, role: 'assistant', text, streaming: stillStreaming }] };
-  });
-}
-
-function pushBufferedDelta(bufState: DeltaBufferState, chatId: string, assistantId: string, text: string): void {
-  const cur = bufState.deltaBufferRef.current;
-  if (!cur || cur.chatId !== chatId || cur.assistantId !== assistantId) {
-    bufState.deltaBufferRef.current = { chatId, assistantId, text };
-  } else {
-    cur.text += text;
-  }
-  if (bufState.rafPendingRef.current == null) {
-    bufState.rafPendingRef.current = requestAnimationFrame(() => flushBufferedDeltas(bufState));
-  }
-}
-
-function clearPendingBufferFor(bufState: DeltaBufferState, chatId: string, assistantId: string): void {
-  const cur = bufState.deltaBufferRef.current;
-  if (cur?.chatId === chatId && cur.assistantId === assistantId) cur.text = '';
-}
-
-function replaceBufferedMessage(bufState: DeltaBufferState, chatId: string, assistantId: string, nextText: string): void {
-  clearPendingBufferFor(bufState, chatId, assistantId);
-  const stillStreaming = !bufState.finalizedIdsRef.current.has(`${chatId}::${assistantId}`);
-  bufState.setMessages((prev) => {
-    const list = prev[chatId] || [];
-    const patched = patchMessageInList(list, assistantId, (m) => ({ ...m, text: nextText, streaming: stillStreaming }));
-    return { ...prev, [chatId]: patched ?? [...list, { id: assistantId, role: 'assistant', text: nextText, streaming: stillStreaming }] };
-  });
-}
-
-function finalizeBufferedMessage(bufState: DeltaBufferState, chatId: string, assistantId: string): void {
-  if (bufState.finalizedIdsRef.current.size > 200) bufState.finalizedIdsRef.current.clear();
-  bufState.finalizedIdsRef.current.add(`${chatId}::${assistantId}`);
-  if (bufState.rafPendingRef.current != null) {
-    cancelAnimationFrame(bufState.rafPendingRef.current);
-    bufState.rafPendingRef.current = null;
-  }
-  flushBufferedDeltas(bufState);
-  updateAssistantField(bufState.setMessages, chatId, assistantId, { streaming: false });
-}
-
-function appendMirrorMessageDelta(setMessages: SetMessagesFn, chatId: string, aId: string, text: string): void {
-  if (!text) return;
-  setMessages((prev) => {
-    const list = prev[chatId] || [];
-    const patched = patchMessageInList(list, aId, (m) => ({ ...m, text: m.text + text, streaming: true }));
-    return { ...prev, [chatId]: patched ?? [...list, { id: aId, role: 'assistant' as const, text, streaming: true }] };
-  });
-}
-
-function useStreamDeltaBuffer(setMessages: SetMessagesFn) {
-  const deltaBufferRef = useRef<{ chatId: string; assistantId: string; text: string } | null>(null);
+function useStreamDeltaBuffer(setMessages: SetMessagesFn): StreamBufferControls {
+  const deltaBufferRef = useRef<Map<string, BufferedDelta>>(new Map());
+  const pendingSourcesRef = useRef<Map<string, GroundingSource[]>>(new Map());
   const rafPendingRef = useRef<number | null>(null);
   const finalizedIdsRef = useRef<Set<string>>(new Set());
-  const stateRef = useRef<DeltaBufferState>({ deltaBufferRef, rafPendingRef, finalizedIdsRef, setMessages });
-  stateRef.current = { deltaBufferRef, rafPendingRef, finalizedIdsRef, setMessages };
+  const stateRef = useRef<DeltaBufferState>({
+    deltaBufferRef, pendingSourcesRef, rafPendingRef, finalizedIdsRef, setMessages,
+  });
+  stateRef.current = { deltaBufferRef, pendingSourcesRef, rafPendingRef, finalizedIdsRef, setMessages };
+
+  useEffect(() => () => {
+    if (rafPendingRef.current != null) {
+      cancelAnimationFrame(rafPendingRef.current);
+      rafPendingRef.current = null;
+    }
+  }, []);
 
   const pushDelta = useCallback((c: string, a: string, text: string) => pushBufferedDelta(stateRef.current, c, a, text), []);
   const resetStreamingMessage = useCallback((c: string, a: string) => {
@@ -144,20 +95,31 @@ function useStreamDeltaBuffer(setMessages: SetMessagesFn) {
   const replaceStreamingMessage = useCallback((c: string, a: string, text: string) => replaceBufferedMessage(stateRef.current, c, a, text), []);
   const finalizeStreamingMessage = useCallback((c: string, a: string) => finalizeBufferedMessage(stateRef.current, c, a), []);
   const appendMirrorDelta = useCallback((c: string, a: string, text: string) => appendMirrorMessageDelta(stateRef.current.setMessages, c, a, text), []);
+  const applySources = useCallback((c: string, a: string, sources: GroundingSource[]) => applyStreamSources(stateRef.current, c, a, sources), []);
+  const attachImages = useCallback((c: string, a: string, images: string[]) => attachStreamImages(stateRef.current, c, a, images), []);
+  const clearPendingSources = useCallback((c: string, a: string) => clearPendingSourcesFor(stateRef.current, c, a), []);
 
-  return { pushDelta, resetStreamingMessage, replaceStreamingMessage, finalizeStreamingMessage, appendMirrorDelta };
+  return {
+    pushDelta, resetStreamingMessage, replaceStreamingMessage, finalizeStreamingMessage,
+    appendMirrorDelta, applySources, attachImages, clearPendingSources,
+  };
 }
 
 function clearThinkingIfSet(setThinkingStatus: SetStringMapFn, chatId: string): void {
   setThinkingStatus((prev) => (prev[chatId] ? { ...prev, [chatId]: '' } : prev));
 }
 
+function safeDisconnectPort(port: chrome.runtime.Port): void {
+  try { port.disconnect(); } catch { /* already disconnected */ }
+}
+
 function handlePortDone(m: Extract<ChatStreamPortMessage, { type: 'DONE' }>, ctx: StreamPortContext): void {
   const imgs = Array.isArray(m.images) ? m.images : [];
-  if (imgs.length) updateAssistantField(ctx.setMessages, ctx.chatId, ctx.assistantId, { images: imgs });
   ctx.finalizeStreamingMessage(ctx.chatId, ctx.assistantId);
+  if (imgs.length) ctx.attachImages(ctx.chatId, ctx.assistantId, imgs);
   ctx.finish();
-  ctx.port.disconnect();
+  safeDisconnectPort(ctx.port);
+  void ctx.reconcileHistory(ctx.chatId);
 }
 
 function handlePortError(m: Extract<ChatStreamPortMessage, { type: 'ERROR' }>, ctx: StreamPortContext): void {
@@ -168,7 +130,8 @@ function handlePortError(m: Extract<ChatStreamPortMessage, { type: 'ERROR' }>, c
     [ctx.chatId]: [...(prev[ctx.chatId] || []), { id: uid(), role: 'system' as const, text: rawErr, error: rawErr }],
   }));
   ctx.finish();
-  ctx.port.disconnect();
+  safeDisconnectPort(ctx.port);
+  void ctx.reconcileHistory(ctx.chatId);
 }
 
 type PortHandlerMap = {
@@ -186,7 +149,7 @@ const PORT_MESSAGE_HANDLERS: PortHandlerMap = {
     ctx.replaceStreamingMessage(ctx.chatId, ctx.assistantId, m.text || '');
   },
   FOLLOWUPS: (m, ctx) => ctx.setFollowUps((prev) => ({ ...prev, [ctx.chatId]: m.items || [] })),
-  SOURCES: (m, ctx) => updateAssistantField(ctx.setMessages, ctx.chatId, ctx.assistantId, { sources: m.sources as GroundingSource[] }),
+  SOURCES: (m, ctx) => ctx.applySources(ctx.chatId, ctx.assistantId, m.sources as GroundingSource[]),
   REASONING: (m, ctx) => ctx.setReasoning((prev) => ({ ...prev, [ctx.chatId]: (prev[ctx.chatId] || '') + (m.text || '') })),
   DELTA: (m, ctx) => {
     clearThinkingIfSet(ctx.setThinkingStatus, ctx.chatId);
@@ -226,53 +189,109 @@ function findPriorQuestion(list: ChatMessage[], assistantId: string): ChatMessag
   return null;
 }
 
+async function reconcilePersistedUserIds(
+  setMessages: SetMessagesFn,
+  streamingChatsRef: MutableRefObject<Set<string>>,
+  chatId: string
+): Promise<void> {
+  if (streamingChatsRef.current.has(chatId)) return;
+  const res = await msg('GET_CHAT_HISTORY', { chatId });
+  if (!res.success || !Array.isArray(res.messages) || streamingChatsRef.current.has(chatId)) return;
+  const persisted = res.messages as ChatMessage[];
+  setMessages((prev) => {
+    const updated = reconcileUserMessageIds(prev[chatId] || [], persisted);
+    return updated ? { ...prev, [chatId]: updated } : prev;
+  });
+}
+
+async function truncatePersistedFrom(
+  chatId: string,
+  localList: ChatMessage[],
+  fromId: string
+): Promise<Record<string, unknown>> {
+  const direct = await msg('TRUNCATE_CHAT_FROM', { chatId, messageId: fromId });
+  if (direct?.found !== false) return direct;
+  const histRes = await msg('GET_CHAT_HISTORY', { chatId });
+  if (!histRes?.success || !Array.isArray(histRes.messages)) return direct;
+  const persistedId = findPersistedMessageId(localList, fromId, histRes.messages as ChatMessage[]);
+  if (!persistedId || persistedId === fromId) return direct;
+  return msg('TRUNCATE_CHAT_FROM', { chatId, messageId: persistedId });
+}
+
 interface StartPortStreamArgs {
   chatId: string;
   streamPortName: string;
   startPayload: Record<string, unknown>;
-  chatPortRef: MutableRefObject<chrome.runtime.Port | null>;
+  activePortsRef: MutableRefObject<Map<string, ActiveChatPort>>;
   streamingChatsRef: MutableRefObject<Set<string>>;
   setMessages: SetMessagesFn;
   setGenerating: SetBoolMapFn;
   setThinkingStatus: SetStringMapFn;
   setReasoning: SetStringMapFn;
   setFollowUps: SetStringsMapFn;
-  buffer: ReturnType<typeof useStreamDeltaBuffer>;
+  buffer: StreamBufferControls;
+}
+
+function createPortFinishHandler(
+  args: StartPortStreamArgs,
+  assistantId: string,
+  port: chrome.runtime.Port,
+  resolve: () => void
+): () => void {
+  const { chatId, activePortsRef, streamingChatsRef, setGenerating, setThinkingStatus, buffer } = args;
+  let finished = false;
+  return () => {
+    if (finished) return;
+    finished = true;
+    streamingChatsRef.current.delete(chatId);
+    buffer.finalizeStreamingMessage(chatId, assistantId);
+    buffer.clearPendingSources(chatId, assistantId);
+    setGenerating((prev) => (prev[chatId] ? { ...prev, [chatId]: false } : prev));
+    clearThinkingIfSet(setThinkingStatus, chatId);
+    if (activePortsRef.current.get(chatId)?.port === port) activePortsRef.current.delete(chatId);
+    resolve();
+  };
+}
+
+function resetStreamUiState(args: StartPortStreamArgs): void {
+  const { chatId, setGenerating, setReasoning, setFollowUps } = args;
+  setGenerating((prev) => ({ ...prev, [chatId]: true }));
+  setReasoning((prev) => (prev[chatId] ? { ...prev, [chatId]: '' } : prev));
+  setFollowUps((prev) => (prev[chatId]?.length ? { ...prev, [chatId]: [] } : prev));
 }
 
 function startPortStream(args: StartPortStreamArgs): Promise<void> {
   return new Promise<void>((resolve) => {
-    const { chatId, streamPortName, startPayload, chatPortRef, streamingChatsRef, setGenerating, setThinkingStatus, setReasoning, setFollowUps, buffer } = args;
+    const { chatId, streamPortName, startPayload, activePortsRef, streamingChatsRef, buffer } = args;
+    const prior = activePortsRef.current.get(chatId);
+    if (prior) {
+      prior.finish();
+      safeDisconnectPort(prior.port);
+    }
+
     const assistantId = uid();
-    setGenerating((prev) => ({ ...prev, [chatId]: true }));
-    setReasoning((prev) => (prev[chatId] ? { ...prev, [chatId]: '' } : prev));
-    setFollowUps((prev) => (prev[chatId]?.length ? { ...prev, [chatId]: [] } : prev));
+    resetStreamUiState(args);
     streamingChatsRef.current.add(chatId);
 
     if (typeof chrome === 'undefined' || !chrome.runtime?.connect) {
-      setGenerating((prev) => ({ ...prev, [chatId]: false }));
+      args.setGenerating((prev) => ({ ...prev, [chatId]: false }));
       streamingChatsRef.current.delete(chatId);
       resolve();
       return;
     }
 
     const port = chrome.runtime.connect({ name: streamPortName });
-    chatPortRef.current = port;
-    let finished = false;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      streamingChatsRef.current.delete(chatId);
-      buffer.finalizeStreamingMessage(chatId, assistantId);
-      setGenerating((prev) => ({ ...prev, [chatId]: false }));
-      setThinkingStatus((prev) => ({ ...prev, [chatId]: '' }));
-      if (chatPortRef.current === port) chatPortRef.current = null;
-      resolve();
-    };
+    const finish = createPortFinishHandler(args, assistantId, port, resolve);
+    activePortsRef.current.set(chatId, { port, finish });
 
     const ctx: StreamPortContext = {
-      chatId, assistantId, port, finish, setMessages: args.setMessages,
-      setThinkingStatus, setFollowUps, setReasoning, ...buffer,
+      chatId, assistantId, port, finish,
+      reconcileHistory: (cid) => reconcilePersistedUserIds(args.setMessages, streamingChatsRef, cid),
+      setMessages: args.setMessages, setThinkingStatus: args.setThinkingStatus,
+      setFollowUps: args.setFollowUps, setReasoning: args.setReasoning,
+      pushDelta: buffer.pushDelta, resetStreamingMessage: buffer.resetStreamingMessage,
+      replaceStreamingMessage: buffer.replaceStreamingMessage, finalizeStreamingMessage: buffer.finalizeStreamingMessage,
+      applySources: buffer.applySources, attachImages: buffer.attachImages,
     };
     port.onMessage.addListener((m: ChatStreamPortMessage) => dispatchPortMessage(m, ctx));
     port.onDisconnect.addListener(finish);
@@ -288,11 +307,11 @@ interface ChatActionCtx extends UseChatStreamArgs {
   setFollowUps: SetStringsMapFn;
   setInput: React.Dispatch<React.SetStateAction<string>>;
   setPendingImage: React.Dispatch<React.SetStateAction<string | null>>;
-  chatPortRef: MutableRefObject<chrome.runtime.Port | null>;
+  activePortsRef: MutableRefObject<Map<string, ActiveChatPort>>;
   streamingChatsRef: MutableRefObject<Set<string>>;
   mirrorStreamRef: MutableRefObject<Record<string, string>>;
   queuedRef: MutableRefObject<Record<string, QueuedChatItem[]>>;
-  buffer: ReturnType<typeof useStreamDeltaBuffer>;
+  buffer: StreamBufferControls;
 }
 
 function truncateChatMessages(setMessages: SetMessagesFn, chatId: string, fromId: string): void {
@@ -331,7 +350,7 @@ function runSendCommandOverStream(ctx: ChatActionCtx, userQuery: string, label: 
     [ctx.activeChatId]: [...(prev[ctx.activeChatId] || []), { id: uid(), role: 'user', text: prompt }],
   }));
   void startPortStream({
-    chatId: ctx.activeChatId, streamPortName: ctx.streamPortName, chatPortRef: ctx.chatPortRef,
+    chatId: ctx.activeChatId, streamPortName: ctx.streamPortName, activePortsRef: ctx.activePortsRef,
     streamingChatsRef: ctx.streamingChatsRef, setMessages: ctx.setMessages, setGenerating: ctx.setGenerating,
     setThinkingStatus: ctx.setThinkingStatus, setReasoning: ctx.setReasoning, setFollowUps: ctx.setFollowUps,
     buffer: ctx.buffer,
@@ -364,7 +383,7 @@ function executeChatStream(ctx: ChatActionCtx, req: ChatStreamRequest): Promise<
     }));
   }
   return startPortStream({
-    chatId, streamPortName: ctx.streamPortName, chatPortRef: ctx.chatPortRef,
+    chatId, streamPortName: ctx.streamPortName, activePortsRef: ctx.activePortsRef,
     streamingChatsRef: ctx.streamingChatsRef, setMessages: ctx.setMessages, setGenerating: ctx.setGenerating,
     setThinkingStatus: ctx.setThinkingStatus, setReasoning: ctx.setReasoning, setFollowUps: ctx.setFollowUps,
     buffer: ctx.buffer,
@@ -392,11 +411,22 @@ async function runDrainQueue(ctx: ChatActionCtx, projectId: string): Promise<voi
 }
 
 async function runCancelTask(ctx: ChatActionCtx): Promise<void> {
-  if (ctx.generating[ctx.activeChatId]) {
-    ctx.chatPortRef.current?.disconnect();
-    ctx.chatPortRef.current = null;
-    await msg('CANCEL_TASK', { chatId: ctx.activeChatId });
-    ctx.setGenerating((prev) => ({ ...prev, [ctx.activeChatId]: false }));
+  const chatId = ctx.activeChatId;
+  if (ctx.generating[chatId] || ctx.activePortsRef.current.has(chatId)) {
+    const active = ctx.activePortsRef.current.get(chatId);
+    if (active) {
+      active.finish();
+      safeDisconnectPort(active.port);
+    } else {
+      const mirrorId = ctx.mirrorStreamRef.current[chatId];
+      if (mirrorId) {
+        ctx.buffer.finalizeStreamingMessage(chatId, mirrorId);
+        delete ctx.mirrorStreamRef.current[chatId];
+      }
+      clearThinkingIfSet(ctx.setThinkingStatus, chatId);
+    }
+    await msg('CANCEL_TASK', { chatId });
+    ctx.setGenerating((prev) => (prev[chatId] ? { ...prev, [chatId]: false } : prev));
   }
   if (ctx.researching[ctx.activeProjectId]) {
     await msg('CANCEL_TASK', { projectId: ctx.activeProjectId });
@@ -406,24 +436,28 @@ async function runCancelTask(ctx: ChatActionCtx): Promise<void> {
 
 async function runRerunFrom(ctx: ChatActionCtx, fromId: string, questionText: string): Promise<void> {
   if (!ctx.activeChatId || !ctx.activeProjectId || ctx.generating[ctx.activeChatId]) return;
-  const res = await msg('TRUNCATE_CHAT_FROM', { chatId: ctx.activeChatId, messageId: fromId });
+  const chatId = ctx.activeChatId;
+  const localList = ctx.messages[chatId] || [];
+  const res = await truncatePersistedFrom(chatId, localList, fromId);
   if (res?.found === false) {
     ctx.showToast('error', 'That message is no longer in the saved history — reopen the chat and try again.');
     return;
   }
-  truncateChatMessages(ctx.setMessages, ctx.activeChatId, fromId);
+  truncateChatMessages(ctx.setMessages, chatId, fromId);
   await executeChatStream(ctx, {
-    chatId: ctx.activeChatId, projectId: ctx.activeProjectId, messageText: questionText, forcePageContext: false,
+    chatId, projectId: ctx.activeProjectId, messageText: questionText, forcePageContext: false,
   });
 }
 
 async function runCancelAndEdit(ctx: ChatActionCtx, msgId: string): Promise<void> {
   if (!ctx.activeChatId) return;
-  const target = (ctx.messages[ctx.activeChatId] || []).find((m) => m.id === msgId);
+  const chatId = ctx.activeChatId;
+  const localList = ctx.messages[chatId] || [];
+  const target = localList.find((m) => m.id === msgId);
   if (!target) return;
   await runCancelTask(ctx);
-  await msg('TRUNCATE_CHAT_FROM', { chatId: ctx.activeChatId, messageId: msgId });
-  truncateChatMessages(ctx.setMessages, ctx.activeChatId, msgId);
+  await truncatePersistedFrom(chatId, localList, msgId);
+  truncateChatMessages(ctx.setMessages, chatId, msgId);
   ctx.setInput(target.text.replace(/^\[📄 Current Page\]\s*/, ''));
   if (target.images?.[0]) ctx.setPendingImage(target.images[0]);
 }
@@ -499,7 +533,7 @@ export function useChatStream(args: UseChatStreamArgs) {
   const [thinkingStatus, setThinkingStatus] = useState<Record<string, string>>({});
   const [reasoning, setReasoning] = useState<Record<string, string>>({});
   const [followUps, setFollowUps] = useState<Record<string, string[]>>({});
-  const chatPortRef = useRef<chrome.runtime.Port | null>(null);
+  const activePortsRef = useRef<Map<string, ActiveChatPort>>(new Map());
   const streamingChatsRef = useRef<Set<string>>(new Set());
   const mirrorStreamRef = useRef<Record<string, string>>({});
   const queuedRef = useRef<Record<string, QueuedChatItem[]>>({});
@@ -508,18 +542,21 @@ export function useChatStream(args: UseChatStreamArgs) {
 
   const ctxRef = useRef<ChatActionCtx>({
     ...args, generating, setGenerating, setThinkingStatus, setReasoning, setFollowUps,
-    setInput, setPendingImage, chatPortRef, streamingChatsRef, mirrorStreamRef, queuedRef, buffer,
+    setInput, setPendingImage, activePortsRef, streamingChatsRef, mirrorStreamRef, queuedRef, buffer,
   });
   ctxRef.current = {
     ...args, generating, setGenerating, setThinkingStatus, setReasoning, setFollowUps,
-    setInput, setPendingImage, chatPortRef, streamingChatsRef, mirrorStreamRef, queuedRef, buffer,
+    setInput, setPendingImage, activePortsRef, streamingChatsRef, mirrorStreamRef, queuedRef, buffer,
   };
   drainQueueRef.current = (projectId: string) => { void runDrainQueue(ctxRef.current, projectId); };
 
   const callbacks = useChatCallbacks(ctxRef);
+  const { pushDelta, resetStreamingMessage, replaceStreamingMessage, finalizeStreamingMessage, appendMirrorDelta } = buffer;
   return {
     input, setInput, inputRef, pendingImage, setPendingImage, pendingImageRef,
     generating, setGenerating, thinkingStatus, reasoning, setReasoning, followUps, setFollowUps,
-    streamingChatsRef, mirrorStreamRef, queuedRef, drainQueueRef, ...buffer, ...callbacks,
+    streamingChatsRef, mirrorStreamRef, queuedRef, drainQueueRef,
+    pushDelta, resetStreamingMessage, replaceStreamingMessage, finalizeStreamingMessage, appendMirrorDelta,
+    ...callbacks,
   };
 }

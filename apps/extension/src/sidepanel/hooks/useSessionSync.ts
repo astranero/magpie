@@ -22,6 +22,53 @@ interface StoredSession {
   chatId?: unknown;
 }
 
+export interface ChatOwnerState {
+  chatId: string;
+  projectId: string;
+}
+
+export interface SessionPersistState {
+  lastSessionJson: string;
+  writeSeq: number;
+  queue: Promise<void>;
+  ownWriteEchoes: Map<string, number>;
+}
+
+export function createSessionPersistState(): SessionPersistState {
+  return {
+    lastSessionJson: '',
+    writeSeq: 0,
+    queue: Promise.resolve(),
+    ownWriteEchoes: new Map<string, number>(),
+  };
+}
+
+export function evaluateSessionTransition(
+  owner: ChatOwnerState,
+  activeProjectId: string,
+  activeChatId: string
+): { shouldPersist: boolean; shouldLoadChat: boolean; nextOwner: ChatOwnerState } {
+  if (!activeChatId) {
+    return { shouldPersist: false, shouldLoadChat: false, nextOwner: { chatId: '', projectId: '' } };
+  }
+  if (activeChatId === owner.chatId) {
+    if (owner.projectId && activeProjectId && owner.projectId !== activeProjectId) {
+      return { shouldPersist: false, shouldLoadChat: false, nextOwner: owner };
+    }
+    const resolvedProject = owner.projectId || activeProjectId;
+    return {
+      shouldPersist: Boolean(resolvedProject),
+      shouldLoadChat: false,
+      nextOwner: { chatId: activeChatId, projectId: resolvedProject },
+    };
+  }
+  return {
+    shouldPersist: Boolean(activeProjectId),
+    shouldLoadChat: true,
+    nextOwner: { chatId: activeChatId, projectId: activeProjectId },
+  };
+}
+
 function captureLocalTimezone(): void {
   try {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -40,56 +87,112 @@ function extractSessionPair(raw: unknown): { projectId: string; chatId: string }
 
 function adoptSession(
   raw: unknown,
-  lastSessionJsonRef: MutableRefObject<string>,
+  persistState: SessionPersistState,
   setActiveProjectId: React.Dispatch<React.SetStateAction<string>>,
   setActiveChatId: React.Dispatch<React.SetStateAction<string>>
 ): void {
   const { projectId, chatId } = extractSessionPair(raw);
-  if (projectId && chatId) lastSessionJsonRef.current = JSON.stringify({ projectId, chatId });
+  if (projectId && chatId) persistState.lastSessionJson = JSON.stringify({ projectId, chatId });
   if (projectId) setActiveProjectId((prev) => (prev === projectId ? prev : projectId));
   if (chatId) setActiveChatId((prev) => (prev === chatId ? prev : chatId));
 }
 
-function writePrunedTabSession(
+function recordOwnWriteEcho(echoes: Map<string, number>, json: string): void {
+  echoes.set(json, (echoes.get(json) || 0) + 1);
+  if (echoes.size > 20) {
+    const oldest = echoes.keys().next().value;
+    if (oldest !== undefined) echoes.delete(oldest);
+  }
+}
+
+function consumeOwnWriteEcho(echoes: Map<string, number>, json: string): boolean {
+  const count = echoes.get(json) || 0;
+  if (count <= 0) return false;
+  if (count === 1) echoes.delete(json);
+  else echoes.set(json, count - 1);
+  return true;
+}
+
+function buildPrunedTabSessions(
   existing: Record<string, unknown>,
   liveIds: Set<string> | null,
   tabId: number,
   session: { projectId: string; chatId: string }
-): void {
+): Record<string, unknown> {
   const pruned: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(existing)) {
     if (!liveIds || liveIds.has(k)) pruned[k] = v;
   }
   pruned[String(tabId)] = session;
-  chrome.storage.local.set({ araActiveSessions: pruned });
+  return pruned;
 }
 
-function persistTabSession(
+function queryAllTabIds(): Promise<Set<string> | null> {
+  if (!chrome.tabs?.query) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    chrome.tabs.query({}, (allTabs) => {
+      resolve(new Set((allTabs || []).map((t) => String(t.id))));
+    });
+  });
+}
+
+async function withStorageLock<T>(task: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  if (locks && typeof locks.request === 'function') {
+    return await locks.request('ara-active-sessions', () => task());
+  }
+  return await task();
+}
+
+async function writeTabSessionLocked(
+  tabId: number,
+  session: { projectId: string; chatId: string },
+  json: string,
+  seq: number,
+  state: SessionPersistState
+): Promise<void> {
+  if (seq !== state.writeSeq) return;
+  const r = await chrome.storage.local.get(['araActiveSessions']);
+  if (seq !== state.writeSeq) return;
+  const raw = r?.araActiveSessions;
+  const existing = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const liveIds = await queryAllTabIds();
+  if (seq !== state.writeSeq) return;
+  const pruned = buildPrunedTabSessions(existing, liveIds, tabId, session);
+  recordOwnWriteEcho(state.ownWriteEchoes, json);
+  try {
+    await Promise.resolve(chrome.storage.local.set({ araActiveSessions: pruned }));
+  } catch (err) {
+    consumeOwnWriteEcho(state.ownWriteEchoes, json);
+    throw err;
+  }
+}
+
+export function persistTabSession(
   projectId: string,
   chatId: string,
   myTabIdRef: MutableRefObject<number | null>,
-  lastSessionJsonRef: MutableRefObject<string>
-): void {
-  if (typeof chrome === 'undefined' || !chrome.storage || !projectId) return;
+  state: SessionPersistState
+): Promise<void> {
+  if (typeof chrome === 'undefined' || !chrome.storage || !projectId) return Promise.resolve();
   const session = { projectId, chatId };
   const json = JSON.stringify(session);
-  if (json === lastSessionJsonRef.current) return;
-  lastSessionJsonRef.current = json;
-  chrome.storage.local.set({ araLastActiveSession: session });
+  if (json === state.lastSessionJson) return state.queue;
+  state.lastSessionJson = json;
+  const seq = ++state.writeSeq;
+  Promise.resolve(chrome.storage.local.set({ araLastActiveSession: session })).catch(() => {});
 
   const tabId = myTabIdRef.current;
-  if (tabId == null) return;
-  chrome.storage.local.get(['araActiveSessions']).then((r) => {
-    const raw = r.araActiveSessions;
-    const existing = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-    if (chrome.tabs?.query) {
-      chrome.tabs.query({}, (allTabs) => {
-        writePrunedTabSession(existing, new Set((allTabs || []).map((t) => String(t.id))), tabId, session);
-      });
-    } else {
-      writePrunedTabSession(existing, null, tabId, session);
+  if (tabId == null) return state.queue;
+  state.queue = state.queue.then(async () => {
+    if (seq !== state.writeSeq) return;
+    try {
+      await withStorageLock(() => writeTabSessionLocked(tabId, session, json, seq, state));
+    } catch {
+      /* ignore storage errors so serialized queue never stalls */
     }
   });
+  return state.queue;
 }
 
 function resolveTabId(cb: (tabId: number | null) => void): void {
@@ -105,7 +208,7 @@ function resolveTabId(cb: (tabId: number | null) => void): void {
 function hydrateInitialTabSession(
   sessionKey: string | null,
   isCancelled: () => boolean,
-  lastSessionJsonRef: MutableRefObject<string>,
+  persistState: SessionPersistState,
   setActiveProjectId: React.Dispatch<React.SetStateAction<string>>,
   setActiveChatId: React.Dispatch<React.SetStateAction<string>>
 ): void {
@@ -113,13 +216,13 @@ function hydrateInitialTabSession(
     if (isCancelled()) return;
     const sessions = r.araActiveSessions as Record<string, unknown> | undefined;
     const perTab = sessionKey ? sessions?.[sessionKey] : null;
-    adoptSession(perTab || r.araLastActiveSession, lastSessionJsonRef, setActiveProjectId, setActiveChatId);
+    adoptSession(perTab || r.araLastActiveSession, persistState, setActiveProjectId, setActiveChatId);
   });
 }
 
-function createTabSessionChangeListener(
+export function createTabSessionChangeListener(
   sessionKey: string | null,
-  lastSessionJsonRef: MutableRefObject<string>,
+  persistState: SessionPersistState,
   setActiveProjectId: React.Dispatch<React.SetStateAction<string>>,
   setActiveChatId: React.Dispatch<React.SetStateAction<string>>
 ): (changes: Record<string, chrome.storage.StorageChange>, area: string) => void {
@@ -127,15 +230,17 @@ function createTabSessionChangeListener(
     if (area !== 'local' || !sessionKey || !('araActiveSessions' in changes)) return;
     const newEntry = (changes.araActiveSessions?.newValue as Record<string, unknown> | undefined)?.[sessionKey];
     const oldEntry = (changes.araActiveSessions?.oldValue as Record<string, unknown> | undefined)?.[sessionKey];
-    if (JSON.stringify(newEntry) !== JSON.stringify(oldEntry)) {
-      adoptSession(newEntry, lastSessionJsonRef, setActiveProjectId, setActiveChatId);
+    const newJson = JSON.stringify(newEntry);
+    if (newJson && consumeOwnWriteEcho(persistState.ownWriteEchoes, newJson)) return;
+    if (newJson !== JSON.stringify(oldEntry) && newJson !== persistState.lastSessionJson) {
+      adoptSession(newEntry, persistState, setActiveProjectId, setActiveChatId);
     }
   };
 }
 
 function subscribeTabSessionSync(
   myTabIdRef: MutableRefObject<number | null>,
-  lastSessionJsonRef: MutableRefObject<string>,
+  persistState: SessionPersistState,
   setActiveProjectId: React.Dispatch<React.SetStateAction<string>>,
   setActiveChatId: React.Dispatch<React.SetStateAction<string>>
 ): (() => void) | undefined {
@@ -148,8 +253,8 @@ function subscribeTabSessionSync(
     if (cancelled) return;
     myTabIdRef.current = tabId;
     const sessionKey = tabId != null ? String(tabId) : null;
-    hydrateInitialTabSession(sessionKey, () => cancelled, lastSessionJsonRef, setActiveProjectId, setActiveChatId);
-    onChanged = createTabSessionChangeListener(sessionKey, lastSessionJsonRef, setActiveProjectId, setActiveChatId);
+    hydrateInitialTabSession(sessionKey, () => cancelled, persistState, setActiveProjectId, setActiveChatId);
+    onChanged = createTabSessionChangeListener(sessionKey, persistState, setActiveProjectId, setActiveChatId);
     chrome.storage.onChanged.addListener(onChanged);
   });
 
@@ -190,19 +295,26 @@ function subscribeWindowSyncBroadcast(ctxRef: MutableRefObject<UseSessionSyncArg
 export function useSessionSync(args: UseSessionSyncArgs): void {
   const ctxRef = useRef(args);
   ctxRef.current = args;
-  const lastSessionJsonRef = useRef<string>('');
+  const persistStateRef = useRef<SessionPersistState | null>(null);
+  if (!persistStateRef.current) persistStateRef.current = createSessionPersistState();
+  const chatOwnerRef = useRef<ChatOwnerState>({ chatId: '', projectId: '' });
   const myTabIdRef = useRef<number | null>(null);
   const { activeProjectId, activeChatId, setActiveProjectId, setActiveChatId, loadChatHistory, resumeMirror } = args;
 
   useEffect(
-    () => subscribeTabSessionSync(myTabIdRef, lastSessionJsonRef, setActiveProjectId, setActiveChatId),
+    () => subscribeTabSessionSync(myTabIdRef, persistStateRef.current!, setActiveProjectId, setActiveChatId),
     [setActiveChatId, setActiveProjectId]
   );
 
   useEffect(() => {
-    if (!activeChatId) return;
-    persistTabSession(activeProjectId, activeChatId, myTabIdRef, lastSessionJsonRef);
-    loadChatHistory(activeChatId).then(() => resumeMirror(activeChatId));
+    const step = evaluateSessionTransition(chatOwnerRef.current, activeProjectId, activeChatId);
+    chatOwnerRef.current = step.nextOwner;
+    if (step.shouldPersist) {
+      void persistTabSession(activeProjectId, activeChatId, myTabIdRef, persistStateRef.current!);
+    }
+    if (step.shouldLoadChat) {
+      loadChatHistory(activeChatId).then(() => resumeMirror(activeChatId));
+    }
   }, [activeChatId, activeProjectId, loadChatHistory, resumeMirror]);
 
   useEffect(() => {

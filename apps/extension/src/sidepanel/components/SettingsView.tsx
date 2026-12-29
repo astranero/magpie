@@ -81,6 +81,7 @@ function toStorageProps(props: SettingsViewProps): StorageSectionProps {
     setSyncResearchSources: props.setSyncResearchSources,
     forceResync: props.forceResync,
     reconcileFromDrive: props.reconcileFromDrive,
+    driveBusy: props.driveBusy,
   };
 }
 

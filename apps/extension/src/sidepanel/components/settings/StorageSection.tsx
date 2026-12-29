@@ -22,6 +22,7 @@ export type StorageSectionProps = Pick<
   | 'setSyncResearchSources'
   | 'forceResync'
   | 'reconcileFromDrive'
+  | 'driveBusy'
 >;
 
 function confirmAndReindexLibrary(): void {
@@ -199,6 +200,7 @@ const GoogleDriveSyncControls: React.FC<{
   setSyncResearchSources: (val: boolean) => void;
   forceResync: () => void;
   reconcileFromDrive: () => void;
+  driveBusy?: boolean;
 }> = ({
   folderName,
   setFolderName,
@@ -207,6 +209,7 @@ const GoogleDriveSyncControls: React.FC<{
   setSyncResearchSources,
   forceResync,
   reconcileFromDrive,
+  driveBusy,
 }) => (
   <div className="space-y-3 pt-2">
     <div className="space-y-1.5">
@@ -230,6 +233,7 @@ const GoogleDriveSyncControls: React.FC<{
     <Button
       variant="outline"
       size="sm"
+      disabled={driveBusy}
       className="w-full rounded-lg font-medium text-xs mt-1"
       onClick={forceResync}
     >
@@ -238,6 +242,7 @@ const GoogleDriveSyncControls: React.FC<{
     <Button
       variant="outline"
       size="sm"
+      disabled={driveBusy}
       className="w-full rounded-lg font-medium text-xs mt-1"
       onClick={reconcileFromDrive}
     >
@@ -266,6 +271,7 @@ export const StorageSection: React.FC<StorageSectionProps> = ({
   setSyncResearchSources,
   forceResync,
   reconcileFromDrive,
+  driveBusy,
 }) => (
   <Section
     id="storage"
@@ -290,6 +296,7 @@ export const StorageSection: React.FC<StorageSectionProps> = ({
         setSyncResearchSources={setSyncResearchSources}
         forceResync={forceResync}
         reconcileFromDrive={reconcileFromDrive}
+        driveBusy={driveBusy}
       />
     )}
   </Section>

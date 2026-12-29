@@ -20,36 +20,21 @@ import {
   buildSettingsViewProps,
 } from './hooks/viewProps';
 
+import { reloadableImport } from './App-chunk-reload';
+
 // Lazy-load view components — they're heavy (markdown renderer, KaTeX, icons)
 // and only one view is visible at a time. Code-splitting shaves ~600 KB from
 // the initial sidepanel bundle.
 //
 // `reloadableImport` self-heals stale chunk hashes after a rebuild by reloading
-// the panel ONCE (guarded via sessionStorage to avoid reload loops).
-const CHUNK_RELOAD_KEY = 'magpie-chunk-reload';
-function reloadableImport<T>(factory: () => Promise<T>): Promise<T> {
-  return factory().then((mod) => {
-    try { sessionStorage.removeItem(CHUNK_RELOAD_KEY); } catch { /* ignore */ }
-    return mod;
-  }).catch((err) => {
-    let already = false;
-    try { already = sessionStorage.getItem(CHUNK_RELOAD_KEY) === '1'; } catch { /* private mode */ }
-    if (!already && typeof location !== 'undefined') {
-      try { sessionStorage.setItem(CHUNK_RELOAD_KEY, '1'); } catch { /* ignore */ }
-      location.reload();
-      return new Promise<T>(() => {});
-    }
-    throw err;
-  });
-}
-
-const LoreView = lazy(() => reloadableImport(() => import('./components/LoreView').then((m) => ({ default: m.LoreView }))));
-const LinkPreview = lazy(() => reloadableImport(() => import('./components/LinkPreview').then((m) => ({ default: m.LinkPreview }))));
-const DriveImportDialog = lazy(() => reloadableImport(() => import('./components/DriveImportDialog').then((m) => ({ default: m.DriveImportDialog }))));
-const ChatView = lazy(() => reloadableImport(() => import('./components/ChatView').then((m) => ({ default: m.ChatView }))));
-const SettingsView = lazy(() => reloadableImport(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))));
-const DocumentView = lazy(() => reloadableImport(() => import('./components/DocumentView').then((m) => ({ default: m.DocumentView }))));
-const DeckView = lazy(() => reloadableImport(() => import('./components/DeckView').then((m) => ({ default: m.DeckView }))));
+// the panel ONCE per chunk per build stamp (see App-chunk-reload.ts).
+const LoreView = lazy(() => reloadableImport('LoreView', () => import('./components/LoreView').then((m) => ({ default: m.LoreView }))));
+const LinkPreview = lazy(() => reloadableImport('LinkPreview', () => import('./components/LinkPreview').then((m) => ({ default: m.LinkPreview }))));
+const DriveImportDialog = lazy(() => reloadableImport('DriveImportDialog', () => import('./components/DriveImportDialog').then((m) => ({ default: m.DriveImportDialog }))));
+const ChatView = lazy(() => reloadableImport('ChatView', () => import('./components/ChatView').then((m) => ({ default: m.ChatView }))));
+const SettingsView = lazy(() => reloadableImport('SettingsView', () => import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))));
+const DocumentView = lazy(() => reloadableImport('DocumentView', () => import('./components/DocumentView').then((m) => ({ default: m.DocumentView }))));
+const DeckView = lazy(() => reloadableImport('DeckView', () => import('./components/DeckView').then((m) => ({ default: m.DeckView }))));
 
 function ToastBanner({ toast, onDismiss }: { toast: ToastState | null; onDismiss: () => void }) {
   if (!toast) return null;

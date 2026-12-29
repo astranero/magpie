@@ -10,7 +10,7 @@ import {
   Lightbulb,
   CheckCircle2,
 } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Button } from '../../../components/ui/button';
 import { Flashcard } from '../../types';
 
 const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
@@ -193,8 +193,8 @@ export const FlashcardFace: React.FC<{
     <button
       type="button"
       onClick={onToggleFlip}
+      aria-pressed={flipped}
       className="w-full max-w-md min-h-[220px] rounded-2xl border border-border bg-card shadow-card p-6 flex flex-col items-center justify-center text-center transition-transform motion-reduce:transition-none active:scale-[0.99] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      aria-label={flipped ? 'Answer — click to see the question' : 'Question — click to reveal the answer'}
     >
       <span className="text-[10px] uppercase tracking-wide text-muted-foreground mb-2">
         {flipped ? 'Answer' : 'Question'}
@@ -208,6 +208,9 @@ export const FlashcardFace: React.FC<{
           {card.hint}
         </span>
       )}
+      <span className="sr-only">
+        {flipped ? ' — click to see the question' : ' — click to reveal the answer'}
+      </span>
     </button>
   );
 };

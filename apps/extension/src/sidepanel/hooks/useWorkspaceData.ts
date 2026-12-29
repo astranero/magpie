@@ -29,7 +29,11 @@ interface WorkspaceCtx extends UseWorkspaceDataArgs {
   setActiveDocumentId: React.Dispatch<React.SetStateAction<string | null>>;
   setHighlightAnchorId: React.Dispatch<React.SetStateAction<string | null>>;
   setCapturing: React.Dispatch<React.SetStateAction<boolean>>;
+  hydratedGlobalDocIdsRef: MutableRefObject<string[]>;
+  openDocReqIdRef: MutableRefObject<number>;
 }
+
+const MAGPIE_IMG_REF_RE = /magpie-img:\/\/([^\s)"'>]+)/g;
 
 async function resolveFullDocContent(doc: LocalDocument): Promise<string> {
   let content = doc.content || '';
@@ -39,10 +43,8 @@ async function resolveFullDocContent(doc: LocalDocument): Promise<string> {
   if (!content || !content.includes('magpie-img://')) return content;
   const imgRes = await msg('LIST_DOC_IMAGES', { docId: doc.id }).catch(() => null);
   const imgs = ((imgRes as { images?: Array<{ imgId: string; dataUrl: string }> } | null)?.images || []);
-  for (const im of imgs) {
-    content = content.split(`magpie-img://${im.imgId}`).join(im.dataUrl);
-  }
-  return content;
+  const dataUrlById = new Map(imgs.map((im) => [im.imgId, im.dataUrl]));
+  return content.replace(MAGPIE_IMG_REF_RE, (match, id: string) => dataUrlById.get(id) ?? match);
 }
 
 function triggerMarkdownDownload(title: string, content: string): void {
@@ -55,10 +57,46 @@ function triggerMarkdownDownload(title: string, content: string): void {
   URL.revokeObjectURL(url);
 }
 
-function upsertHydratedDocLru(prev: LocalDocument[], full: LocalDocument): LocalDocument[] {
-  const filtered = prev.filter((d) => d.id !== full.id);
-  const next = [...filtered, full];
-  return next.length > 5 ? next.slice(next.length - 5) : next;
+export const MAX_HYDRATED_GLOBAL_DOCS = 5;
+
+export function stripToFrontmatter(content: string | undefined): string {
+  const c = content || '';
+  if (!c.startsWith('---')) return '';
+  const end = c.indexOf('\n---', 3);
+  return end === -1 ? c.slice(0, 600) : c.slice(0, end + 4);
+}
+
+export function advanceHydratedLru(
+  hydratedIds: string[],
+  docId: string,
+  maxHydrated = MAX_HYDRATED_GLOBAL_DOCS
+): { nextLru: string[]; evicted: Set<string> } {
+  const nextLru = [...hydratedIds.filter((id) => id !== docId), docId];
+  const evicted = new Set<string>();
+  while (nextLru.length > maxHydrated) {
+    const oldest = nextLru.shift();
+    if (oldest) evicted.add(oldest);
+  }
+  return { nextLru, evicted };
+}
+
+export function applyHydratedDocUpdate(
+  prev: LocalDocument[],
+  full: LocalDocument,
+  evicted: ReadonlySet<string>
+): LocalDocument[] {
+  let found = false;
+  const next = prev.map((d) => {
+    if (d.id === full.id) {
+      found = true;
+      return full;
+    }
+    if (evicted.has(d.id)) {
+      return { ...d, content: stripToFrontmatter(d.content) };
+    }
+    return d;
+  });
+  return found ? next : [...next, full];
 }
 
 async function runLoadProjects(ctx: WorkspaceCtx): Promise<void> {
@@ -78,12 +116,13 @@ async function runLoadProjects(ctx: WorkspaceCtx): Promise<void> {
   }
 }
 
-async function runLoadChats(ctx: WorkspaceCtx, projectId: string): Promise<void> {
+async function runLoadChats(ctxRef: MutableRefObject<WorkspaceCtx>, projectId: string): Promise<void> {
   const res = await msg('LIST_CHATS', { projectId });
   if (!res.success || !Array.isArray(res.chats)) return;
+  if (ctxRef.current.activeProjectId !== projectId) return;
   const ch = res.chats as Chat[];
-  if (ch.length === 0) { ctx.setActiveChatId(''); return; }
-  ctx.setActiveChatId((prev) => (prev && ch.some((c) => c.id === prev) ? prev : ch[0].id));
+  if (ch.length === 0) { ctxRef.current.setActiveChatId(''); return; }
+  ctxRef.current.setActiveChatId((prev) => (prev && ch.some((c) => c.id === prev) ? prev : ch[0].id));
 }
 
 async function runCreateNewProject(ctx: WorkspaceCtx): Promise<void> {
@@ -140,6 +179,27 @@ async function runSaveWorkspaceRules(ctx: WorkspaceCtx, rules: string): Promise<
   ctx.showToast('success', 'Workspace instructions saved');
 }
 
+export function mergeGlobalDocumentsPreservingHydrated(
+  prev: LocalDocument[],
+  incoming: LocalDocument[],
+  hydratedIds: readonly string[]
+): LocalDocument[] {
+  if (hydratedIds.length === 0) return incoming;
+  const hydratedSet = new Set(hydratedIds);
+  const prevHydrated = new Map<string, string>();
+  for (const d of prev) {
+    if (hydratedSet.has(d.id) && d.content) prevHydrated.set(d.id, d.content);
+  }
+  if (prevHydrated.size === 0) return incoming;
+  return incoming.map((d) => {
+    const existingContent = prevHydrated.get(d.id);
+    if (existingContent && (!d.content || d.content.length < existingContent.length)) {
+      return { ...d, content: existingContent };
+    }
+    return d;
+  });
+}
+
 async function runLoadDocuments(ctx: WorkspaceCtx, projectId: string): Promise<void> {
   const res = await msg('LIST_DOCUMENTS', { projectId });
   if (res.success && Array.isArray(res.documents)) {
@@ -149,7 +209,12 @@ async function runLoadDocuments(ctx: WorkspaceCtx, projectId: string): Promise<v
   }
   const globalRes = await msg('LIST_DOCUMENTS');
   if (globalRes.success && Array.isArray(globalRes.documents)) {
-    ctx.setGlobalDocuments(globalRes.documents as LocalDocument[]);
+    const incoming = globalRes.documents as LocalDocument[];
+    const incomingIds = new Set(incoming.map((d) => d.id));
+    ctx.hydratedGlobalDocIdsRef.current = ctx.hydratedGlobalDocIdsRef.current.filter((id) => incomingIds.has(id));
+    ctx.setGlobalDocuments((prev) =>
+      mergeGlobalDocumentsPreservingHydrated(prev, incoming, ctx.hydratedGlobalDocIdsRef.current)
+    );
   }
 }
 
@@ -160,13 +225,19 @@ async function runMutateDocumentLink(ctx: WorkspaceCtx, action: 'LINK_DOCUMENT' 
 }
 
 async function runOpenDocById(ctx: WorkspaceCtx, docId: string, anchorId?: string | null, returnView?: 'lore' | 'chat'): Promise<void> {
+  const reqId = ++ctx.openDocReqIdRef.current;
   const inProject = ctx.documents.find((d) => d.id === docId);
   if (!inProject?.content) {
     const res = await msg('GET_DOCUMENT', { docId });
+    if (reqId !== ctx.openDocReqIdRef.current) return;
     if (res.success && res.document) {
-      ctx.setGlobalDocuments((prev) => upsertHydratedDocLru(prev, res.document as LocalDocument));
+      const full = res.document as LocalDocument;
+      const { nextLru, evicted } = advanceHydratedLru(ctx.hydratedGlobalDocIdsRef.current, full.id);
+      ctx.hydratedGlobalDocIdsRef.current = nextLru;
+      ctx.setGlobalDocuments((prev) => applyHydratedDocUpdate(prev, full, evicted));
     }
   }
+  if (reqId !== ctx.openDocReqIdRef.current) return;
   if (returnView) ctx.docReturnViewRef.current = returnView;
   ctx.setActiveDocumentId(docId);
   ctx.setHighlightAnchorId(anchorId || null);
@@ -218,7 +289,7 @@ async function runCleanupOrphans(ctx: WorkspaceCtx): Promise<void> {
 
 function useWorkspaceCallbacks(ctxRef: MutableRefObject<WorkspaceCtx>) {
   const loadProjects = useCallback(() => runLoadProjects(ctxRef.current), [ctxRef]);
-  const loadChats = useCallback((projectId: string) => runLoadChats(ctxRef.current, projectId), [ctxRef]);
+  const loadChats = useCallback((projectId: string) => runLoadChats(ctxRef, projectId), [ctxRef]);
   const createNewProject = useCallback(() => runCreateNewProject(ctxRef.current), [ctxRef]);
   const handleProjectRenameSubmit = useCallback((title: string) => runRenameProject(ctxRef.current, title), [ctxRef]);
   const deleteProject = useCallback(() => runDeleteProject(ctxRef.current), [ctxRef]);
@@ -254,18 +325,20 @@ export function useWorkspaceData(args: UseWorkspaceDataArgs) {
   const [highlightAnchorId, setHighlightAnchorId] = useState<string | null>(null);
   const [loreSearchQuery, setLoreSearchQuery] = useState('');
   const [capturing, setCapturing] = useState(false);
+  const hydratedGlobalDocIdsRef = useRef<string[]>([]);
+  const openDocReqIdRef = useRef(0);
 
   const ctxRef = useRef<WorkspaceCtx>({
     ...args, projects, activeProjectId, confirmDeleteProjectId, documents,
     setProjects, setActiveProjectId, setActiveChatId, setEditingProjectId,
     setConfirmDeleteProjectId, setDocuments, setGlobalDocuments, setDocCount,
-    setActiveDocumentId, setHighlightAnchorId, setCapturing,
+    setActiveDocumentId, setHighlightAnchorId, setCapturing, hydratedGlobalDocIdsRef, openDocReqIdRef,
   });
   ctxRef.current = {
     ...args, projects, activeProjectId, confirmDeleteProjectId, documents,
     setProjects, setActiveProjectId, setActiveChatId, setEditingProjectId,
     setConfirmDeleteProjectId, setDocuments, setGlobalDocuments, setDocCount,
-    setActiveDocumentId, setHighlightAnchorId, setCapturing,
+    setActiveDocumentId, setHighlightAnchorId, setCapturing, hydratedGlobalDocIdsRef, openDocReqIdRef,
   };
 
   const actions = useWorkspaceCallbacks(ctxRef);

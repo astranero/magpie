@@ -15,7 +15,7 @@ function probeOneServer(
   srv: McpServerConfig,
   onHealth: (id: string, ok: boolean) => void,
 ): void {
-  if (!srv.healthUrl || !srv.enabled) return;
+  if (!srv.healthUrl || !srv.enabled || !isAllowedMcpUrl(srv.healthUrl)) return;
   fetch(srv.healthUrl, { method: 'GET', signal: AbortSignal.timeout(3000) })
     .then((r) => onHealth(srv.id, r.ok))
     .catch(() => onHealth(srv.id, false));

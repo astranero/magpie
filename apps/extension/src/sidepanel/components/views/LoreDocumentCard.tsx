@@ -2,6 +2,7 @@ import React from 'react';
 import { Download, ExternalLink, Trash2, Plus, Minus, BookOpen, FileText } from 'lucide-react';
 import { LocalDocument } from '../../types';
 import { LoreEmptyState, ResearchSourcesGroup } from './LoreViewParts';
+import { safeHttpUrl } from './documentHighlight';
 
 const DocActiveSwitch: React.FC<{
   doc: LocalDocument;
@@ -133,6 +134,7 @@ const DocActionRow: React.FC<{
   const visibility = deleteArmed
     ? 'opacity-100'
     : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100';
+  const safeUrl = safeHttpUrl(doc.url);
   return (
     <div className={`flex items-center gap-1 transition-opacity duration-200 shrink-0 ${visibility}`}>
       <DocLinkAction showLore={showLore} isLinked={isLinked} onLink={onLink} onUnlink={onUnlink} />
@@ -150,10 +152,11 @@ const DocActionRow: React.FC<{
       >
         <Download size={10} />
       </button>
-      {doc.url && (
+      {safeUrl && (
         <button
+          type="button"
           className="h-5 w-5 flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted rounded transition-colors"
-          onClick={() => window.open(doc.url, '_blank')}
+          onClick={() => window.open(safeUrl, '_blank', 'noopener,noreferrer')}
           title="Open original source"
         >
           <ExternalLink size={10} />

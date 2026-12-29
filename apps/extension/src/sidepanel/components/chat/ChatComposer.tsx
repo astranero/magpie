@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Image as ImageIcon, Loader2, Send, Sparkles, StopCircle, XCircle } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Button } from '../../../components/ui/button';
 import { paletteEntries, SlashCommand } from '../../../lib/commands';
 import { isImeComposing } from '../../../lib/ime';
 import { continueList } from '../../../lib/list-continue';
@@ -258,7 +258,8 @@ function applyListContinuation(
   return true;
 }
 
-interface PaletteKeyContext {
+export interface PaletteKeyContext {
+  input: string;
   matches: SlashCommand[];
   paletteIdx: number;
   setPaletteIdx: React.Dispatch<React.SetStateAction<number>>;
@@ -291,22 +292,34 @@ function handlePaletteNavigation(
   return false;
 }
 
-function handlePaletteKey(
+function commitPaletteSelection(
+  sel: SlashCommand,
+  autoSend: boolean,
+  ctx: PaletteKeyContext
+): void {
+  ctx.setInput(sel.cmd + (sel.takesArg ? ' ' : ''));
+  ctx.setPaletteIdx(0);
+  ctx.setPaletteDismissed(true);
+  if (autoSend && !sel.takesArg) requestAnimationFrame(() => ctx.send());
+}
+
+export function handlePaletteKey(
   e: React.KeyboardEvent<HTMLTextAreaElement>,
   ctx: PaletteKeyContext
 ): boolean {
   if (ctx.matches.length === 0) return false;
   if (handlePaletteNavigation(e, ctx)) return true;
+  if (e.shiftKey) return false;
 
-  const isCommit = e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey);
-  if (!isCommit) return false;
+  const isTab = e.key === 'Tab';
+  const isEnter = e.key === 'Enter';
+  if (!isTab && !isEnter) return false;
+
+  const sel = ctx.matches[ctx.paletteIdx];
+  if (!sel || (isTab && ctx.input === sel.cmd)) return false;
 
   e.preventDefault();
-  const sel = ctx.matches[ctx.paletteIdx];
-  if (!sel) return true;
-  ctx.setInput(sel.cmd + (sel.takesArg ? ' ' : ''));
-  ctx.setPaletteIdx(0);
-  if (e.key === 'Enter' && !sel.takesArg) requestAnimationFrame(() => ctx.send());
+  commitPaletteSelection(sel, isEnter, ctx);
   return true;
 }
 
@@ -394,6 +407,11 @@ const ChatInputPill: React.FC<ChatInputPillProps> = (p) => {
   );
 };
 
+function autoResizeTextarea(el: HTMLTextAreaElement): void {
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+}
+
 /** Bottom chat input bar with model toolbar, source mode controls, slash palette, and textarea. */
 export const ChatComposer: React.FC<ChatComposerProps> = (props) => {
   const [paletteIdx, setPaletteIdx] = useState(0);
@@ -403,6 +421,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = (props) => {
   const slashActive = props.input.startsWith('/') && !props.input.includes(' ') && !paletteDismissed;
   const paletteMatches = slashActive ? paletteEntries(props.input, props.customCommands) : [];
 
+  useEffect(() => { if (!props.input) setPaletteDismissed(false); }, [props.input]);
   useEffect(() => {
     if (slashActive) document.getElementById(`cmd-opt-${paletteIdx}`)?.scrollIntoView({ block: 'nearest' });
   }, [paletteIdx, slashActive]);
@@ -410,7 +429,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = (props) => {
   const handleSelectPalette = (c: SlashCommand) => {
     props.setInput(c.cmd + (c.takesArg ? ' ' : ''));
     setPaletteIdx(0);
-    setPaletteDismissed(false);
+    setPaletteDismissed(true);
     document.getElementById('chat-input')?.focus();
   };
 
@@ -418,14 +437,13 @@ export const ChatComposer: React.FC<ChatComposerProps> = (props) => {
     props.setInput(e.target.value);
     setPaletteIdx(0);
     setPaletteDismissed(false);
-    e.currentTarget.style.height = 'auto';
-    e.currentTarget.style.height = `${Math.min(e.currentTarget.scrollHeight, 160)}px`;
+    autoResizeTextarea(e.currentTarget);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (isImeComposing(e)) return;
     const ctx: PaletteKeyContext = {
-      matches: paletteMatches, paletteIdx, setPaletteIdx, setPaletteDismissed, setInput: props.setInput, send: props.send,
+      input: props.input, matches: paletteMatches, paletteIdx, setPaletteIdx, setPaletteDismissed, setInput: props.setInput, send: props.send,
     };
     if (handlePaletteKey(e, ctx)) return;
     if (e.key === 'Enter') handleEnterKey(e, props.input, props.setInput, props.send);

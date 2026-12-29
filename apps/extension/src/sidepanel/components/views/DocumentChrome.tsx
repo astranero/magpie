@@ -1,6 +1,6 @@
 import React, { RefObject, useEffect, useState } from 'react';
 import { ArrowLeft, ExternalLink, FileText, Check, Tag } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Button } from '../../../components/ui/button';
 import { LocalDocument, ResolvedCitation } from '../../types';
 import {
   ChunkHighlight,
@@ -8,6 +8,7 @@ import {
   formatFmKey,
   locateChunkInBody,
   prettyFmValue,
+  safeHttpUrl,
   stripFrontmatter,
 } from './documentHighlight';
 
@@ -29,10 +30,11 @@ export function useChunkHighlight(
       setHighlight(null);
       return;
     }
+    let alive = true;
     chrome.runtime.sendMessage(
       { action: 'GET_CHUNK_BY_ANCHOR', anchorId: highlightAnchorId },
       (res: ChunkResponse) => {
-        if (chrome.runtime.lastError) return;
+        if (!alive || chrome.runtime?.lastError) return;
         if (!res?.success || !res.chunk) {
           setHighlight(null);
           return;
@@ -41,13 +43,17 @@ export function useChunkHighlight(
         setHighlight(locateChunkInBody(fullText, res.chunk.text || ''));
       },
     );
+    return () => {
+      alive = false;
+    };
   }, [highlightAnchorId, document]);
 
   useEffect(() => {
     if (!highlight || !highlightRef.current) return;
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       highlightRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }, 100);
+    return () => clearTimeout(timer);
   }, [highlight, highlightRef]);
 
   return highlight;
@@ -87,12 +93,13 @@ export function useDocumentCitations(
 }
 
 const MetadataFieldValue: React.FC<{ fieldKey: string; value: string }> = ({ fieldKey, value }) => {
-  if (/^https?:\/\//.test(value)) {
+  const safeUrl = safeHttpUrl(value);
+  if (safeUrl) {
     return (
       <a
-        href={value}
+        href={safeUrl}
         target="_blank"
-        rel="noreferrer"
+        rel="noopener noreferrer"
         className="text-primary hover:underline break-all inline-flex items-center gap-1 group"
       >
         {value}
@@ -196,39 +203,42 @@ export const DocumentHeader: React.FC<{
   hostname: string | null;
   timeAgo: (iso: string) => string;
   onBack: () => void;
-}> = ({ document, hostname, timeAgo, onBack }) => (
-  <div className="flex items-center gap-2 px-3.5 py-2.5 border-b border-border bg-card shrink-0">
-    <Button variant="outline" size="sm" onClick={onBack} className="border border-primary/50 rounded-lg">
-      <ArrowLeft className="w-4 h-4 mr-2" />
-      Back
-    </Button>
-    {(document.bibtex || document.title) && <CiteButton document={document} />}
-    <div className="flex-1 min-w-0">
-      <h2 className="font-bold text-lg truncate" title={document.title}>
-        {document.title}
-      </h2>
-      <div className="text-xs text-muted-foreground flex gap-2 items-center mt-1">
-        {document.favicon && <img src={document.favicon} alt="" className="w-3 h-3 rounded-md" />}
-        {hostname ? (
-          <span className="truncate">{hostname}</span>
-        ) : (
-          <span className="truncate font-mono text-[10px]">Local</span>
-        )}
-        <span>•</span>
-        <span>{timeAgo(document.capturedAt)}</span>
+}> = ({ document, hostname, timeAgo, onBack }) => {
+  const externalUrl = hostname ? safeHttpUrl(document.url) : null;
+  return (
+    <div className="flex items-center gap-2 px-3.5 py-2.5 border-b border-border bg-card shrink-0">
+      <Button variant="outline" size="sm" onClick={onBack} className="border border-primary/50 rounded-lg">
+        <ArrowLeft className="w-4 h-4 mr-2" />
+        Back
+      </Button>
+      {(document.bibtex || document.title) && <CiteButton document={document} />}
+      <div className="flex-1 min-w-0">
+        <h2 className="font-bold text-lg truncate" title={document.title}>
+          {document.title}
+        </h2>
+        <div className="text-xs text-muted-foreground flex gap-2 items-center mt-1">
+          {document.favicon && <img src={document.favicon} alt="" className="w-3 h-3 rounded-md" />}
+          {hostname ? (
+            <span className="truncate">{hostname}</span>
+          ) : (
+            <span className="truncate font-mono text-[10px]">Local</span>
+          )}
+          <span>•</span>
+          <span>{timeAgo(document.capturedAt)}</span>
+        </div>
       </div>
+      {externalUrl && (
+        <a
+          href={externalUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="p-2 hover:bg-muted transition-colors rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          title="Open original URL"
+          aria-label="Open original URL"
+        >
+          <ExternalLink className="w-4 h-4 text-muted-foreground" />
+        </a>
+      )}
     </div>
-    {hostname && (
-      <a
-        href={document.url}
-        target="_blank"
-        rel="noreferrer"
-        className="p-2 hover:bg-muted transition-colors rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        title="Open original URL"
-        aria-label="Open original URL"
-      >
-        <ExternalLink className="w-4 h-4 text-muted-foreground" />
-      </a>
-    )}
-  </div>
-);
+  );
+};

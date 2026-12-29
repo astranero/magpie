@@ -12,7 +12,9 @@ import {
 
 type SourceMode = NonNullable<ChatViewProps['sourceMode']>;
 type ActiveProvider = 'byok' | 'copilot';
-type ProviderCatalog = ReturnType<typeof useProviderCatalogState>;
+export type ProviderCatalog = ReturnType<typeof useProviderCatalogState>;
+
+export const DEFAULT_CUSTOM_URL = 'https://openrouter.ai/api/v1';
 
 const SETTINGS_STORAGE_KEYS = [
   'driveFolderName', 'customUrl', 'customKey', 'customModel', 'customModels',
@@ -116,38 +118,45 @@ function hydrateSettingsFromStorage(r: Record<string, unknown>, target: Settings
   applyBooleanAndCliSettings(r, target);
 }
 
-interface StorageMirrorTarget {
+export interface StorageMirrorTarget {
   setCustomCommands: (v: SlashCommand[]) => void;
   setCopilotModels: (v: string[]) => void;
   setCopilotApiBase: (v: string) => void;
   setCustomModels: (v: string[]) => void;
   setActiveProvider: (v: ActiveProvider) => void;
   setCustomModel: (v: string) => void;
+  setCustomUrl: (v: string) => void;
+  setCustomKey: (v: string) => void;
+  setByokModels?: (v: string[]) => void;
+  setByokUrl?: (v: string) => void;
+  setByokKey?: (v: string) => void;
 }
 
 function applyArrayStorageChanges(
   changes: Record<string, chrome.storage.StorageChange>,
-  pairs: Array<[string, (v: string[]) => void]>
+  pairs: Array<[string, ((v: string[]) => void) | undefined]>
 ): void {
   for (const [key, setter] of pairs) {
-    if (key in changes && Array.isArray(changes[key]?.newValue)) {
-      setter(changes[key].newValue as string[]);
-    }
+    if (!setter || !(key in changes)) continue;
+    const next = changes[key]?.newValue;
+    if (Array.isArray(next)) setter(next as string[]);
+    else if (next === undefined) setter([]);
   }
 }
 
 function applyStringStorageChanges(
   changes: Record<string, chrome.storage.StorageChange>,
-  pairs: Array<[string, (v: string) => void]>
+  triples: Array<[string, ((v: string) => void) | undefined, string]>
 ): void {
-  for (const [key, setter] of pairs) {
-    if (key in changes && typeof changes[key]?.newValue === 'string') {
-      setter(changes[key].newValue as string);
-    }
+  for (const [key, setter, fallback] of triples) {
+    if (!setter || !(key in changes)) continue;
+    const next = changes[key]?.newValue;
+    if (typeof next === 'string') setter(next);
+    else if (next === undefined) setter(fallback);
   }
 }
 
-function applyProviderStorageChanges(
+export function applyProviderStorageChanges(
   changes: Record<string, chrome.storage.StorageChange>,
   target: StorageMirrorTarget
 ): void {
@@ -155,14 +164,20 @@ function applyProviderStorageChanges(
   applyArrayStorageChanges(changes, [
     ['copilotModels', target.setCopilotModels],
     ['customModels', target.setCustomModels],
+    ['byokModels', target.setByokModels],
   ]);
   applyStringStorageChanges(changes, [
-    ['copilotApiBase', target.setCopilotApiBase],
-    ['customModel', target.setCustomModel],
+    ['copilotApiBase', target.setCopilotApiBase, ''],
+    ['customModel', target.setCustomModel, ''],
+    ['customUrl', target.setCustomUrl, DEFAULT_CUSTOM_URL],
+    ['customKey', target.setCustomKey, ''],
+    ['byokUrl', target.setByokUrl, ''],
+    ['byokKey', target.setByokKey, ''],
   ]);
   if ('activeProvider' in changes) {
     const v = changes.activeProvider?.newValue;
     if (v === 'copilot' || v === 'byok') target.setActiveProvider(v);
+    else if (v === undefined) target.setActiveProvider('byok');
   }
 }
 
@@ -232,28 +247,44 @@ function selectChatModelAction(cat: ProviderCatalog, entry: { provider: ActivePr
   activateProviderModelAction(cat, entry.provider, entry.model, false);
 }
 
-async function refreshCopilotCatalog(cat: ProviderCatalog): Promise<void> {
+export async function refreshCopilotCatalog(getCat: () => ProviderCatalog): Promise<boolean> {
   const res = await msg('COPILOT_FETCH_MODELS');
-  if (!res.success) return;
+  if (!res.success) return false;
+  const cat = getCat();
+  if (cat.activeProvider !== 'copilot') return false;
   const models = res.models as string[];
   cat.setCopilotModels((c) => (sameStrings(c, models) ? c : models));
   cat.setCustomModels((c) => (sameStrings(c, models) ? c : models));
   const apiBase = (res.apiBase as string) || '';
   if (apiBase) cat.setCopilotApiBase((c) => (c === apiBase ? c : apiBase));
   await chrome.storage.local.set({ copilotModels: models, copilotApiBase: apiBase });
+  return true;
 }
 
-async function refreshByokCatalog(cat: ProviderCatalog, customUrl: string, customKey: string): Promise<void> {
-  if (!customUrl) return;
+export async function refreshByokCatalog(
+  getCat: () => ProviderCatalog,
+  customUrl: string,
+  customKey: string
+): Promise<boolean> {
+  if (!customUrl || customKey === '__copilot_sso__') return false;
   const res = await msg('FETCH_CUSTOM_MODELS', { url: customUrl, apiKey: customKey });
-  if (!res.success) return;
+  if (!res.success) return false;
+  const cat = getCat();
+  if (
+    cat.activeProvider !== 'byok' ||
+    cat.customUrl !== customUrl ||
+    cat.customKey !== customKey ||
+    cat.customKey === '__copilot_sso__'
+  ) {
+    return false;
+  }
   const models = res.models as string[];
   cat.setCustomModels((c) => (sameStrings(c, models) ? c : models));
-  if (customKey === '__copilot_sso__') return;
   cat.setByokModels((c) => (sameStrings(c, models) ? c : models));
   cat.setByokUrl((c) => (c === customUrl ? c : customUrl));
   cat.setByokKey((c) => (c === customKey ? c : customKey));
   await chrome.storage.local.set({ byokModels: models, byokUrl: customUrl, byokKey: customKey });
+  return true;
 }
 
 function applyFetchedCustomModels(models: string[], cat: ProviderCatalog): void {
@@ -288,7 +319,7 @@ async function fetchCustomModelsAction(cat: ProviderCatalog, showToast: ShowToas
 }
 
 function useProviderCatalogState() {
-  const [customUrl, setCustomUrl] = useState('https://openrouter.ai/api/v1');
+  const [customUrl, setCustomUrl] = useState(DEFAULT_CUSTOM_URL);
   const [customKey, setCustomKey] = useState('');
   const [customModel, setCustomModel] = useState('');
   const [visionModel, setVisionModel] = useState('');
@@ -338,7 +369,7 @@ function usePreferenceState() {
   };
 }
 
-function useProviderActions(cat: ProviderCatalog, showToast: ShowToastFn) {
+function useProviderActions(cat: ProviderCatalog, hydrated: boolean, showToast: ShowToastFn) {
   const catRef = useRef(cat);
   catRef.current = cat;
 
@@ -351,9 +382,10 @@ function useProviderActions(cat: ProviderCatalog, showToast: ShowToastFn) {
     []
   );
   const refreshProviderModels = useCallback(async () => {
-    if (cat.activeProvider === 'copilot') await refreshCopilotCatalog(catRef.current);
-    else await refreshByokCatalog(catRef.current, cat.customUrl, cat.customKey);
-  }, [cat.activeProvider, cat.customKey, cat.customUrl]);
+    if (!hydrated) return;
+    if (cat.activeProvider === 'copilot') await refreshCopilotCatalog(() => catRef.current);
+    else await refreshByokCatalog(() => catRef.current, cat.customUrl, cat.customKey);
+  }, [hydrated, cat.activeProvider, cat.customKey, cat.customUrl]);
 
   const fetchCustomModels = useCallback(
     () => fetchCustomModelsAction(catRef.current, showToast),
@@ -363,9 +395,14 @@ function useProviderActions(cat: ProviderCatalog, showToast: ShowToastFn) {
   return { activateProviderModel, selectChatModel, refreshProviderModels, fetchCustomModels };
 }
 
-function saveAllSettingsToStorage(cat: ProviderCatalog, pref: ReturnType<typeof usePreferenceState>): void {
-  if (typeof chrome === 'undefined' || !chrome.storage) return;
-  chrome.storage.local.set({
+export function saveAllSettingsToStorage(
+  cat: ProviderCatalog,
+  pref: ReturnType<typeof usePreferenceState>,
+  hydrated = true,
+  previousFolderName?: string
+): boolean {
+  if (!hydrated || typeof chrome === 'undefined' || !chrome.storage) return false;
+  const payload: Record<string, unknown> = {
     driveFolderName: pref.folderName,
     customUrl: cat.customUrl,
     customKey: cat.customKey,
@@ -379,7 +416,18 @@ function saveAllSettingsToStorage(cat: ProviderCatalog, pref: ReturnType<typeof 
     routeChatThroughCli: pref.routeChatThroughCli,
     cliCommandTemplate: pref.cliCommandTemplate,
     localMcpCompanionUrl: pref.localMcpCompanionUrl,
-  }, () => {});
+  };
+  if (cat.customKey !== '__copilot_sso__') {
+    cat.setByokUrl(cat.customUrl);
+    cat.setByokKey(cat.customKey);
+    payload.byokUrl = cat.customUrl;
+    payload.byokKey = cat.customKey;
+  }
+  chrome.storage.local.set(payload, () => {});
+  if (previousFolderName !== undefined && previousFolderName.trim() !== pref.folderName.trim()) {
+    chrome.storage.local.remove('driveFolderId', () => {});
+  }
+  return true;
 }
 
 function makePersistedSetter<T>(setter: (v: T) => void, key: string): (v: T) => void {
@@ -392,15 +440,31 @@ function makePersistedSetter<T>(setter: (v: T) => void, key: string): (v: T) => 
 export function useSettingsState(showToast: ShowToastFn) {
   const cat = useProviderCatalogState();
   const pref = usePreferenceState();
-  const providerActions = useProviderActions(cat, showToast);
+  const [hydrated, setHydrated] = useState(false);
+  const hydratedRef = useRef(false);
+  const savedFolderNameRef = useRef<string | undefined>(undefined);
+  const providerActions = useProviderActions(cat, hydrated, showToast);
   const stateRef = useRef({ cat, pref });
   stateRef.current = { cat, pref };
 
   useEffect(() => {
-    if (typeof chrome === 'undefined' || !chrome.storage) return undefined;
-    loadCustomSkills().then((cmds) => stateRef.current.pref.setCustomCommands(cmds));
+    if (typeof chrome === 'undefined' || !chrome.storage) {
+      hydratedRef.current = true;
+      setHydrated(true);
+      return undefined;
+    }
+    let cancelled = false;
+    loadCustomSkills().then((cmds) => {
+      if (!cancelled) stateRef.current.pref.setCustomCommands(cmds);
+    });
     chrome.storage.local.get(SETTINGS_STORAGE_KEYS, (r) => {
+      if (cancelled) return;
       hydrateSettingsFromStorage(r, { ...stateRef.current.cat, ...stateRef.current.pref });
+      savedFolderNameRef.current = typeof r.driveFolderName === 'string' && r.driveFolderName
+        ? r.driveFolderName
+        : stateRef.current.pref.folderName;
+      hydratedRef.current = true;
+      setHydrated(true);
     });
     const onChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
       if (area === 'local') {
@@ -408,10 +472,21 @@ export function useSettingsState(showToast: ShowToastFn) {
       }
     };
     chrome.storage.onChanged.addListener(onChanged);
-    return () => chrome.storage.onChanged.removeListener(onChanged);
+    return () => {
+      cancelled = true;
+      chrome.storage.onChanged.removeListener(onChanged);
+    };
   }, []);
 
-  const saveSettings = useCallback(() => saveAllSettingsToStorage(stateRef.current.cat, stateRef.current.pref), []);
+  const saveSettings = useCallback(() => {
+    const saved = saveAllSettingsToStorage(
+      stateRef.current.cat,
+      stateRef.current.pref,
+      hydratedRef.current,
+      savedFolderNameRef.current
+    );
+    if (saved) savedFolderNameRef.current = stateRef.current.pref.folderName;
+  }, []);
   const togglePageContext = useCallback(() => {
     const next = !stateRef.current.pref.includePageContext;
     stateRef.current.pref.setIncludePageContext(next);

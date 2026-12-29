@@ -26,7 +26,7 @@ function mcqOptionClass(done: boolean, chosen: boolean, isCorrect: boolean): str
   return 'border-border hover:bg-accent/50';
 }
 
-async function gradeQuestion(
+export async function gradeQuestion(
   q: QuizQuestion,
   onGrade: QuizCardProps['onGrade']
 ): Promise<Partial<QuizQuestion>> {
@@ -37,7 +37,6 @@ async function gradeQuestion(
     return {
       uiGrading: false,
       uiFeedback: "Couldn't grade that — check your model connection.",
-      uiVerdict: 'partial',
     };
   }
 }
@@ -169,6 +168,11 @@ const OpenQuestionBody: React.FC<{
           </button>
         </div>
       )}
+      {!done && q.uiFeedback && (
+        <p role="alert" className="text-[12px] text-amber-700 dark:text-amber-300">
+          {q.uiFeedback}
+        </p>
+      )}
       {done && <OpenQuestionVerdict q={q} />}
     </div>
   );
@@ -193,7 +197,7 @@ export const QuizCard: React.FC<QuizCardProps> = ({ quiz, onGrade }) => {
   const submitOpen = async (i: number) => {
     const q = state[i];
     if (!q.uiAnswer?.trim() || q.uiGrading) return;
-    patch(i, { uiGrading: true });
+    patch(i, { uiGrading: true, uiFeedback: undefined });
     patch(i, await gradeQuestion(q, onGrade));
   };
 
@@ -214,7 +218,7 @@ export const QuizCard: React.FC<QuizCardProps> = ({ quiz, onGrade }) => {
                 q={q}
                 onChange={val => patch(i, { uiAnswer: val })}
                 onSubmit={() => submitOpen(i)}
-                onReveal={() => patch(i, { uiVerdict: 'revealed' })}
+                onReveal={() => patch(i, { uiVerdict: 'revealed', uiFeedback: undefined })}
               />
             )}
           </li>
