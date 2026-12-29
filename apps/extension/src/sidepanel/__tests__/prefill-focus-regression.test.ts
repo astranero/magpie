@@ -260,4 +260,115 @@ describe('Deterministic cold-mount prefill focus & caret placement', () => {
 
     otherBtn.remove();
   });
+
+  it('focuses #chat-input on cold-mount Cmd/Ctrl+K and does not steal focus if ChatView remounts after handling', async () => {
+    installChromeMock();
+    let resolveChatChunk!: (mod: { default: React.FC<ChatViewProps> }) => void;
+    const LazyChatView = React.lazy(
+      () => new Promise<{ default: React.FC<ChatViewProps> }>((res) => { resolveChatChunk = res; }),
+    );
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+
+    const t = ((k: string) => k) as unknown as Parameters<typeof useSidepanelController>[0];
+    let triggerRemount!: () => void;
+    const Harness: React.FC = () => {
+      const [mountKey, setMountKey] = React.useState(0);
+      triggerRemount = () => setMountKey((k) => k + 1);
+      const ctrl = useSidepanelController(t, {
+        streamPortName: CHAT_STREAM_PORT,
+        runtimeAction: RUNTIME_ACTION,
+      });
+      const chatViewProps = buildChatViewProps(ctrl);
+      return React.createElement(
+        'div',
+        null,
+        React.createElement('button', { id: 'outside-ctrl', type: 'button' }, 'Outside'),
+        React.createElement(
+          Suspense,
+          { fallback: React.createElement('div', { 'data-testid': 'chat-loading' }, 'Loading…') },
+          React.createElement(LazyChatView, { key: mountKey, ...chatViewProps, modelEntries: [] }),
+        ),
+      );
+    };
+
+    await act(async () => {
+      root.render(React.createElement(Harness));
+      await Promise.resolve();
+    });
+
+    // Cmd/Ctrl+K fires while ChatView is still suspended, and animation frames elapse
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, cancelable: true }));
+      while (rafQueue.length > 0) rafQueue.shift()!(16);
+      await Promise.resolve();
+    });
+    expect(document.getElementById('chat-input')).toBeNull();
+
+    // Lazy ChatView resolves -> #chat-input gets focused deterministically
+    await act(async () => {
+      resolveChatChunk({ default: ChatView });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const textarea = document.getElementById('chat-input') as HTMLTextAreaElement | null;
+    expect(textarea).not.toBeNull();
+    expect(document.activeElement).toBe(textarea);
+
+    // Move focus outside and remount ChatView -> already-handled nonce must NOT steal focus
+    const outsideBtn = document.getElementById('outside-ctrl') as HTMLButtonElement;
+    outsideBtn.focus();
+    expect(document.activeElement).toBe(outsideBtn);
+    await act(async () => {
+      triggerRemount();
+      await Promise.resolve();
+    });
+    expect(document.activeElement).toBe(outsideBtn);
+
+    // Subsequent Cmd/Ctrl+K after acknowledgement still bumps a fresh monotonic nonce and focuses
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, cancelable: true }));
+      await Promise.resolve();
+    });
+    const remountedTextarea = document.getElementById('chat-input') as HTMLTextAreaElement | null;
+    expect(remountedTextarea).not.toBeNull();
+    expect(document.activeElement).toBe(remountedTextarea);
+  });
+
+  it('auto-resizes multi-line prefill on inactive-to-active transition and scrolls overflowed caret into view', () => {
+    const baseProps = {
+      input: '> Line 1\n> Line 2\n> Line 3\n\nExplain: ',
+      setInput: vi.fn(),
+      send: vi.fn(),
+      cancelTask: vi.fn(),
+      isGenerating: false,
+      hasDraftPlan: false,
+      activeSourceCount: 0,
+      sourceMode: 'auto' as const,
+      customCommands: [],
+      customModel: '',
+      modelEntries: [],
+    };
+
+    // Start hidden (scrollHeight=0 while display:none)
+    act(() => {
+      root.render(React.createElement(ChatComposer, { ...baseProps, isActive: false, focusInputNonce: 1 }));
+    });
+    const textarea = container.querySelector('#chat-input') as HTMLTextAreaElement;
+    expect(textarea.style.height).toBe('auto');
+
+    // Simulate layout becoming visible with tall multi-line content (> 160px cap)
+    Object.defineProperty(textarea, 'scrollHeight', { configurable: true, value: 240 });
+    textarea.scrollTop = 0;
+
+    act(() => {
+      root.render(React.createElement(ChatComposer, { ...baseProps, isActive: true, focusInputNonce: 1 }));
+    });
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.style.height).toBe('160px');
+    expect(textarea.scrollTop).toBe(240);
+  });
 });

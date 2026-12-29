@@ -26,6 +26,7 @@ describe('useSidepanelHotkeys', () => {
   function mountHarness(view: View, handlers: {
     setView: (v: View) => void;
     onCloseSubview: () => void;
+    onFocusChat?: () => void;
   }) {
     const Harness: React.FC = () => {
       useSidepanelHotkeys({ view, ...handlers });
@@ -74,6 +75,26 @@ describe('useSidepanelHotkeys', () => {
     expect(setView).toHaveBeenCalledWith('chat');
     expect(document.activeElement?.id).toBe('chat-input');
     rafSpy.mockRestore();
+  });
+
+  it('delegates Cmd/Ctrl+K and Cmd/Ctrl+1 focus to onFocusChat when provided without rAF', () => {
+    const setView = vi.fn();
+    const onCloseSubview = vi.fn();
+    const onFocusChat = vi.fn();
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
+    mountHarness('lore', { setView, onCloseSubview, onFocusChat });
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', ctrlKey: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', metaKey: true, cancelable: true }));
+    });
+
+    expect(setView).toHaveBeenNthCalledWith(1, 'chat');
+    expect(setView).toHaveBeenNthCalledWith(2, 'chat');
+    expect(setView).toHaveBeenNthCalledWith(3, 'lore');
+    expect(onFocusChat).toHaveBeenCalledTimes(2);
+    expect(rafSpy).not.toHaveBeenCalled();
   });
 
   it('closes document/flashcards subview on Escape when not typing in an input or modal dialog', () => {

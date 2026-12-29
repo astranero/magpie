@@ -38,5 +38,6 @@ describe('README.md command documentation parity (XC-19-11)', () => {
     expect(archSection).toContain('Side Panel');
     expect(archSection).toContain('Sidebar');
     expect(archSection).toContain('Slide-over Drawer');
+    expect(archSection).not.toMatch(/in-page on Firefox/i);
   });
 });

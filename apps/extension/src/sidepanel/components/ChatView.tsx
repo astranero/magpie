@@ -81,6 +81,8 @@ export interface ChatViewProps {
   isActive?: boolean;
   /** Monotonic nonce bumped when a caller wants #chat-input focused with caret at end. */
   focusInputNonce?: number;
+  /** Invoked once #chat-input fulfills focusInputNonce so callers can clear pending focus state. */
+  onFocusInputHandled?: (nonce: number) => void;
 
   /** True when the configured LLM endpoint is localhost (on-device) vs cloud. */
   llmEndpointLocal?: boolean;
@@ -155,6 +157,7 @@ function buildComposerProps(
     setInput: props.setInput,
     isActive: props.isActive,
     focusInputNonce: props.focusInputNonce,
+    onFocusInputHandled: props.onFocusInputHandled,
     send: props.send,
     cancelTask: props.cancelTask,
     clearChat: props.clearChat,

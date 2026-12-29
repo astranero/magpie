@@ -93,6 +93,7 @@ function toggleFirefoxSidebar(
 }
 
 async function openFallbackWindow(): Promise<boolean> {
+  if (typeof chrome === 'undefined') return false;
   const url = chrome.runtime?.getURL?.('sidepanel.html');
   if (!url) return false;
   if (chrome.windows?.create) {
@@ -118,7 +119,7 @@ async function dispatchInPageDrawerOrWindow(
   isKnownOpen: boolean,
   onStateChange: (open: boolean) => void
 ): Promise<boolean> {
-  if (typeof tabId === 'number' && chrome.tabs?.sendMessage) {
+  if (typeof tabId === 'number' && typeof chrome !== 'undefined' && chrome.tabs?.sendMessage) {
     const action = mode === 'open' ? 'OPEN_INPAGE_DRAWER' : 'TOGGLE_INPAGE_DRAWER';
     try {
       const res = await chrome.tabs.sendMessage(tabId, { action }) as

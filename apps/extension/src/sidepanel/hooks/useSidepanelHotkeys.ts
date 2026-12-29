@@ -12,6 +12,7 @@ export interface UseSidepanelHotkeysArgs {
   view: View;
   setView: (v: View) => void;
   onCloseSubview: () => void;
+  onFocusChat?: () => void;
 }
 
 const VIEW_BY_DIGIT: Record<string, View> = {
@@ -41,21 +42,30 @@ function focusChatComposerSoon(): void {
   });
 }
 
+function requestChatComposerFocus(onFocusChat?: () => void): void {
+  if (onFocusChat) {
+    onFocusChat();
+    return;
+  }
+  focusChatComposerSoon();
+}
+
 function handleModChord(
   e: KeyboardEvent,
-  setView: (v: View) => void
+  setView: (v: View) => void,
+  onFocusChat?: () => void,
 ): boolean {
   const targetView = VIEW_BY_DIGIT[e.key];
   if (targetView) {
     e.preventDefault();
     setView(targetView);
-    if (targetView === 'chat') focusChatComposerSoon();
+    if (targetView === 'chat') requestChatComposerFocus(onFocusChat);
     return true;
   }
   if (e.key.toLowerCase() === 'k') {
     e.preventDefault();
     setView('chat');
-    focusChatComposerSoon();
+    requestChatComposerFocus(onFocusChat);
     return true;
   }
   return false;
@@ -79,8 +89,8 @@ export function useSidepanelHotkeys(args: UseSidepanelHotkeysArgs): void {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeComposing(e) || e.defaultPrevented || hasOpenModalDialog()) return;
-      const { view, setView, onCloseSubview } = ref.current;
-      if (isPlainModChord(e) && handleModChord(e, setView)) return;
+      const { view, setView, onCloseSubview, onFocusChat } = ref.current;
+      if (isPlainModChord(e) && handleModChord(e, setView, onFocusChat)) return;
       if (shouldCloseSubviewOnEscape(e, view)) {
         e.preventDefault();
         onCloseSubview();

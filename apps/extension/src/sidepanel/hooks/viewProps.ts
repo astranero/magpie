@@ -177,6 +177,7 @@ export function buildChatViewProps(ctrl: SidepanelController): Omit<ChatViewProp
     researching: ctrl.research.researching,
     isActive: ctrl.panel.view === 'chat',
     focusInputNonce: ctrl.chatFocusNonce,
+    onFocusInputHandled: ctrl.ackChatFocus,
     llmEndpointLocal: isLocalLlmEndpoint(ctrl.settings.customUrl),
     researchLogs: ctrl.research.researchLogs,
     documents: ctrl.workspace.documents,

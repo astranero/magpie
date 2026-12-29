@@ -173,10 +173,10 @@ Chromium's **Side Panel**, Firefox's **Sidebar**, or Safari's **Slide-over
 Drawer**.
 
 ```
-Background Engine         Panel UI                 Compute / Parsing
-(SW on Chromium;          (Side Panel · Sidebar    (Offscreen on Chromium;
- unified Background Page   · Slide-over Drawer)     in-page on Firefox/Safari)
- on Firefox & Safari)
+Background Engine        Panel UI                 Compute / Parsing
+(SW on Chromium;         (Side Panel · Sidebar    (Offscreen on Chromium;
+ unified Background Page  · Slide-over Drawer)     in-process in Background
+ on Firefox & Safari)                              Page on Firefox & Safari)
 ┌──────────────────┐     ┌──────────────────┐     ┌──────────────────┐
 │ Chat streaming   │     │ ChatView         │     │ PDF parser       │
 │ Research agents  │     │ SettingsView     │     │ HTML parser      │

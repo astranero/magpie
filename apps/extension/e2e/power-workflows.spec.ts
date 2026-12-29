@@ -144,11 +144,19 @@ test('keyboard shortcuts, bulk source toggle, in-doc find, ask-about-source, and
   await expect(findInput).toBeHidden();
   await expect(page.getByRole('button', { name: 'Ask Vesper about this source' })).toBeVisible();
 
-  // Click Ask Vesper about this source -> jumps to Chat with pre-filled prompt
+  // Click Ask Vesper about this source -> jumps to Chat with pre-filled prompt, focus, and caret at end
   await page.getByRole('button', { name: 'Ask Vesper about this source' }).click();
   const chatInput = page.locator('#chat-input');
   await expect(chatInput).toBeVisible({ timeout: 8000 });
   await expect(chatInput).toHaveValue(/Regarding "electrolytes"/);
+  await expect(chatInput).toBeFocused();
+  const docCaret = await chatInput.evaluate((el: HTMLTextAreaElement) => ({
+    start: el.selectionStart,
+    end: el.selectionEnd,
+    len: el.value.length,
+  }));
+  expect(docCaret.start).toBe(docCaret.len);
+  expect(docCaret.end).toBe(docCaret.len);
 
   // 4. Send question, verify Export button + Save Note saves answer straight into workspace sources!
   await chatInput.fill('Summarize sulfide conductivity');
@@ -174,4 +182,33 @@ test('keyboard shortcuts, bulk source toggle, in-doc find, ask-about-source, and
   await expect(page.getByText(/Keyboard Shortcuts/i).first()).toBeVisible({ timeout: 8000 });
 
   await page.close();
+});
+
+test('cold-open pending ask-selection prefill focuses #chat-input with caret at end', async () => {
+  const prompt = '> Argyrodite solid electrolytes reach 12.4 mS/cm.\n\nExplain and analyze this excerpt: ';
+  const sw = context.serviceWorkers()[0];
+  await sw.evaluate(async (text) => {
+    const g = globalThis as unknown as {
+      chrome: { storage: { session?: { set: (items: Record<string, unknown>) => Promise<void> }; local: { set: (items: Record<string, unknown>) => Promise<void> } } };
+    };
+    const store = g.chrome.storage.session ?? g.chrome.storage.local;
+    await store.set({ 'vesper-pending-ask-prompt': { text, createdAt: Date.now() } });
+  }, prompt);
+
+  const coldPage = await context.newPage();
+  await coldPage.setViewportSize({ width: 400, height: 720 });
+  await coldPage.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+
+  const chatInput = coldPage.locator('#chat-input');
+  await expect(chatInput).toHaveValue(prompt, { timeout: 10000 });
+  await expect(chatInput).toBeFocused();
+  const caret = await chatInput.evaluate((el: HTMLTextAreaElement) => ({
+    start: el.selectionStart,
+    end: el.selectionEnd,
+    len: el.value.length,
+  }));
+  expect(caret.start).toBe(prompt.length);
+  expect(caret.end).toBe(prompt.length);
+
+  await coldPage.close();
 });

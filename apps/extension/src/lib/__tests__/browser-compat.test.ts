@@ -158,4 +158,14 @@ describe('browser-compat cross-browser runtime adapter', () => {
     expect(await openBrowserPanel(9, onState, false)).toBe(true);
     expect(createWindow).toHaveBeenCalledTimes(1);
   });
+
+  it('returns false safely instead of throwing when global chrome is undefined', async () => {
+    const g = globalThis as Record<string, unknown>;
+    delete g.chrome;
+    delete g.browser;
+    const onState = vi.fn();
+    expect(await openBrowserPanel(9, onState, false)).toBe(false);
+    expect(await openOrToggleBrowserPanel(9, false, onState)).toBe(false);
+    expect(onState).not.toHaveBeenCalled();
+  });
 });
