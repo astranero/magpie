@@ -62,4 +62,35 @@ describe('verifyFaithfulness', () => {
     expect(r.dropped).toBe(0);
     expect(r.text).toBe(src);
   });
+
+  it('preserves Markdown indentation, code blocks, and trailing hard breaks when dropping anchors', async () => {
+    const rerank = async (_claim: string, evidences: string[]) =>
+      evidences.map(e => (e.includes('banana') ? -6 : 2));
+
+    const src = [
+      '- Parent item',
+      '  - Nested supported [b.s2.p3] and unsupported [c.s0.p0].',
+      '    - Deep item with hard break  ',
+      '      continuation line',
+      '  - Inline drop [c.s0.p0] keeps spacing.',
+      '  - Hard break after drop [c.s0.p0]  ',
+      '    next line',
+      '',
+      '    const code  =  42;',
+    ].join('\n');
+
+    const r = await verifyFaithfulness(src, { rerank, getChunkText });
+    expect(r.dropped).toBe(3);
+    expect(r.text).toBe([
+      '- Parent item',
+      '  - Nested supported [b.s2.p3] and unsupported.',
+      '    - Deep item with hard break  ',
+      '      continuation line',
+      '  - Inline drop keeps spacing.',
+      '  - Hard break after drop  ',
+      '    next line',
+      '',
+      '    const code  =  42;',
+    ].join('\n'));
+  });
 });

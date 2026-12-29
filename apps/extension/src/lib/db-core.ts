@@ -102,6 +102,7 @@ export interface SyncStats {
 // ── Database Connection & Migrations ──
 
 let dbInstance: IDBDatabase | null = null;
+let openPromise: Promise<IDBDatabase> | null = null;
 
 interface IndexSpec {
   name: string;
@@ -235,28 +236,44 @@ function upgradeDatabaseSchema(db: IDBDatabase, transaction: IDBTransaction, old
   }
 }
 
+function attachDbLifecycleHandlers(db: IDBDatabase): void {
+  db.onclose = () => {
+    if (dbInstance === db) dbInstance = null;
+  };
+  db.onversionchange = () => {
+    db.close();
+    if (dbInstance === db) dbInstance = null;
+  };
+}
+
 export function openDB(): Promise<IDBDatabase> {
   if (dbInstance) return Promise.resolve(dbInstance);
+  if (openPromise) return openPromise;
 
-  return new Promise((resolve, reject) => {
+  const pending = new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = (event) => {
       const req = event.target as IDBOpenDBRequest;
       upgradeDatabaseSchema(req.result, req.transaction!, event.oldVersion);
     };
+    request.onblocked = () => {
+      console.warn(`[DB] IndexedDB open blocked by another connection (${DB_NAME} v${DB_VERSION})`);
+    };
     request.onsuccess = (event) => {
-      dbInstance = (event.target as IDBOpenDBRequest).result;
-      dbInstance.onclose = () => { dbInstance = null; };
-      dbInstance.onversionchange = () => {
-        dbInstance?.close();
-        dbInstance = null;
-      };
-      resolve(dbInstance);
+      const db = (event.target as IDBOpenDBRequest).result;
+      dbInstance = db;
+      if (openPromise === pending) openPromise = null;
+      attachDbLifecycleHandlers(db);
+      resolve(db);
     };
     request.onerror = () => {
+      if (openPromise === pending) openPromise = null;
       reject(new Error(`Failed to open IndexedDB: ${request.error?.message}`));
     };
   });
+
+  openPromise = pending;
+  return pending;
 }
 
 // ── Low-Level Transaction & Store Helpers ──
@@ -359,24 +376,34 @@ export async function deleteDocRecordsInTx(transaction: IDBTransaction, docIds: 
   }
 }
 
+export function forEachStoreRecord<T>(
+  source: IDBObjectStore | IDBIndex,
+  onRecord: (value: T, cursor: IDBCursorWithValue) => void | boolean,
+  query?: IDBValidKey | IDBKeyRange | null
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const req = query !== undefined ? source.openCursor(query) : source.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) { resolve(); return; }
+      if (onRecord(cursor.value as T, cursor) === false) { resolve(); return; }
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
 export async function deleteOrphanChildrenInStore(
   store: IDBObjectStore,
   validDocIds: Set<string>
 ): Promise<number> {
   let deleted = 0;
-  await new Promise<void>((resolve, reject) => {
-    const req = store.openCursor();
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (!cursor) { resolve(); return; }
-      const docId = (cursor.value as { docId?: string })?.docId;
-      if (!docId || !validDocIds.has(docId)) {
-        cursor.delete();
-        deleted++;
-      }
-      cursor.continue();
-    };
-    req.onerror = () => reject(req.error);
+  await forEachStoreRecord<{ docId?: string }>(store, (value, cursor) => {
+    const docId = value?.docId;
+    if (!docId || !validDocIds.has(docId)) {
+      cursor.delete();
+      deleted++;
+    }
   });
   return deleted;
 }

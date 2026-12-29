@@ -304,4 +304,230 @@ describe('companion-mcp.js security hardening', () => {
       fs.rmSync(emptyPathDir, { recursive: true, force: true });
     }
   });
+
+  it('rejects NUL bytes with -32602 (never misreported as -32700) and separates JSON parse errors', async () => {
+    const mod = require(companionPath);
+    expect(mod.parseCommandArgv('echo hi\0there').error).toMatch(/NUL/i);
+
+    const built = mod.createCompanionServer({ authToken: 'tok-nul-1' });
+    server = built.server;
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server!.address() as { port: number };
+    const headers = {
+      'Content-Type': 'application/json',
+      Host: `127.0.0.1:${port}`,
+      Authorization: 'Bearer tok-nul-1',
+    };
+
+    const nulRes = await requestRaw(
+      port,
+      'POST',
+      '/mcp',
+      headers,
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'execute_command', arguments: { command: 'echo hi\u0000there' } },
+      })
+    );
+    expect(nulRes.status).toBe(400);
+    const nulJson = JSON.parse(nulRes.body);
+    expect(nulJson.id).toBe(21);
+    expect(nulJson.error.code).toBe(-32602);
+
+    const badJsonRes = await requestRaw(port, 'POST', '/mcp', headers, '{not valid json');
+    expect(badJsonRes.status).toBe(400);
+    expect(JSON.parse(badJsonRes.body).error.code).toBe(-32700);
+  });
+
+  it('returns 202 for MCP notifications and JSON-RPC -32601 for unknown methods with id', async () => {
+    const mod = require(companionPath);
+    const built = mod.createCompanionServer({ authToken: 'tok-proto-2' });
+    server = built.server;
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server!.address() as { port: number };
+    const headers = {
+      'Content-Type': 'application/json',
+      Host: `127.0.0.1:${port}`,
+      Authorization: 'Bearer tok-proto-2',
+    };
+
+    const notifRes = await requestRaw(
+      port,
+      'POST',
+      '/mcp',
+      headers,
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })
+    );
+    expect(notifRes.status).toBe(202);
+    expect(notifRes.body).toBe('');
+
+    const unknownRes = await requestRaw(
+      port,
+      'POST',
+      '/mcp',
+      headers,
+      JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'resources/list', params: {} })
+    );
+    expect(unknownRes.status).toBe(200);
+    const unknownJson = JSON.parse(unknownRes.body);
+    expect(unknownJson.id).toBe(77);
+    expect(unknownJson.error.code).toBe(-32601);
+  });
+
+  it('decodes split multi-byte UTF-8 chunks losslessly and caps output strictly by byte length', () => {
+    const mod = require(companionPath);
+    const collector = mod.createBoundedBufferCollector(1024);
+    const sample = 'Hello 🚀 日本語 café!';
+    const raw = Buffer.from(sample, 'utf8');
+    // Feed 1 byte at a time to split every multi-byte UTF-8 sequence across chunks
+    for (let i = 0; i < raw.length; i++) {
+      collector.push(raw.subarray(i, i + 1));
+    }
+    expect(collector.toString()).toBe(sample);
+    expect(collector.toString()).not.toContain('\uFFFD');
+
+    const capped = mod.createBoundedBufferCollector(5);
+    capped.push(Buffer.from('abc', 'utf8'));
+    capped.push(Buffer.from('defghij', 'utf8'));
+    capped.push(Buffer.from('klm', 'utf8'));
+    expect(capped.byteLength).toBe(5);
+    expect(capped.toString()).toBe('abcde');
+  });
+
+  it('startup help directs users to Config -> AI Provider Configuration rather than MCP Servers', () => {
+    const mod = require(companionPath);
+    const lines: string[] = mod.buildStartupHelpLines(
+      { port: 3920 },
+      {
+        authToken: 'secret-tok',
+        generatedToken: true,
+        capabilities: { version: '1.4.0' },
+        bindHost: '127.0.0.1',
+      }
+    );
+    const joined = lines.join('\n');
+    expect(joined).toContain('Config -> AI Provider Configuration');
+    expect(joined).toContain('http://localhost:3920/mcp');
+    expect(joined).not.toContain('Config -> MCP Servers');
+  });
+
+  it('times out slowloris request bodies with HTTP 408', async () => {
+    const mod = require(companionPath);
+    const built = mod.createCompanionServer({ authToken: 'tok-timeout-3', bodyTimeoutMs: 120 });
+    server = built.server;
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server!.address() as { port: number };
+
+    const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/mcp',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': '100',
+            Host: `127.0.0.1:${port}`,
+            Authorization: 'Bearer tok-timeout-3',
+          },
+        },
+        (res) => {
+          let data = '';
+          res.on('data', (c) => { data += c; });
+          res.on('end', () => resolve({ status: res.statusCode || 0, body: data }));
+        }
+      );
+      req.on('error', () => { /* expected if socket closes after 408 */ });
+      req.write('{"json'); // trickle partial body and stall
+      setTimeout(() => reject(new Error('408 timeout did not fire')), 3000);
+    });
+
+    expect(result.status).toBe(408);
+    expect(JSON.parse(result.body).error.code).toBe(-32000);
+  });
+
+  it('kills spawned child process when HTTP client disconnects mid-command', async () => {
+    const mod = require(companionPath);
+    const built = mod.createCompanionServer({ authToken: 'tok-abort-4' });
+    server = built.server;
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server!.address() as { port: number };
+
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-abort-bin-'));
+    const pidFile = path.join(binDir, 'child.pid');
+    const stubBin = path.join(binDir, 'claude');
+    fs.writeFileSync(
+      stubBin,
+      `#!${process.execPath}\nconst fs = require('fs');\nfs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetInterval(() => {}, 1000);\n`,
+      { mode: 0o755 }
+    );
+
+    const prevPath = process.env.PATH;
+    const uncaught: Error[] = [];
+    const onUncaught = (err: Error) => { uncaught.push(err); };
+    process.on('uncaughtException', onUncaught);
+
+    let childPid = 0;
+    try {
+      process.env.PATH = `${binDir}${path.delimiter}${prevPath || ''}`;
+      const body = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 88,
+        method: 'tools/call',
+        params: { name: 'execute_command', arguments: { command: 'claude --wait', timeoutMs: 30000 } },
+      });
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/mcp',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+          Host: `127.0.0.1:${port}`,
+          Authorization: 'Bearer tok-abort-4',
+        },
+      });
+      req.on('error', () => { /* expected ECONNRESET on destroy */ });
+      req.write(body);
+      req.end();
+
+      // Wait until the stub child writes its PID
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !fs.existsSync(pidFile)) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(fs.existsSync(pidFile)).toBe(true);
+      childPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      expect(childPid).toBeGreaterThan(0);
+
+      // Disconnect the HTTP client prematurely
+      req.destroy();
+
+      // Poll until the server terminates the child process
+      let alive = true;
+      const exitDeadline = Date.now() + 4000;
+      while (Date.now() < exitDeadline) {
+        try {
+          process.kill(childPid, 0);
+          await new Promise((r) => setTimeout(r, 30));
+        } catch {
+          alive = false;
+          break;
+        }
+      }
+      expect(alive).toBe(false);
+      expect(uncaught).toEqual([]);
+    } finally {
+      if (childPid > 0) {
+        try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      process.env.PATH = prevPath;
+      process.off('uncaughtException', onUncaught);
+      fs.rmSync(binDir, { recursive: true, force: true });
+    }
+  });
 });

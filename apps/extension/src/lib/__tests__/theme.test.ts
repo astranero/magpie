@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { readThemePref, resolveTheme, sceneOf, THEMES, THEME_LABELS, SCENE_THEMES } from '../theme';
+import { getThemeLabel, readThemePref, resolveTheme, sceneOf, THEMES, THEME_LABELS, SCENE_THEMES } from '../theme';
 
 describe('readThemePref', () => {
   it('accepts every declared theme', () => {
@@ -74,5 +74,23 @@ describe('sceneOf', () => {
 
   it('every scene has a label, so the picker cannot render a blank row', () => {
     for (const s of SCENE_THEMES) expect(THEME_LABELS[s].label).toBeTruthy();
+  });
+});
+
+describe('getThemeLabel (XC-12-02)', () => {
+  it('translates system/light/dark via settings.theme* keys and keeps scene labels intact', () => {
+    const fiMap: Record<string, string> = {
+      'settings.themeSystem': 'Järjestelmä',
+      'settings.themeLight': 'Vaalea',
+      'settings.themeDark': 'Tumma',
+    };
+    const t = (key: string, opts?: { defaultValue?: string }) => fiMap[key] ?? opts?.defaultValue ?? key;
+
+    expect(getThemeLabel('system', t)).toBe('Järjestelmä');
+    expect(getThemeLabel('light', t)).toBe('Vaalea');
+    expect(getThemeLabel('dark', t)).toBe('Tumma');
+    expect(getThemeLabel('village', t)).toBe('Village');
+    expect(getThemeLabel('ghibli', t)).toBe('Ghibli');
+    expect(getThemeLabel('system')).toBe('System');
   });
 });

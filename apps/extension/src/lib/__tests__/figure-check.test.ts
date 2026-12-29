@@ -31,6 +31,14 @@ describe('canonicalNumber', () => {
     expect(canonicalVariants('63.850').sort()).toEqual(['63.85', '63850']);
     expect(canonicalVariants('40%')).toEqual(['40']);
   });
+
+  it('preserves grouped numbers with 3 or more decimal places', () => {
+    expect(canonicalNumber('1,234.567')).toBe('1234.567');
+    expect(canonicalNumber('1,234.5678')).toBe('1234.5678');
+    expect(canonicalNumber('1.234,567')).toBe('1234.567');
+    expect(canonicalNumber('1.234,5678')).toBe('1234.5678');
+    expect(canonicalNumber('1,234,567.890')).toBe('1234567.89');
+  });
 });
 
 describe('extractFigures', () => {
@@ -48,6 +56,19 @@ describe('extractFigures', () => {
   it('deduplicates a figure repeated in one sentence', () => {
     expect(extractFigures('It rose from 40% to 40%.')).toHaveLength(1);
   });
+
+  it('does not merge separate comma- or period-delimited numbers across whitespace', () => {
+    const figs = extractFigures('Values were 12, 24 and 2020, 45% in 2021, 500. 40% remained.');
+    expect(figs.map(f => f.canonical)).toEqual(['12', '24', '2020', '45', '2021', '500', '40']);
+
+    const lines = extractFigures('2020 500 and 2021 1000\n12\n345');
+    expect(lines.map(f => f.canonical)).toEqual(['2020', '500', '2021', '1000', '12', '345']);
+  });
+
+  it('extracts grouped numbers with 3 or 4 decimal places without dropping them', () => {
+    const figs = extractFigures('Measured 1,234.567 and 1,234.5678 units.');
+    expect(figs.map(f => f.canonical)).toEqual(['1234.567', '1234.5678']);
+  });
 });
 
 describe('chunkContainsFigure', () => {
@@ -64,6 +85,15 @@ describe('chunkContainsFigure', () => {
 
   it('handles an empty chunk', () => {
     expect(chunkContainsFigure('', fig)).toBe(false);
+  });
+
+  it('finds a grouped figure preceded by another comma-separated number in the haystack', () => {
+    const grouped = extractFigures('71,000')[0];
+    expect(chunkContainsFigure('Counts: 10, 71 000 participants', grouped)).toBe(true);
+    expect(chunkContainsFigure('Counts: 10, 71\u202f000 participants', grouped)).toBe(true);
+
+    const fourDec = extractFigures('1,234.5678')[0];
+    expect(chunkContainsFigure('Table row: 1.234,5678 ms', fourDec)).toBe(true);
   });
 });
 

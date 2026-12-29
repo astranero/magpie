@@ -235,4 +235,66 @@ describe('crash-log — cross-context sync, rejection safety, and sender validat
     // formatCrashLog also never throws even on corrupt timestamps
     expect(() => mod.formatCrashLog([{ t: Number.NaN, s: 'bad', m: 'corrupt' }])).not.toThrow();
   });
+
+  it('preserves concurrent cold-start breadcrumbs and prevents clearCrashLog races from resurrecting entries (FILE-72-FILE-72-3)', async () => {
+    vi.useFakeTimers();
+    const { chromeMock, backing, storageLocal } = createMockChrome();
+    backing.crashLog = [{ t: 1000, s: 'prev', m: 'seeded' }];
+
+    // Defer the very first storage.get(crashLog) so multiple cold-start crumbs overlap before hydration.
+    let resolveInitialGet!: (val: Record<string, unknown>) => void;
+    let firstGetPending = true;
+    const origGet = storageLocal.get;
+    storageLocal.get = vi.fn((keys?: string | string[]) => {
+      if (firstGetPending && (keys === 'crashLog' || (Array.isArray(keys) && keys.includes('crashLog')))) {
+        firstGetPending = false;
+        return new Promise(r => { resolveInitialGet = r; });
+      }
+      return origGet(keys);
+    });
+    vi.stubGlobal('chrome', chromeMock);
+
+    const mod = await import('../crash-log');
+    mod.crumb('sw', 'cold-1');
+    mod.crumb('sw', 'cold-2');
+    mod.crumb('sw', 'cold-3');
+    await vi.advanceTimersByTimeAsync(10);
+
+    resolveInitialGet({ crashLog: [{ t: 1000, s: 'prev', m: 'seeded' }] });
+    await vi.advanceTimersByTimeAsync(2500);
+    const hydrated = await mod.getCrashLog();
+    expect(hydrated.map(c => c.m)).toEqual(['seeded', 'cold-1', 'cold-2', 'cold-3']);
+
+    // Now test clearCrashLog while a flush timer is pending AND while a cold load is in-flight.
+    vi.resetModules();
+    const second = createMockChrome();
+    second.backing.crashLog = [{ t: 1000, s: 'old', m: 'stale-before-clear' }];
+    let releaseGet!: (val: Record<string, unknown>) => void;
+    let intercept = true;
+    const baseGet = second.storageLocal.get;
+    second.storageLocal.get = vi.fn((keys?: string | string[]) => {
+      if (intercept && keys === 'crashLog') {
+        intercept = false;
+        return new Promise(r => { releaseGet = r; });
+      }
+      return baseGet(keys);
+    });
+    vi.stubGlobal('chrome', second.chromeMock);
+
+    const mod2 = await import('../crash-log');
+    mod2.crumb('sw', 'queued-before-clear');
+    await vi.advanceTimersByTimeAsync(10);
+
+    // Clear while store.get('crashLog') is still pending.
+    await mod2.clearCrashLog();
+    releaseGet({ crashLog: [{ t: 1000, s: 'old', m: 'stale-before-clear' }] });
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(second.backing.crashLog).toBeUndefined();
+
+    // Next crumb after clear must NOT resurrect stale-before-clear.
+    mod2.crumb('sw', 'fresh-after-clear');
+    await vi.advanceTimersByTimeAsync(2500);
+    const after = await mod2.getCrashLog();
+    expect(after.map(c => c.m)).toEqual(['fresh-after-clear']);
+  });
 });

@@ -1,6 +1,26 @@
-import { describe, it, expect } from 'vitest';
-import { stripCitations, buildCitationContext, CITATION_SYSTEM_PROMPT, normalizeCitations, stripCitationsForCopy } from '../citations';
-import type { Chunk } from '../db';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import {
+  stripCitations,
+  buildCitationContext,
+  CITATION_SYSTEM_PROMPT,
+  normalizeCitations,
+  stripCitationsForCopy,
+  parseResponseCitations,
+  extractAnchorOrder,
+  buildAnchorNumberMap,
+  linkifyAnchorMarkers,
+} from '../citations';
+import type { Chunk, StoredDocument } from '../db';
+
+const { getChunkByAnchorMock, getDocumentMock } = vi.hoisted(() => ({
+  getChunkByAnchorMock: vi.fn(),
+  getDocumentMock: vi.fn(),
+}));
+
+vi.mock('../db', () => ({
+  getChunkByAnchor: getChunkByAnchorMock,
+  getDocument: getDocumentMock,
+}));
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
@@ -172,10 +192,81 @@ describe('normalizeCitations', () => {
   });
 
   it('leaves fenced code blocks and inline code untouched', () => {
-    const md = 'Use `arr[d1.s0.p1, d2.s0.p2]` in code:\n```\nconst x = [d1.s0.p1, d2.s0.p2];\n```\nAnd prose [d1.s0.p1, d2.s0.p2].';
+    const md = 'Use `arr[d1.s0.p1, d2.s0.p2]` in code:\n```\nconst x = [d1.s0.p1, d2.s0.p2];\n```\n~~~\n[d3.s0.p1, d4.s0.p2]\n~~~\nAnd prose [d1.s0.p1, d2.s0.p2].';
     expect(normalizeCitations(md)).toBe(
-      'Use `arr[d1.s0.p1, d2.s0.p2]` in code:\n```\nconst x = [d1.s0.p1, d2.s0.p2];\n```\nAnd prose [d1.s0.p1][d2.s0.p2].'
+      'Use `arr[d1.s0.p1, d2.s0.p2]` in code:\n```\nconst x = [d1.s0.p1, d2.s0.p2];\n```\n~~~\n[d3.s0.p1, d4.s0.p2]\n~~~\nAnd prose [d1.s0.p1][d2.s0.p2].'
     );
+  });
+});
+
+describe('stripCitations grouped normalization and code-fence guard (XC-07-XC07-007)', () => {
+  it('strips grouped citations [a, b] in prose while preserving code spans and fences', () => {
+    const input = 'Corroborated [d1.s0.p1, d2.s1.p3]. Keep `[d1.s0.p1, d2.s1.p3]` and ```\n[d3.s0.p1]\n``` intact.';
+    expect(stripCitations(input)).toBe(
+      'Corroborated. Keep `[d1.s0.p1, d2.s1.p3]` and ```\n[d3.s0.p1]\n``` intact.'
+    );
+  });
+});
+
+describe('parseResponseCitations grouped normalization and code-fence guard (XC-07-XC07-007)', () => {
+  beforeEach(() => {
+    getChunkByAnchorMock.mockReset();
+    getDocumentMock.mockReset();
+  });
+
+  it('normalizes grouped citations [a, b], resolves every anchor, and skips code spans/fences', async () => {
+    const chunks = new Map<string, Chunk>([
+      ['d1.s0.p1', makeChunk({ docId: 'doc-1', anchorId: 'd1.s0.p1', text: 'First evidence.' })],
+      ['d2.s1.p3', makeChunk({ docId: 'doc-2', anchorId: 'd2.s1.p3', text: 'Second evidence.' })],
+    ]);
+    const docs = new Map<string, Partial<StoredDocument>>([
+      ['doc-1', { id: 'doc-1', title: 'Paper One', url: 'https://example.com/1' }],
+      ['doc-2', { id: 'doc-2', title: 'Paper Two', url: 'https://example.com/2' }],
+    ]);
+    getChunkByAnchorMock.mockImplementation(async (anchor: string) => chunks.get(anchor));
+    getDocumentMock.mockImplementation(async (docId: string) => docs.get(docId));
+
+    const raw = 'Code `[d9.s0.p1, d8.s0.p1]` and\n```\n[d7.s0.p1]\n```\nProse [d1.s0.p1, d2.s1.p3].';
+    const parsed = await parseResponseCitations(raw);
+
+    expect(parsed.rawText).toBe(raw);
+    expect(parsed.citations.map(c => c.anchorId)).toEqual(['d1.s0.p1', 'd2.s1.p3']);
+    expect(parsed.citations.map(c => c.docTitle)).toEqual(['Paper One', 'Paper Two']);
+    expect(getChunkByAnchorMock).toHaveBeenCalledTimes(2);
+    expect(getChunkByAnchorMock).not.toHaveBeenCalledWith('d9.s0.p1');
+    expect(getChunkByAnchorMock).not.toHaveBeenCalledWith('d7.s0.p1');
+
+    const citedSegments = parsed.segments.filter(s => s.citation);
+    expect(citedSegments.map(s => s.text)).toEqual(['[d1.s0.p1]', '[d2.s1.p3]']);
+    expect(parsed.segments[0].text).toBe('Code `[d9.s0.p1, d8.s0.p1]` and\n```\n[d7.s0.p1]\n```\nProse ');
+  });
+});
+
+describe('extractAnchorOrder, buildAnchorNumberMap, and linkifyAnchorMarkers (FILE-21-002 / XC-07-006 / XC-07-007)', () => {
+  it('handles grouped citations, code guards, and pre-linkified formats without badge collisions', () => {
+    const md = [
+      'Code `[d9.s0.p1]` and `[[9](#cite:d8.s0.p1)]` and',
+      '~~~',
+      '[d7.s0.p1, d6.s0.p1]',
+      '[[8](https://example.com/code)]',
+      '~~~',
+      'Raw group [docB.s0.p1, docC.s0.p1], pre-linked [[1](#cite:docA.s0.p1)], alt [[2]](#cite:docD.s0.p1).',
+    ].join('\n');
+
+    const order = extractAnchorOrder(md);
+    expect(order).toEqual(['docB.s0.p1', 'docC.s0.p1', 'docA.s0.p1', 'docD.s0.p1']);
+
+    const numbers = buildAnchorNumberMap(md, order);
+    expect(numbers.get('docA.s0.p1')).toBe(1);
+    expect(numbers.get('docD.s0.p1')).toBe(2);
+    expect(numbers.get('docB.s0.p1')).toBe(3);
+    expect(numbers.get('docC.s0.p1')).toBe(4);
+
+    const linked = linkifyAnchorMarkers(md, order, numbers);
+    expect(linked).toContain('`[d9.s0.p1]`');
+    expect(linked).toContain('`[[9](#cite:d8.s0.p1)]`');
+    expect(linked).toContain('~~~\n[d7.s0.p1, d6.s0.p1]\n[[8](https://example.com/code)]\n~~~');
+    expect(linked).toContain('Raw group [3](#cite:docB.s0.p1)[4](#cite:docC.s0.p1), pre-linked [[1](#cite:docA.s0.p1)], alt [[2]](#cite:docD.s0.p1).');
   });
 });
 

@@ -29,30 +29,55 @@ let offscreenSettled = false;
 let verifyingReady: Promise<void> | null = null;
 let recreating: Promise<void> | null = null;
 
-async function closeAndSettleOffscreen(): Promise<void> {
+async function closeAndSettleOffscreen(settleMs: number): Promise<void> {
   const off = chrome.offscreen as any;
   try {
-    const had = await off.hasDocument?.();
-    if (!had) return;
+    if (!off) return;
+    const hasDocFn = typeof off.hasDocument === 'function';
+    if (hasDocFn && !(await off.hasDocument())) return;
     await off.closeDocument?.();
     // closeDocument() RESOLVES BEFORE the renderer is actually torn down. Poll
     // until hasDocument() flips false so we don't reuse a dying doc.
-    let stillThere = true;
-    for (let i = 0; i < 30 && stillThere; i++) {
-      stillThere = !!(await off.hasDocument?.());
-      if (stillThere) await new Promise(r => setTimeout(r, 100));
+    let stillThere = false;
+    if (hasDocFn) {
+      stillThere = true;
+      for (let i = 0; i < 30 && stillThere; i++) {
+        stillThere = !!(await off.hasDocument());
+        if (stillThere) await new Promise(r => setTimeout(r, 100));
+      }
     }
     // …but even after the doc reports closed, Chrome POOLS the renderer process
     // and reuses it if we createDocument() immediately — so usedJSHeapSize
-    // carries the previous stage's ~2 GB across the "reclaim" (measured: heap
-    // ratcheted 920→1359→1267→2658 MB across reclaimed stage boundaries, never
-    // resetting mid-SW-life). A settle delay lets Chrome actually reap the
-    // renderer process, so the next createDocument() spawns a FRESH low-heap one.
-    await new Promise(r => setTimeout(r, 1500));
+    // carries the previous stage's ~2 GB across the "reclaim". A settle delay
+    // lets Chrome actually reap the renderer process when requested.
+    if (settleMs > 0) {
+      await new Promise(r => setTimeout(r, settleMs));
+    }
     crumb('offscreen', 'recreate: closed', { stillThere });
   } catch (e: any) {
     crumb('offscreen', 'recreate: error', { err: String(e?.message || e) });
   }
+}
+
+function teardownOffscreen(settleMs: number): Promise<void> {
+  if (recreating) return recreating;
+  // Block reuse first: any concurrent ensureOffscreen() waits on `recreating`
+  // instead of racing teardown or bypassing the renderer-reap delay.
+  const inflightVerify = verifyingReady;
+  const inflightCreate = offscreenReady;
+  offscreenReady = null;
+  offscreenSettled = false;
+  verifyingReady = null;
+
+  const task = (async () => {
+    if (inflightVerify) await inflightVerify.catch(() => {});
+    if (inflightCreate) await inflightCreate.catch(() => {});
+    await closeAndSettleOffscreen(settleMs);
+  })().finally(() => {
+    if (recreating === task) recreating = null;
+  });
+  recreating = task;
+  return task;
 }
 
 /**
@@ -64,24 +89,15 @@ async function closeAndSettleOffscreen(): Promise<void> {
  * renderer heap climbs to ~2.7 GB; recreating it drops that back to a few MB.
  */
 export function recreateOffscreen(): Promise<void> {
-  if (recreating) return recreating;
-  // Block reuse first: any concurrent ensureOffscreen() waits on `recreating`
-  // instead of racing teardown or bypassing the 1500ms renderer-reap delay.
-  const inflightVerify = verifyingReady;
-  const inflightCreate = offscreenReady;
-  offscreenReady = null;
-  offscreenSettled = false;
-  verifyingReady = null;
+  return teardownOffscreen(1500);
+}
 
-  const task = (async () => {
-    if (inflightVerify) await inflightVerify.catch(() => {});
-    if (inflightCreate) await inflightCreate.catch(() => {});
-    await closeAndSettleOffscreen();
-  })().finally(() => {
-    if (recreating === task) recreating = null;
-  });
-  recreating = task;
-  return task;
+/**
+ * Close an idle offscreen document while clearing cached readiness state and
+ * gating any concurrent ensureOffscreen() behind the teardown cycle.
+ */
+export function closeOffscreenDocument(): Promise<void> {
+  return teardownOffscreen(0);
 }
 
 /**

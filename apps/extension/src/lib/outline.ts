@@ -81,25 +81,44 @@ function asStringArray(v: unknown, cap: number, maxLen = 500): string[] {
  *
  * Returns null when the text isn't actually truncated (nothing to salvage).
  */
-export function closeTruncatedJson(text: string): string | null {
+function updateContainerStack(stack: string[], c: string): void {
+  if (c === '{' || c === '[') stack.push(c);
+  else if (c === '}' || c === ']') stack.pop();
+}
+
+function scanOpenJsonContainers(text: string): { stack: string[]; inString: boolean; escaped: boolean } {
   const stack: string[] = [];
   let inString = false;
   let escaped = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (escaped) { escaped = false; continue; }
-    if (c === '\\') { if (inString) escaped = true; continue; }
-    if (c === '"') { inString = !inString; continue; }
-    if (inString) continue;
-    if (c === '{' || c === '[') stack.push(c);
-    else if (c === '}' || c === ']') stack.pop();
+  for (const c of text) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') inString = true;
+    else updateContainerStack(stack, c);
   }
+  return { stack, inString, escaped };
+}
+
+export function closeTruncatedJson(text: string): string | null {
+  const { stack, inString, escaped } = scanOpenJsonContainers(text);
   if (!inString && stack.length === 0) return null;   // complete already
 
   let out = text;
-  if (inString) out += '"';                            // close the cut string
-  // Drop a dangling `"key":` or trailing comma the cut left behind.
-  out = out.replace(/,\s*"[^"]*"\s*:\s*$/, '').replace(/[,:]\s*$/, '');
+  if (inString) {
+    if (escaped) out = out.slice(0, -1);              // drop dangling trailing backslash
+    out += '"';                                       // close the cut string
+  }
+  // Drop a dangling key (with or without comma/colon) or trailing comma/colon.
+  if (stack[stack.length - 1] === '{') {
+    out = out
+      .replace(/,\s*"(?:\\.|[^"\\])*"\s*:?\s*$/, '')
+      .replace(/(\{\s*)"(?:\\.|[^"\\])*"\s*:?\s*$/, '$1');
+  }
+  out = out.replace(/[,:]\s*$/, '');
   for (let i = stack.length - 1; i >= 0; i--) out += stack[i] === '{' ? '}' : ']';
   return out;
 }

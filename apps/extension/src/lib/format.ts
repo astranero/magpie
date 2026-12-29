@@ -15,20 +15,34 @@ export function timeAgo(iso: string): string {
   return new Date(iso).toLocaleDateString();
 }
 
+function safeDecodeURIComponent(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s.replace(/(?:%[0-9A-Fa-f]{2})+/g, m => {
+      try { return decodeURIComponent(m); } catch { return m; }
+    });
+  }
+}
+
 /**
  * Resolve a POSIX-style relative path (with ./ and ../) against a base
  * directory. Pure — used by the markdown image inliner and unit-testable
  * without the File System Access API.
  */
 export function resolveRelativePath(baseDir: string, rel: string): string {
-  const parts = (baseDir ? baseDir + '/' + rel : rel).split('/');
   const resolved: string[] = [];
-  for (const part of parts) {
+  for (const part of baseDir ? baseDir.split('/') : []) {
     if (part === '.' || part === '') continue;
-    else if (part === '..') resolved.pop();
+    if (part === '..') resolved.pop();
     else resolved.push(part);
   }
-  return decodeURIComponent(resolved.join('/'));
+  for (const part of rel.split('/')) {
+    if (part === '.' || part === '') continue;
+    if (part === '..') resolved.pop();
+    else resolved.push(safeDecodeURIComponent(part));
+  }
+  return resolved.join('/');
 }
 
 /**
@@ -49,11 +63,12 @@ export function stripSourcesFooter(text: string): string {
  */
 export function stripBareSourcesFooter(text: string): string {
   const t = text || '';
-  const m = t.match(/\n+\s*(?:-{3,}\s*)?\*{0,2}Sources?:?\*{0,2}\s*(.*)$/is);
+  const trimmed = t.trimEnd();
+  const m = trimmed.match(/\n+[ \t]*(?:-{3,}\s*)?\*{0,2}Sources?(?::\*{0,2}|\*{0,2}:)[ \t]*([^\n]*)$/i);
   if (!m) return t;
   // If the trailing block contains a markdown/explicit link, keep it — it's a real footer.
   if (/\]\(|https?:\/\//.test(m[1])) return t;
-  return t.slice(0, m.index).replace(/\s+$/, '');
+  return trimmed.slice(0, m.index).replace(/\s+$/, '');
 }
 
 /**
@@ -66,5 +81,7 @@ export function stripBareSourcesFooter(text: string): string {
  * removed (bounded length), never multi-paragraph content.
  */
 export function stripAnySourcesFooter(text: string): string {
-  return (text || '').replace(/\n+\s*(?:-{3,}\s*)?\*{0,2}Sources?:?\*{0,2}[^\n]{0,400}\s*$/i, '').replace(/\s+$/, '');
+  return (text || '')
+    .replace(/\n+[ \t]*(?:-{3,}\s*)?\*{0,2}Sources?(?::\*{0,2}|\*{0,2}:)[^\n]{0,400}\s*$/i, '')
+    .replace(/\s+$/, '');
 }

@@ -76,6 +76,41 @@ function releaseNext(): void {
   else running = false;
 }
 
+/** True whenever an offscreen operation is currently running or queued in the SW. */
+export function isOffscreenBusy(): boolean {
+  return running || waiters.length > 0;
+}
+
+/**
+ * Recreate (close + settle) the offscreen document under the serialization mutex
+ * so in-flight calls complete cleanly before the renderer is torn down.
+ */
+export async function recreateOffscreenSafe(): Promise<void> {
+  await acquire(false);
+  try {
+    offscreenFailureCount = 0;
+    if (recreateOffscreenFn) await recreateOffscreenFn();
+  } finally {
+    releaseNext();
+  }
+}
+
+/**
+ * Run an idle offscreen close only when no SW request is running or queued.
+ * Claims the mutex synchronously before awaiting `closeFn` so newly started
+ * requests wait for teardown to finish instead of racing a dying document.
+ */
+export async function closeOffscreenIfIdle(closeFn: () => Promise<void>): Promise<boolean> {
+  if (isOffscreenBusy()) return false;
+  running = true;
+  try {
+    await closeFn();
+    return true;
+  } finally {
+    releaseNext();
+  }
+}
+
 /**
  * Send message to offscreen document. Calls are SERIALIZED (see mutex above)
  * and each has automatic retry + a finite deadline; a dead offscreen doc is

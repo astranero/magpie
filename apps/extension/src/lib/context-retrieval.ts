@@ -67,9 +67,13 @@ async function rankBySemantic<T>(
   const bounded = pool.slice(0, RERANK_MAX_CANDIDATES);
   let scores: number[] | null = null;
   try { scores = await rerank(question, bounded.map(labelOf)); } catch { scores = null; }
-  if (!scores) return [];
+  if (!Array.isArray(scores)) return [];
   return bounded
-    .map((t, i) => ({ t, s: scores![i] ?? 0 }))
+    .map((t, i) => {
+      const raw = scores[i];
+      const s = typeof raw === 'number' && Number.isFinite(raw) ? raw : Number.NEGATIVE_INFINITY;
+      return { t, s };
+    })
     .filter(x => x.s >= minScore)
     .sort((a, b) => b.s - a.s)
     .slice(0, max)
@@ -131,6 +135,67 @@ export async function selectSemantic(
   return { files, links: chosenLinks.slice(0, linkBudget) };
 }
 
+function tryParsePlainObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch { /* ignore malformed candidate */ }
+  return null;
+}
+
+function hasRouterKeys(obj: Record<string, unknown>): boolean {
+  return 'files' in obj || 'links' in obj || 'web' in obj;
+}
+
+function advancePastJsonString(text: string, quoteIndex: number): number {
+  for (let i = quoteIndex + 1; i < text.length; i++) {
+    if (text[i] === '\\') { i++; continue; }
+    if (text[i] === '"') return i;
+  }
+  return text.length;
+}
+
+function findBalancedObjectEnd(text: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') { i = advancePastJsonString(text, i); continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+function extractFencedJsonObject(raw: string): Record<string, unknown> | null {
+  let fallback: Record<string, unknown> | null = null;
+  for (const match of raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const candidate = tryParsePlainObject(match[1].trim());
+    if (!candidate) continue;
+    if (hasRouterKeys(candidate)) return candidate;
+    fallback ??= candidate;
+  }
+  return fallback;
+}
+
+function extractInlineJsonObject(raw: string): Record<string, unknown> | null {
+  let fallback: Record<string, unknown> | null = null;
+  let idx = raw.indexOf('{');
+  for (let attempts = 0; idx !== -1 && attempts < 64; attempts++) {
+    const end = findBalancedObjectEnd(raw, idx);
+    const candidate = end !== -1 ? tryParsePlainObject(raw.slice(idx, end + 1)) : null;
+    if (candidate && hasRouterKeys(candidate)) return candidate;
+    if (candidate) fallback ??= candidate;
+    idx = raw.indexOf('{', candidate ? end + 1 : idx + 1);
+  }
+  return fallback;
+}
+
+function extractRouterJsonObject(raw: string): Record<string, unknown> | null {
+  return extractFencedJsonObject(raw) ?? extractInlineJsonObject(raw);
+}
+
 /**
  * ROUTER strategy parse: validate the small JSON the LLM returns against what
  * actually exists on the page, so a hallucinated path/url never becomes a fetch.
@@ -142,11 +207,8 @@ export function parseRouterSelection(
   validFiles: string[],
   links: LinkRef[],
 ): { files: string[]; links: { url: string; title: string }[]; web: boolean } | null {
-  const m = raw.match(/\{[\s\S]*\}/);
-  if (!m) return null;
-  let obj: any;
-  try { obj = JSON.parse(m[0]); } catch { return null; }
-  if (typeof obj !== 'object' || obj === null) return null;
+  const obj = extractRouterJsonObject(raw);
+  if (!obj) return null;
 
   const fileSet = new Set(validFiles);
   const linkByUrl = new Map(links.map(l => [l.url, l]));
@@ -157,7 +219,8 @@ export function parseRouterSelection(
     ? obj.links.filter((u: unknown): u is string => typeof u === 'string' && linkByUrl.has(u))
     : [];
   const files = [...new Set(fileList)].slice(0, MAX_FILES);
-  const chosenLinks = [...new Set(linkList)].slice(0, MAX_LINKS)
+  const linkBudget = Math.min(MAX_LINKS, Math.max(0, MAX_SELECTED - files.length));
+  const chosenLinks = [...new Set(linkList)].slice(0, linkBudget)
     .map(u => ({ url: u, title: linkByUrl.get(u)!.anchorText || u }));
   return { files, links: chosenLinks, web: obj.web === true };
 }

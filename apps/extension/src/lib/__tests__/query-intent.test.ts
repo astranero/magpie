@@ -204,6 +204,10 @@ describe('needsIntentResolution', () => {
   it('skips standalone questions and slash commands', () => {
     expect(needsIntentResolution('what are prerequisites for azure devops pipelines', 4)).toBe(false);
     expect(needsIntentResolution('/research solid state batteries', 4)).toBe(false);
+    expect(needsIntentResolution('android studio setup guide for linux', 4)).toBe(false);
+    expect(needsIntentResolution('software architecture patterns for web apps', 4)).toBe(false);
+    expect(needsIntentResolution('button styling in css frameworks', 4)).toBe(false);
+    expect(needsIntentResolution('moreover what are the latency benchmarks', 4)).toBe(false);
   });
 });
 
@@ -223,6 +227,8 @@ describe('parseRepoUrl', () => {
     expect(parseRepoUrl('https://github.com/foo/bar')).toMatchObject({ provider: 'github', owner: 'foo', repo: 'bar', branch: undefined });
     expect(parseRepoUrl('https://github.com/foo/bar/issues/12')).toMatchObject({ provider: 'github', owner: 'foo', repo: 'bar' });
     expect(parseRepoUrl('https://github.com/foo/bar/tree/dev/src')).toMatchObject({ provider: 'github', branch: 'dev' });
+    expect(parseRepoUrl('https://github.com/foo/bar/tree/main#readme')).toMatchObject({ provider: 'github', branch: 'main' });
+    expect(parseRepoUrl('https://github.com/foo/bar/tree/dev?plain=1')).toMatchObject({ provider: 'github', branch: 'dev' });
     expect(parseRepoUrl('https://github.com/foo/bar.git')).toMatchObject({ provider: 'github', repo: 'bar' });
   });
 
@@ -231,14 +237,18 @@ describe('parseRepoUrl', () => {
     expect(parseRepoUrl('https://gitlab.com/group/sub/proj/-/tree/main/src')).toMatchObject({ provider: 'gitlab', owner: 'group/sub', repo: 'proj', branch: 'main' });
   });
 
-  it('parses Azure DevOps repos with optional version pin', () => {
+  it('parses Azure DevOps repos with optional version pin and survives malformed percent-encoding', () => {
     expect(parseRepoUrl('https://dev.azure.com/org/Proj/_git/repo')).toMatchObject({ provider: 'azure', owner: 'org', project: 'Proj', repo: 'repo' });
     expect(parseRepoUrl('https://dev.azure.com/org/My%20Proj/_git/repo?version=GBrelease%2F1.0')).toMatchObject({ provider: 'azure', project: 'My Proj', branch: 'release/1.0' });
+    expect(parseRepoUrl('https://dev.azure.com/org/My%2Proj/_git/repo')).toMatchObject({ provider: 'azure', project: 'My%2Proj', repo: 'repo' });
+    expect(parseRepoUrl('https://dev.azure.com/org/Proj/_git/repo?version=GB100%')).toMatchObject({ provider: 'azure', branch: '100%' });
   });
 
-  it('parses Bitbucket repos', () => {
+  it('parses Bitbucket repos without leaking query strings or fragments into branch', () => {
     expect(parseRepoUrl('https://bitbucket.org/ws/repo')).toMatchObject({ provider: 'bitbucket', owner: 'ws', repo: 'repo' });
     expect(parseRepoUrl('https://bitbucket.org/ws/repo/src/main/README.md')).toMatchObject({ provider: 'bitbucket', branch: 'main' });
+    expect(parseRepoUrl('https://bitbucket.org/ws/repo/src/main#lines-1')).toMatchObject({ provider: 'bitbucket', branch: 'main' });
+    expect(parseRepoUrl('https://bitbucket.org/ws/repo/src/main?at=main')).toMatchObject({ provider: 'bitbucket', branch: 'main' });
   });
 
   it('rejects non-repo URLs and other hosts', () => {

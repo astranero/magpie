@@ -113,7 +113,7 @@ export function trimTruncatedTail(text: string): string {
     // Broken off mid-sentence. Short lines are left alone: a label, a list item
     // or a closing fragment legitimately lacks a full stop.
     const t = last.trim();
-    if (t.length > 40 && !/[.!?:;)"'`\]]$/.test(t) && !/^[-*+>|]/.test(t)) { lines.pop(); continue; }
+    if (t.length > 40 && !/[.!?:;)"'`\]]$/.test(t) && !/^(?:[-*+>|]|\d+[.)]\s)/.test(t)) { lines.pop(); continue; }
 
     break;
   }
@@ -229,7 +229,7 @@ export function dropDuplicateTables(text: string): string {
 // conservative by design, because a wrongly-dropped real snippet is worse than
 // a surviving stub.
 
-const GESTURE = /\b(logic|implementation|algorithm|traversal|code|details?|rest of|goes here|omitted|todo|tbd|pseudo-?code|and so on|etc\.)\b/i;
+const GESTURE = /(?:\b(?:logic|implementation|algorithm|traversal|code|details?|rest of|goes here|omitted|todo|tbd|pseudo-?code|and so on)\b|\betc\.(?!\w))/i;
 
 function isStubBody(body: string): boolean {
   const lines = body.split('\n').map(l => l.trim()).filter(Boolean);

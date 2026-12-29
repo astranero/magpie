@@ -30,6 +30,7 @@ const MAX_DATA_LEN = 500;
 export interface Crumb { t: number; s: string; m: string; d?: string }
 
 let buf: Crumb[] | null = null; // in-memory mirror, lazily hydrated
+let loadPromise: Promise<Crumb[]> | null = null;
 let ringDirty = false;
 let ringTimer: ReturnType<typeof setTimeout> | null = null;
 let appendQueue: Promise<void> = Promise.resolve();
@@ -64,25 +65,38 @@ function ensureStorageSync(): void {
       if (changes[KEY]?.newValue === undefined) {
         clearEpoch++;
         buf = null;
+        loadPromise = null;
         ringDirty = false;
         cancelRingTimer();
         return;
       }
-      if (!ringDirty) buf = null;
+      if (!ringDirty) {
+        buf = null;
+        loadPromise = null;
+      }
     });
   } catch { /* ignore */ }
 }
 
 async function load(): Promise<Crumb[]> {
   if (buf) return buf;
+  if (loadPromise) return loadPromise;
   const store = localStore();
   if (!store) { buf = []; return buf; }
   ensureStorageSync();
-  try {
-    const r = await store.get(KEY);
-    buf = Array.isArray(r?.[KEY]) ? (r[KEY] as Crumb[]) : [];
-  } catch { buf = []; }
-  return buf!;
+  const epochAtStart = clearEpoch;
+  const pending = Promise.resolve(store.get(KEY))
+    .then((r) => (Array.isArray(r?.[KEY]) ? (r[KEY] as Crumb[]) : []))
+    .catch(() => [] as Crumb[])
+    .then((loaded) => {
+      if (clearEpoch === epochAtStart) buf = loaded;
+      return loaded;
+    })
+    .finally(() => {
+      if (loadPromise === pending) loadPromise = null;
+    });
+  loadPromise = pending;
+  return pending;
 }
 
 // The 300-element ring buffer is expensive to serialize; writing it on EVERY
@@ -106,16 +120,17 @@ function scheduleRingFlush(store: chrome.storage.StorageArea): void {
 
 /** Append + persist a crumb in the authoritative storage writer context. */
 function append(c: Crumb): void {
+  const epochAtCall = clearEpoch;
   appendQueue = appendQueue.then(async () => {
+    if (clearEpoch !== epochAtCall) return;
     const store = localStore();
     if (!store) return;
     ensureStorageSync();
-    const epochBefore = clearEpoch;
     // Tiny "last op" key — immediate, smallest write, best flush odds on a crash.
     try { await store.set({ [LAST]: c }); } catch { /* best-effort */ }
-    if (clearEpoch !== epochBefore) return;
+    if (clearEpoch !== epochAtCall) return;
     const b = await load();
-    if (clearEpoch !== epochBefore) return;
+    if (clearEpoch !== epochAtCall) return;
     b.push(c);
     if (b.length > MAX) b.splice(0, b.length - MAX);
     ringDirty = true;
@@ -244,6 +259,7 @@ export async function getCrashLog(): Promise<Crumb[]> {
 export async function clearCrashLog(): Promise<void> {
   clearEpoch++;
   buf = null;
+  loadPromise = null;
   ringDirty = false;
   cancelRingTimer();
   try { await localStore()?.remove([KEY, LAST]); } catch { /* ignore */ }

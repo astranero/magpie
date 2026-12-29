@@ -14,13 +14,43 @@ export interface HarvestedRef {
   anchorText?: string;
 }
 
-const ARXIV_RE = /\b(?:arxiv[:\s]*)?(\d{4}\.\d{4,5})(?:v\d+)?\b/gi;
-const ARXIV_URL_RE = /arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5})/gi;
+const ARXIV_RE = /(?<![./$€£¥\d])\b(?:arxiv[:\s]*)?((?:0[7-9]|[12]\d)(?:0[1-9]|1[0-2])\.\d{4,5})(?:v\d+)?\b(?!\.\d)/gi;
+const ARXIV_URL_RE = /arxiv\.org\/(?:abs|pdf|html)\/(\d{4}\.\d{4,5})/gi;
+const ARXIV_URL_TEST_RE = /arxiv\.org\/(?:abs|pdf|html)\/(\d{4}\.\d{4,5})/i;
 const DOI_RE = /\b(10\.\d{4,9}\/[^\s"'<>)\]]+)/gi;
 const MD_LINK_RE = /\[([^\]]{2,120})\]\((https?:\/\/[^)\s]+)\)/gi;
 
 function normalizeArxiv(id: string): string {
   return `https://arxiv.org/abs/${id}`;
+}
+
+function harvestTextReferences(
+  text: string,
+  add: (url: string, kind: HarvestedRef['kind'], anchorText?: string) => void
+): void {
+  let m: RegExpExecArray | null;
+
+  ARXIV_URL_RE.lastIndex = 0;
+  while ((m = ARXIV_URL_RE.exec(text)) !== null) add(normalizeArxiv(m[1]), 'arxiv');
+
+  ARXIV_RE.lastIndex = 0;
+  while ((m = ARXIV_RE.exec(text)) !== null) add(normalizeArxiv(m[1]), 'arxiv');
+
+  DOI_RE.lastIndex = 0;
+  while ((m = DOI_RE.exec(text)) !== null) {
+    const doi = m[1].replace(/[.,;)\]]+$/, '');
+    add(`https://doi.org/${doi}`, 'doi');
+  }
+
+  MD_LINK_RE.lastIndex = 0;
+  while ((m = MD_LINK_RE.exec(text)) !== null) {
+    const anchor = m[1].trim();
+    const url = m[2];
+    // Skip anchors that are just the URL or navigation chrome, and arXiv links
+    // already handled in canonical /abs/ form above.
+    if (anchor.length < 4 || /^https?:/.test(anchor) || ARXIV_URL_TEST_RE.test(url)) continue;
+    add(url, 'web', anchor);
+  }
 }
 
 /**
@@ -39,29 +69,7 @@ export function harvestReferences(
   };
 
   for (const text of texts) {
-    let m: RegExpExecArray | null;
-
-    ARXIV_URL_RE.lastIndex = 0;
-    while ((m = ARXIV_URL_RE.exec(text)) !== null) add(normalizeArxiv(m[1]), 'arxiv');
-
-    ARXIV_RE.lastIndex = 0;
-    while ((m = ARXIV_RE.exec(text)) !== null) add(normalizeArxiv(m[1]), 'arxiv');
-
-    DOI_RE.lastIndex = 0;
-    while ((m = DOI_RE.exec(text)) !== null) {
-      const doi = m[1].replace(/[.,;)\]]+$/, '');
-      add(`https://doi.org/${doi}`, 'doi');
-    }
-
-    MD_LINK_RE.lastIndex = 0;
-    while ((m = MD_LINK_RE.exec(text)) !== null) {
-      const anchor = m[1].trim();
-      const url = m[2];
-      // Skip anchors that are just the URL or navigation chrome
-      if (anchor.length < 4 || /^https?:/.test(anchor)) continue;
-      add(url, 'web', anchor);
-    }
-
+    harvestTextReferences(text, add);
     if (refs.size >= max) break;
   }
 

@@ -71,4 +71,23 @@ describe('continueList', () => {
     expect(() => continueList('- a', 999)).not.toThrow();
     expect(continueList('- a', 999)!.value).toBe('- a\n- ');
   });
+
+  it('continues instead of stripping the marker when caret is right after marker on a non-empty line', () => {
+    const bullet = at('- │item');
+    const rb = continueList(bullet.value, bullet.caret)!;
+    expect(rb.value).toBe('- \n- item');
+    expect(rb.caret).toBe('- \n- '.length);
+
+    const numbered = at('2. │two');
+    const rn = continueList(numbered.value, numbered.caret)!;
+    expect(rn.value).toBe('2. \n3. two');
+    expect(rn.caret).toBe('2. \n3. '.length);
+  });
+
+  it('still ends the list when only whitespace follows the caret on an empty list line', () => {
+    const { value, caret } = at('- │   \n- next');
+    const r = continueList(value, caret)!;
+    expect(r.value).toBe('   \n- next');
+    expect(r.caret).toBe(0);
+  });
 });

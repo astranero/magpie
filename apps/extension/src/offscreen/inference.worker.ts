@@ -236,29 +236,45 @@ async function resetModelPair(kind: 'rerank' | 'nli'): Promise<void> {
   }
 }
 
+async function scoreRerankBatch(
+  query: string,
+  batch: string[],
+  tok: any,
+  model: any,
+): Promise<number[]> {
+  try {
+    const inputs = await tok(Array(batch.length).fill(query), {
+      text_pair: batch,
+      padding: true,
+      truncation: true,
+      max_length: RERANK_MAX_LENGTH,   // force truncation even if model_max_length is the sentinel
+    });
+    const { logits } = await model(inputs);
+    const data = logits.data as Float32Array;
+    const batchScores: number[] = [];
+    for (let j = 0; j < batch.length; j++) batchScores.push(data[j]);
+    return batchScores;
+  } catch (err) {
+    // A batch OOM wedges the session — rebuild before continuing so the rest
+    // of the run doesn't fail on a poisoned heap. Neutral score for this batch.
+    console.warn('Rerank batch failed, resetting reranker:', err);
+    await resetModelPair('rerank');
+    return Array(batch.length).fill(0);
+  }
+}
+
 async function rerank(query: string, passages: string[]): Promise<number[]> {
+  if (passages.length === 0) return [];
   const scores: number[] = [];
   for (let i = 0; i < passages.length; i += RERANK_BATCH) {
     const batch = passages.slice(i, i + RERANK_BATCH)
       .map(p => (p.length > MAX_RERANK_CHARS ? p.slice(0, MAX_RERANK_CHARS) : p));
-    try {
-      const { tokenizer: tok, model } = await getReranker();
-      const inputs = await tok(Array(batch.length).fill(query), {
-        text_pair: batch,
-        padding: true,
-        truncation: true,
-        max_length: RERANK_MAX_LENGTH,   // force truncation even if model_max_length is the sentinel
-      });
-      const { logits } = await model(inputs);
-      const data = logits.data as Float32Array;
-      for (let j = 0; j < batch.length; j++) scores.push(data[j]);
-    } catch (err) {
-      // A batch OOM wedges the session — rebuild before continuing so the rest
-      // of the run doesn't fail on a poisoned heap. Neutral score for this batch.
-      console.warn('Rerank batch failed, resetting reranker:', err);
-      await resetModelPair('rerank');
-      for (let j = 0; j < batch.length; j++) scores.push(0);
-    }
+    // Resolve per batch OUTSIDE scoreRerankBatch's try/catch so a model-load
+    // failure propagates loudly (ok: false, no per-batch download retries or
+    // fabricated 0 logits), while a runtime OOM reset rebuilds cleanly for the
+    // next batch.
+    const { tokenizer: tok, model } = await getReranker();
+    scores.push(...(await scoreRerankBatch(query, batch, tok, model)));
   }
   return scores;
 }

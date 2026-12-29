@@ -15,20 +15,18 @@ export interface ParsedPaper {
   pmid?: string;
 }
 
+const MAX_ABSTRACT_POS = 100_000;
+
 function placeWordPositions(
-  slots: string[],
+  slots: Map<number, string>,
   word: string,
-  positions: unknown,
-  currentMax: number
-): number {
-  if (!Array.isArray(positions)) return currentMax;
-  let max = currentMax;
+  positions: unknown
+): void {
+  if (!Array.isArray(positions)) return;
   for (const pos of positions) {
-    if (typeof pos !== 'number' || pos < 0) continue;
-    slots[pos] = word;
-    if (pos > max) max = pos;
+    if (!Number.isInteger(pos) || pos < 0 || pos > MAX_ABSTRACT_POS) continue;
+    slots.set(pos, word);
   }
-  return max;
 }
 
 /**
@@ -37,17 +35,17 @@ function placeWordPositions(
  */
 export function reconstructOpenAlexAbstract(index: Record<string, number[]> | null | undefined): string {
   if (!index || typeof index !== 'object') return '';
-  const slots: string[] = [];
-  let max = -1;
+  const slots = new Map<number, string>();
   for (const [word, positions] of Object.entries(index)) {
-    max = placeWordPositions(slots, word, positions, max);
+    placeWordPositions(slots, word, positions);
   }
-  if (max < 0) return '';
-  const out: string[] = [];
-  for (let i = 0; i <= max; i++) {
-    if (slots[i] !== undefined) out.push(slots[i]);
-  }
-  return out.join(' ').replace(/\s+/g, ' ').trim();
+  if (slots.size === 0) return '';
+  const sortedPositions = Array.from(slots.keys()).sort((a, b) => a - b);
+  return sortedPositions
+    .map(pos => slots.get(pos)!)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function extractOpenAlexAuthors(authorships: unknown): string {
@@ -90,12 +88,20 @@ export function openAlexWorkToPaper(work: any): ParsedPaper | null {
 
 // ── PubMed efetch XML ──
 
+function safeFromCodePoint(digits: string, radix: number): string {
+  const cp = parseInt(digits, radix);
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+    return '\uFFFD';
+  }
+  return String.fromCodePoint(cp);
+}
+
 function decodeXmlEntities(s: string): string {
   return s
     .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => safeFromCodePoint(h, 16))
+    .replace(/&#(\d+);/g, (_, d) => safeFromCodePoint(d, 10))
     .replace(/&amp;/g, '&');
 }
 
@@ -154,6 +160,31 @@ function extractPubMedYear(art: string): string {
     ?? '';
 }
 
+function stripReferenceLists(xml: string): string {
+  const tagRe = /<\/?ReferenceList(?:\s[^>]*)?>/gi;
+  let depth = 0;
+  let lastOut = 0;
+  let out = '';
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(xml)) !== null) {
+    const isClose = m[0][1] === '/';
+    if (!isClose) {
+      if (depth === 0) out += xml.slice(lastOut, m.index);
+      depth++;
+    } else if (depth > 0) {
+      depth--;
+      if (depth === 0) lastOut = tagRe.lastIndex;
+    }
+  }
+  return depth === 0 ? out + xml.slice(lastOut) : out;
+}
+
+function extractPubMedDoi(art: string): string | undefined {
+  const withoutRefs = stripReferenceLists(art);
+  const doi = withoutRefs.match(/<ArticleId\s+IdType="doi">([^<]+)<\/ArticleId>/i)?.[1]?.trim();
+  return doi || undefined;
+}
+
 function parseSinglePubMedArticle(art: string): ParsedPaper | null {
   const title = firstMatch(art, 'ArticleTitle');
   if (!title) return null;
@@ -162,7 +193,7 @@ function parseSinglePubMedArticle(art: string): ParsedPaper | null {
   if (abstract.length < 80) return null;
 
   const pmid = firstMatch(art, 'PMID');
-  const doi = art.match(/<ArticleId IdType="doi">([^<]+)<\/ArticleId>/i)?.[1]?.trim();
+  const doi = extractPubMedDoi(art);
   const venue = firstMatch(art, 'Title');
 
   return {
@@ -170,7 +201,7 @@ function parseSinglePubMedArticle(art: string): ParsedPaper | null {
     abstract,
     year: extractPubMedYear(art),
     authors: extractPubMedAuthors(art),
-    doi: doi || undefined,
+    doi,
     pmid: pmid || undefined,
     venue: venue || undefined,
   };

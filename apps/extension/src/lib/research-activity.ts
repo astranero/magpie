@@ -66,6 +66,50 @@ export interface ResearchActivity {
 const LINE = /^\s*\[([A-Z]+)\]\s*(.*)$/;
 const READING = /\bReading\s+(\d+)\s*\/\s*(\d+)/;
 
+function tallySourceOutcome(state: ResearchActivity, label: string, phase: ResearchPhase | undefined, body: string): void {
+  if (phase !== 'gathering' && label !== 'REFS') return;
+  if (body.startsWith('✓')) state.captured++;
+  else if (body.startsWith('✗')) state.failed++;
+}
+
+function updateReadingBatch(state: ResearchActivity, phase: ResearchPhase | undefined, body: string): void {
+  const r = READING.exec(body);
+  if (r) {
+    state.reading = { done: Number(r[1]), total: Number(r[2]) };
+    return;
+  }
+  const isCheckmark = body.startsWith('✓') || body.startsWith('✗');
+  if (phase === 'gathering' && !isCheckmark) state.reading = null;
+}
+
+function applyActivityLine(state: ResearchActivity, raw: string): void {
+  const m = LINE.exec(raw);
+  if (!m) {
+    if (raw.trim()) state.latest = raw.trim();
+    return;
+  }
+  const label = m[1];
+  const body = m[2].trim();
+  const phase = LABEL_PHASE[label];
+
+  // Capture tallies use checkmarks emitted by source-gathering labels
+  // (including REFS reference-following, not e.g. [PLANNING] ✓ spec locked).
+  tallySourceOutcome(state, label, phase, body);
+  updateReadingBatch(state, phase, body);
+
+  if (phase) {
+    state.phase = phase;
+    if (phase === 'done' || phase === 'error') state.finished = true;
+    // Once analysis starts, no gathering batch is in flight.
+    if (phase !== 'gathering') state.reading = null;
+  }
+
+  if (body) {
+    state.latest = body;
+    state.latestLabel = label;
+  }
+}
+
 /**
  * Fold the whole log into the current snapshot.
  *
@@ -76,46 +120,17 @@ const READING = /\bReading\s+(\d+)\s*\/\s*(\d+)/;
  * incremental counter that can.
  */
 export function parseResearchActivity(log: string[]): ResearchActivity {
-  let phase: ResearchPhase = 'planning';
-  let captured = 0;
-  let failed = 0;
-  let reading: { done: number; total: number } | null = null;
-  let latest = '';
-  let latestLabel = '';
-  let finished = false;
-
-  for (const raw of log) {
-    const m = LINE.exec(raw);
-    if (!m) {
-      // A line without a label is still the freshest human text.
-      if (raw.trim()) latest = raw.trim();
-      continue;
-    }
-    const label = m[1];
-    const body = m[2].trim();
-
-    // Capture tallies use the checkmarks the worker already prints.
-    if (body.startsWith('✓')) captured++;
-    else if (body.startsWith('✗')) failed++;
-
-    // Batch progress: the newest "Reading i/N" wins; anything else on a
-    // gathering line clears it, since the batch has moved on.
-    const r = READING.exec(body);
-    if (r) reading = { done: Number(r[1]), total: Number(r[2]) };
-    else if (LABEL_PHASE[label] === 'gathering' && !body.startsWith('✓') && !body.startsWith('✗')) reading = null;
-
-    const p = LABEL_PHASE[label];
-    if (p) {
-      phase = p;
-      if (p === 'done' || p === 'error') finished = true;
-    }
-    // Once analysis starts, no gathering batch is in flight.
-    if (p && p !== 'gathering') reading = null;
-
-    if (body) { latest = body; latestLabel = label; }
-  }
-
-  return { phase, captured, failed, reading, latest, latestLabel, finished };
+  const state: ResearchActivity = {
+    phase: 'planning',
+    captured: 0,
+    failed: 0,
+    reading: null,
+    latest: '',
+    latestLabel: '',
+    finished: false,
+  };
+  for (const raw of log) applyActivityLine(state, raw);
+  return state;
 }
 
 /** How far through the four-phase pipeline, as 0..1, for a progress bar. */

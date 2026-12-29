@@ -57,6 +57,14 @@ describe('rankPapers', () => {
     const out = rankPapers(papers, 12, NOW);
     expect(new Set(out.map(p => p.title)).size).toBe(12);
   });
+
+  it('returns an empty array when limit <= 0 or papers is empty', () => {
+    const papers = [mk('p1', 2024, 100), mk('p2', 2025, 50), mk('p3', 2026, 10)];
+    expect(rankPapers(papers, 0, NOW)).toEqual([]);
+    expect(rankPapers(papers, -5, NOW)).toEqual([]);
+    expect(rankPapers([], 5, NOW)).toEqual([]);
+    expect(rankPapers(papers, 1, NOW)).toHaveLength(1);
+  });
 });
 
 describe('venue prestige', () => {

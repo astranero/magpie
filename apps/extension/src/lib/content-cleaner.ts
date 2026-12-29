@@ -84,8 +84,8 @@ export function cleanContent(markdown: string): string {
 
   // 2. Remove common web noise patterns (en + de + fi + fr boilerplate)
   const noisePatterns = [
-    // Cookie/GDPR consent
-    /(?:we use cookies|cookie policy|accept all cookies|cookie settings|consent to cookies|manage cookies|by continuing to use|wir verwenden cookies|cookies akzeptieren|datenschutzeinstellungen|käytämme evästeitä|hyväksy kaikki evästeet|evästeasetukset|nous utilisons des cookies|accepter tous les cookies).*?\n/gi,
+    // Cookie/GDPR consent (line-anchored so mid-sentence prose mentions survive and final-line banners still match)
+    /^[ \t]*(?:we use cookies|cookie policy|accept all cookies|cookie settings|consent to cookies|manage cookies|by continuing to use|wir verwenden cookies|cookies akzeptieren|datenschutzeinstellungen|käytämme evästeitä|hyväksy kaikki evästeet|evästeasetukset|nous utilisons des cookies|accepter tous les cookies).*$/gim,
     // Navigation menus (lines with multiple pipe-separated short links)
     /^(?:(?:Home|About|Contact|Blog|FAQ|Help|Login|Sign[- ]?[Uu]p|Register|Menu|Navigation|Skip to (?:content|main)|Toggle (?:navigation|menu)|Startseite|Kontakt|Anmelden|Impressum|Datenschutz|Etusivu|Ota yhteytt[aä]|Kirjaudu|Accueil|Connexion)(?:\s*[|•·>\-\/\`]\s*)?){2,}.*$/gm,
     // Social sharing buttons

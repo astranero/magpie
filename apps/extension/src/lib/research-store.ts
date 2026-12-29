@@ -177,21 +177,47 @@ const DB_NAME = 'MagpieResearchCacheDB';
 const STORE = 'pages';
 let dbPromise: Promise<IDBDatabase> | null = null;
 
-function openDb(): Promise<IDBDatabase> {
-  if (!dbPromise) {
-    dbPromise = new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE)) {
-          db.createObjectStore(STORE, { keyPath: 'url' });
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
+function clearCachedDb(pending: Promise<IDBDatabase>): void {
+  if (dbPromise === pending) dbPromise = null;
+}
+
+function ensurePagesStore(db: IDBDatabase): void {
+  if (!db.objectStoreNames.contains(STORE)) {
+    db.createObjectStore(STORE, { keyPath: 'url' });
   }
-  return dbPromise;
+}
+
+function bindDbLifecycle(db: IDBDatabase, pending: Promise<IDBDatabase>): void {
+  db.onclose = () => clearCachedDb(pending);
+  db.onversionchange = () => {
+    db.close();
+    clearCachedDb(pending);
+  };
+}
+
+function openDb(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+  let req: IDBOpenDBRequest;
+  try {
+    req = indexedDB.open(DB_NAME, 1);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  let failedSync = false;
+  const pending = new Promise<IDBDatabase>((resolve, reject) => {
+    req.onupgradeneeded = () => ensurePagesStore(req.result);
+    req.onsuccess = () => {
+      bindDbLifecycle(req.result, pending);
+      resolve(req.result);
+    };
+    req.onerror = () => {
+      failedSync = true;
+      clearCachedDb(pending);
+      reject(req.error || new Error('Failed to open IndexedDB'));
+    };
+  });
+  if (!failedSync) dbPromise = pending;
+  return pending;
 }
 
 export async function savePage(page: CachedPage): Promise<void> {
@@ -200,7 +226,8 @@ export async function savePage(page: CachedPage): Promise<void> {
     const tx = db.transaction(STORE, 'readwrite');
     tx.objectStore(STORE).put(page);
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = () => reject(tx.error || new Error('Transaction error'));
+    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
   });
 }
 
@@ -210,7 +237,9 @@ export async function getPage(url: string): Promise<CachedPage | null> {
     const tx = db.transaction(STORE, 'readonly');
     const req = tx.objectStore(STORE).get(url);
     req.onsuccess = () => resolve((req.result as CachedPage) ?? null);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => reject(req.error || new Error('Request error'));
+    tx.onerror = () => reject(tx.error || new Error('Transaction error'));
+    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
   });
 }
 
@@ -220,7 +249,9 @@ export async function listPages(): Promise<CachedPage[]> {
     const tx = db.transaction(STORE, 'readonly');
     const req = tx.objectStore(STORE).getAll();
     req.onsuccess = () => resolve((req.result as CachedPage[]) ?? []);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => reject(req.error || new Error('Request error'));
+    tx.onerror = () => reject(tx.error || new Error('Transaction error'));
+    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
   });
 }
 
@@ -230,6 +261,7 @@ export async function clearPages(): Promise<void> {
     const tx = db.transaction(STORE, 'readwrite');
     tx.objectStore(STORE).clear();
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = () => reject(tx.error || new Error('Transaction error'));
+    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
   });
 }

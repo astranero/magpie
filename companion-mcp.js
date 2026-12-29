@@ -7,6 +7,8 @@ const { spawn } = require('child_process');
 const DEFAULT_PORT = 3920;
 const BIND_HOST = '127.0.0.1';
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB request cap
+const BODY_READ_TIMEOUT_MS = 15_000;
+const CHILD_KILL_GRACE_MS = 2_000;
 const MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
 const SERVER_VERSION = '1.4.0';
 const ALLOWED_BINARIES_LABEL = 'claude, agy, copilot, gh, echo';
@@ -70,6 +72,7 @@ function bearerOf(req) {
 }
 
 function sendJson(res, statusCode, payload) {
+  if (res.writableEnded || res.destroyed) return;
   res.writeHead(statusCode, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(payload));
 }
@@ -131,6 +134,9 @@ function parseCommandArgv(command) {
   if (typeof command !== 'string' || !command.trim()) {
     return { error: 'Invalid params: arguments.command must be a non-empty string' };
   }
+  if (command.includes('\0')) {
+    return { error: 'Invalid params: arguments.command must not contain NUL bytes' };
+  }
   const argv = [];
   let i = 0;
   while (i < command.length) {
@@ -174,31 +180,78 @@ function detectInstalledClis() {
   };
 }
 
-function resolveAllowedBinary(name) {
-  switch (name) {
-    case 'claude': return 'claude';
-    case 'agy': return 'agy';
-    case 'copilot': return 'copilot';
-    case 'gh': return 'gh';
-    case 'echo': return 'echo';
-    default: return '';
+function createBoundedBufferCollector(maxBytes) {
+  const chunks = [];
+  let totalBytes = 0;
+  return {
+    push(chunk) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      if (totalBytes >= maxBytes || buf.length === 0) return;
+      const remaining = maxBytes - totalBytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      chunks.push(slice);
+      totalBytes += slice.length;
+    },
+    toString() {
+      return Buffer.concat(chunks, totalBytes).toString('utf8');
+    },
+    get byteLength() {
+      return totalBytes;
+    },
+  };
+}
+
+function terminateChildProcess(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return () => {};
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    return () => {};
   }
+  const killTimer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGKILL'); } catch { /* already exited */ }
+    }
+  }, CHILD_KILL_GRACE_MS);
+  if (typeof killTimer.unref === 'function') killTimer.unref();
+  return () => clearTimeout(killTimer);
+}
+
+function wireChildProcess(child, stdoutBuf, stderrBuf, stdinData, done) {
+  child.stdout.on('data', (d) => stdoutBuf.push(d));
+  child.stderr.on('data', (d) => stderrBuf.push(d));
+  child.on('error', (err) => done(err, -1));
+  child.on('close', (code) => done(null, code ?? -1));
+  child.stdin.on('error', () => {});
+  if (typeof stdinData === 'string' && stdinData.length > 0) {
+    child.stdin.write(stdinData);
+  }
+  child.stdin.end();
 }
 
 function runAllowedCommand(argv, stdinData, timeoutMs, cb) {
-  const bin = resolveAllowedBinary(argv[0]);
-  if (!bin) {
-    cb(new Error(`executable '${argv[0]}' is not allowed (allowed: ${ALLOWED_BINARIES_LABEL})`), '', '', -1);
-    return;
+  let bin = '';
+  switch (argv[0]) {
+    case 'claude': bin = 'claude'; break;
+    case 'agy': bin = 'agy'; break;
+    case 'copilot': bin = 'copilot'; break;
+    case 'gh': bin = 'gh'; break;
+    case 'echo': bin = 'echo'; break;
+    default:
+      cb(new Error(`executable '${argv[0]}' is not allowed (allowed: ${ALLOWED_BINARIES_LABEL})`), '', '', -1);
+      return () => {};
   }
 
-  let stdout = '';
-  let stderr = '';
+  const stdoutBuf = createBoundedBufferCollector(MAX_OUTPUT_BYTES);
+  const stderrBuf = createBoundedBufferCollector(MAX_OUTPUT_BYTES);
   let settled = false;
+  let cancelled = false;
+  let clearKillTimer = () => {};
   const done = (err, code) => {
     if (settled) return;
     settled = true;
-    cb(err, stdout, stderr, code);
+    clearKillTimer();
+    cb(err, stdoutBuf.toString(), stderrBuf.toString(), code);
   };
 
   let child;
@@ -210,56 +263,92 @@ function runAllowedCommand(argv, stdinData, timeoutMs, cb) {
     });
   } catch (err) {
     done(err, -1);
-    return;
+    return () => {};
   }
 
-  child.stdout.on('data', (d) => { if (stdout.length < MAX_OUTPUT_BYTES) stdout += d; });
-  child.stderr.on('data', (d) => { if (stderr.length < MAX_OUTPUT_BYTES) stderr += d; });
-  child.on('error', (err) => done(err, -1));
-  child.on('close', (code) => done(null, code ?? -1));
-  child.stdin.on('error', () => {});
+  wireChildProcess(child, stdoutBuf, stderrBuf, stdinData, done);
 
-  if (typeof stdinData === 'string' && stdinData.length > 0) {
-    child.stdin.write(stdinData);
-  }
-  child.stdin.end();
+  return () => {
+    if (settled || cancelled) return;
+    cancelled = true;
+    clearKillTimer = terminateChildProcess(child);
+  };
 }
 
-function readJsonBody(req, res, onParsed) {
-  const declaredLen = Number(req.headers['content-length'] || 0);
-  if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
+function rejectPayloadTooLarge(req, res) {
+  if (!res.writableEnded && !res.destroyed) {
     res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
     res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32600, message: 'Payload too large (max 2 MB)' } }));
-    req.resume();
+  }
+  req.resume();
+}
+
+function dispatchParsedBody(chunks, res, onParsed) {
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' } });
+    return;
+  }
+  try {
+    onParsed(payload);
+  } catch (err) {
+    const id = payload && typeof payload === 'object' ? payload.id : undefined;
+    const message = err instanceof Error ? err.message : 'Internal error';
+    sendJson(res, 500, { jsonrpc: '2.0', id, error: { code: -32603, message } });
+  }
+}
+
+function readJsonBody(req, res, onParsed, bodyTimeoutMs = BODY_READ_TIMEOUT_MS) {
+  const declaredLen = Number(req.headers['content-length'] || 0);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
+    rejectPayloadTooLarge(req, res);
     return;
   }
 
   let bytes = 0;
   const chunks = [];
-  let aborted = false;
+  let finished = false;
+  const timeout = Number.isFinite(bodyTimeoutMs) && bodyTimeoutMs > 0 ? bodyTimeoutMs : BODY_READ_TIMEOUT_MS;
+
+  const timer = setTimeout(() => {
+    if (finished) return;
+    finished = true;
+    chunks.length = 0;
+    if (!res.writableEnded && !res.destroyed) {
+      res.writeHead(408, { 'Content-Type': 'application/json', Connection: 'close' });
+      res.end(
+        JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: 'Request body timeout' } }),
+        () => req.destroy()
+      );
+    } else {
+      req.destroy();
+    }
+  }, timeout);
+  const cleanup = () => { clearTimeout(timer); };
+
+  req.on('error', () => { finished = true; chunks.length = 0; cleanup(); });
+  req.on('close', cleanup);
 
   req.on('data', (chunk) => {
-    if (aborted) return;
+    if (finished) return;
     bytes += chunk.length;
     if (bytes > MAX_BODY_BYTES) {
-      aborted = true;
+      finished = true;
       chunks.length = 0;
-      res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
-      res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32600, message: 'Payload too large (max 2 MB)' } }));
-      req.resume();
+      cleanup();
+      rejectPayloadTooLarge(req, res);
       return;
     }
     chunks.push(chunk);
   });
 
   req.on('end', () => {
-    if (aborted) return;
-    try {
-      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      onParsed(payload);
-    } catch {
-      sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' } });
-    }
+    if (finished) return;
+    finished = true;
+    cleanup();
+    dispatchParsedBody(chunks, res, onParsed);
   });
 }
 
@@ -326,7 +415,14 @@ function handleToolCall(params, id, res) {
     sendJson(res, 400, { jsonrpc: '2.0', id, error: { code: parsed.errorCode, message: parsed.errorMessage } });
     return;
   }
-  runAllowedCommand(parsed.argv, parsed.stdinData, parsed.timeoutMs, (error, stdout, stderr, code) => {
+  let cancelChild = () => {};
+  const onResClose = () => {
+    if (!res.writableEnded) cancelChild();
+  };
+  res.once('close', onResClose);
+  cancelChild = runAllowedCommand(parsed.argv, parsed.stdinData, parsed.timeoutMs, (error, stdout, stderr, code) => {
+    res.off('close', onResClose);
+    if (res.writableEnded || res.destroyed) return;
     const failed = !!error || code !== 0;
     const errFallback = error ? error.message : '';
     const text = stdout.trim() || (failed ? (stderr.trim() || errFallback) : '');
@@ -340,14 +436,23 @@ function handleToolCall(params, id, res) {
       },
     });
   });
+  if (res.destroyed || res.writableEnded) onResClose();
 }
 
 function handleRpcPayload(payload, res, capabilities) {
-  if (!payload || typeof payload !== 'object') {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.method !== 'string') {
     sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32600, message: 'Invalid request' } });
     return;
   }
   const { method, params, id } = payload;
+
+  if (id === undefined || method.startsWith('notifications/')) {
+    if (!res.writableEnded && !res.destroyed) {
+      res.writeHead(202);
+      res.end();
+    }
+    return;
+  }
 
   if (method === 'initialize') {
     sendJson(res, 200, {
@@ -369,8 +474,11 @@ function handleRpcPayload(payload, res, capabilities) {
     handleToolCall(params, id, res);
     return;
   }
-  res.writeHead(404);
-  res.end();
+  sendJson(res, 200, {
+    jsonrpc: '2.0',
+    id,
+    error: { code: -32601, message: `Method not found: ${method}` },
+  });
 }
 
 function applyCorsHeaders(req, res) {
@@ -384,7 +492,7 @@ function applyCorsHeaders(req, res) {
   return origin;
 }
 
-function handleMcpPost(req, res, origin, authToken, capabilities) {
+function handleMcpPost(req, res, origin, authToken, capabilities, bodyTimeoutMs) {
   if (!isAllowedOriginHeader(origin)) {
     sendJson(res, 403, { jsonrpc: '2.0', error: { code: -32002, message: 'Forbidden: untrusted Origin' } });
     return;
@@ -393,10 +501,10 @@ function handleMcpPost(req, res, origin, authToken, capabilities) {
     sendJson(res, 401, { jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized: missing or invalid companion token' } });
     return;
   }
-  readJsonBody(req, res, (payload) => handleRpcPayload(payload, res, capabilities));
+  readJsonBody(req, res, (payload) => handleRpcPayload(payload, res, capabilities), bodyTimeoutMs);
 }
 
-function routeRequest(req, res, authToken, capabilities) {
+function routeRequest(req, res, authToken, capabilities, bodyTimeoutMs) {
   const origin = applyCorsHeaders(req, res);
   if (!isAllowedHostHeader(req.headers['host'])) {
     sendJson(res, 403, { jsonrpc: '2.0', error: { code: -32002, message: 'Forbidden: invalid Host header' } });
@@ -412,7 +520,7 @@ function routeRequest(req, res, authToken, capabilities) {
     return;
   }
   if (req.method === 'POST' && (req.url === '/mcp' || req.url === '/')) {
-    handleMcpPost(req, res, origin, authToken, capabilities);
+    handleMcpPost(req, res, origin, authToken, capabilities, bodyTimeoutMs);
     return;
   }
   res.writeHead(404);
@@ -424,27 +532,36 @@ function createCompanionServer(options = {}) {
   const rawToken = typeof options.authToken === 'string' ? options.authToken.trim() : '';
   const generatedToken = !rawToken && !allowUnauthenticated;
   const authToken = generatedToken ? crypto.randomBytes(24).toString('hex') : rawToken;
+  const bodyTimeoutMs = options.bodyTimeoutMs ?? BODY_READ_TIMEOUT_MS;
   const capabilities = { stdin: true, detectClis: true, shell: false, auth: !!authToken, version: SERVER_VERSION };
 
-  const server = http.createServer((req, res) => routeRequest(req, res, authToken, capabilities));
+  const server = http.createServer((req, res) => routeRequest(req, res, authToken, capabilities, bodyTimeoutMs));
   return { server, authToken, generatedToken, capabilities, bindHost: BIND_HOST };
+}
+
+function buildStartupHelpLines(cfg, { authToken, generatedToken, capabilities, bindHost }) {
+  const lines = [
+    `Magpie Companion MCP Server v${capabilities.version} running on http://${bindHost}:${cfg.port}/mcp`,
+    `Commands run without a shell; allowed executables: ${ALLOWED_BINARIES_LABEL}.`,
+    `Magpie auto-probes http://localhost:${cfg.port}/mcp under Config -> AI Provider Configuration (paste your companion token there).`,
+  ];
+  if (generatedToken) {
+    lines.push(`Generated ephemeral session token (paste into Config -> AI Provider Configuration): ${authToken}`);
+  } else if (authToken) {
+    lines.push('Auth enabled — paste the same token into the Companion token field under Config -> AI Provider Configuration.');
+  }
+  return lines;
 }
 
 if (require.main === module) {
   const cfg = readCliConfig();
-  const { server, authToken, generatedToken, capabilities, bindHost } = createCompanionServer({
+  const info = createCompanionServer({
     authToken: cfg.token,
     allowUnauthenticated: cfg.allowUnauthenticated,
   });
-  server.listen(cfg.port, bindHost, () => {
-    console.log(`Magpie Companion MCP Server v${capabilities.version} running on http://${bindHost}:${cfg.port}/mcp`);
-    console.log(`Commands run without a shell; allowed executables: ${ALLOWED_BINARIES_LABEL}.`);
-    console.log('Add this URL under Config -> MCP Servers inside Magpie.');
-    if (generatedToken) {
-      console.log(`Generated ephemeral session token (paste into Magpie): ${authToken}`);
-    } else if (authToken) {
-      console.log('Auth enabled — paste the same token into Magpie companion token field.');
-    } else {
+  info.server.listen(cfg.port, info.bindHost, () => {
+    for (const line of buildStartupHelpLines(cfg, info)) console.log(line);
+    if (!info.authToken) {
       console.warn('WARNING: --allow-unauthenticated enabled. Only use on a trusted single-user machine.');
     }
   });
@@ -457,4 +574,6 @@ module.exports = {
   isAllowedHostHeader,
   isAllowedOriginHeader,
   constantTimeMatch,
+  createBoundedBufferCollector,
+  buildStartupHelpLines,
 };

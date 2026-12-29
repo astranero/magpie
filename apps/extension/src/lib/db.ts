@@ -8,69 +8,36 @@ import { sendToOffscreen } from './offscreen-client';
 import { makeDocShortId } from './chunker';
 import type { Chunk } from './db-types';
 import {
-  openDB,
-  generateId,
-  tx,
-  reqToPromise,
-  txComplete,
-  notifySync,
-  getById,
-  getByIndex,
-  mutateRecord,
-  updateTimestampedField,
-  deleteAllByIndexKey,
-  deleteDocRecordsInTx,
-  deleteOrphanChildrenInStore,
-  listAllDocuments,
-  type Project,
-  type Chat,
-  type StoredDocument,
-  type SaveDocumentResult,
+  openDB, generateId, tx, reqToPromise, txComplete, notifySync,
+  getById, getByIndex, mutateRecord, updateTimestampedField,
+  deleteAllByIndexKey, deleteDocRecordsInTx, deleteOrphanChildrenInStore,
+  forEachStoreRecord, listAllDocuments,
+  type Project, type Chat, type StoredDocument, type SaveDocumentResult,
 } from './db-core';
 import { getChunksForDoc } from './db-records';
 
 export type { Chunk };
 export { isPrimaryCapture } from './db-core';
 export type {
-  Project,
-  Chat,
-  StoredDocument,
-  ChatMessage,
-  CitationRef,
-  SaveDocumentResult,
-  DocImage,
-  SyncStats,
+  Project, Chat, StoredDocument, ChatMessage,
+  CitationRef, SaveDocumentResult, DocImage, SyncStats,
 } from './db-core';
 export {
-  createChat,
-  listChats,
-  updateChatTitle,
-  deleteChat,
-  getSetting,
-  setSetting,
-  saveChatMessage,
-  getChatHistory,
-  clearChatHistory,
-  truncateChatFrom,
-  isSyncEligible,
-  getUnsyncedDocuments,
-  getSyncStats,
-  getKnownDriveFileIds,
-  resetSyncStatus,
-  saveDocImages,
-  getDocImage,
-  listDocImages,
-  saveChunksOnly,
-  deleteChunksByDocIds,
-  getChunksForDoc,
-  getChunksForDocs,
-  getAllChunks,
-  getChunkByAnchor,
-  searchChunks,
+  createChat, listChats, updateChatTitle, deleteChat,
+  getSetting, setSetting,
+  saveChatMessage, getChatHistory, clearChatHistory, truncateChatFrom,
+  isSyncEligible, getUnsyncedDocuments, getSyncStats, getKnownDriveFileIds, resetSyncStatus,
+  saveDocImages, getDocImage, listDocImages,
+  saveChunksOnly, deleteChunksByDocIds, getChunksForDoc, getChunksForDocs,
+  getAllChunks, getChunkByAnchor, searchChunks,
 } from './db-records';
 
 const EMBED_CALL_BATCH = 64;
 const EMBED_BATCH_TIMEOUT_MS = 45_000;
+
+function isValidEmbeddingVector(v: unknown): v is number[] {
+  return Array.isArray(v) && v.length > 0;
+}
 
 async function embedBatchSlice(
   slice: string[],
@@ -82,7 +49,10 @@ async function embedBatchSlice(
       EMBED_BATCH_TIMEOUT_MS
     );
     const emb: any[] = res?.ok && Array.isArray(res.embeddings) ? res.embeddings : [];
-    return { vectors: slice.map((_, j) => emb[j] ?? null), timedOut: false };
+    return {
+      vectors: slice.map((_, j) => (isValidEmbeddingVector(emb[j]) ? emb[j] : null)),
+      timedOut: false,
+    };
   } catch (e) {
     const timedOut = /timed out/i.test(String((e as any)?.message || e));
     const suffix = timedOut ? ' (embedder stalled — skipping rest)' : '';
@@ -149,22 +119,31 @@ export async function linkDocumentToProject(projectId: string, documentId: strin
   const transaction = tx(db, ['projects', 'documents'], 'readwrite');
   const store = transaction.objectStore('projects');
   const project = await reqToPromise<Project | undefined>(store.get(projectId));
-  if (project) {
-    if (!project.documentIds) project.documentIds = [];
-    if (!project.documentIds.includes(documentId)) {
-      project.documentIds.push(documentId);
-      project.updatedAt = new Date().toISOString();
-      store.put(project);
-    }
+  if (!project) {
+    await txComplete(transaction);
+    return;
   }
   const docStore = transaction.objectStore('documents');
   const doc = await reqToPromise<StoredDocument | undefined>(docStore.get(documentId));
-  if (doc && doc.projectId !== projectId) {
+  if (!doc) {
+    await txComplete(transaction);
+    return;
+  }
+  let changed = false;
+  if (!project.documentIds) project.documentIds = [];
+  if (!project.documentIds.includes(documentId)) {
+    project.documentIds.push(documentId);
+    project.updatedAt = new Date().toISOString();
+    store.put(project);
+    changed = true;
+  }
+  if (doc.projectId !== projectId) {
     doc.projectId = projectId;
     docStore.put(doc);
+    changed = true;
   }
   await txComplete(transaction);
-  notifySync();
+  if (changed) notifySync();
 }
 
 export async function unlinkDocumentFromProject(projectId: string, documentId: string): Promise<void> {
@@ -275,23 +254,25 @@ export async function deleteOrphanDocuments(): Promise<number> {
   }
 
   const docStore = writeTx.objectStore('documents');
-  const allDocs = await reqToPromise<StoredDocument[]>(docStore.getAll());
   const validDocIds = new Set<string>();
-  const orphanDocIds: string[] = [];
+  let deletedDocs = 0;
 
-  for (const doc of allDocs) {
+  await forEachStoreRecord<StoredDocument>(docStore, (doc, cursor) => {
     const isLinked = linkedDocIds.has(doc.id) || Boolean(doc.projectId && projectIds.has(doc.projectId));
-    if (isLinked) validDocIds.add(doc.id);
-    else orphanDocIds.push(doc.id);
-  }
+    if (isLinked) {
+      validDocIds.add(doc.id);
+    } else {
+      cursor.delete();
+      deletedDocs++;
+    }
+  });
 
-  for (const orphanId of orphanDocIds) docStore.delete(orphanId);
   const orphanChunks = await deleteOrphanChildrenInStore(writeTx.objectStore('chunks'), validDocIds);
   const orphanImages = await deleteOrphanChildrenInStore(writeTx.objectStore('docImages'), validDocIds);
 
   await txComplete(writeTx);
-  if (orphanDocIds.length > 0 || orphanChunks > 0 || orphanImages > 0) notifySync();
-  return orphanDocIds.length;
+  if (deletedDocs > 0 || orphanChunks > 0 || orphanImages > 0) notifySync();
+  return deletedDocs;
 }
 
 // ── Document Operations ──
@@ -333,7 +314,16 @@ export async function saveDocument(
   }
 
   const transaction = tx(db, ['documents', 'chunks'], 'readwrite');
-  transaction.objectStore('documents').put({
+  const docStore = transaction.objectStore('documents');
+  if (doc.url) {
+    const existing = await reqToPromise<StoredDocument | undefined>(docStore.index('url').get(doc.url));
+    if (existing) {
+      await txComplete(transaction);
+      console.log(`[DB] Document with URL already exists, skipping: ${doc.url}`);
+      return { id: existing.id, chunks: [], isDuplicate: true, existingId: existing.id };
+    }
+  }
+  docStore.put({
     ...doc,
     id,
     enabled: doc.enabled ?? true,
@@ -380,7 +370,7 @@ export async function embedChunksForDoc(docId: string): Promise<Chunk[]> {
   const expectedIds = existing.map(c => c.id);
 
   const embs = await embedTextsBatched(existing.map(c => c.text));
-  if (!embs.some(Boolean)) {
+  if (!embs.some(isValidEmbeddingVector)) {
     throw new Error('Embedding failed for all chunks');
   }
 
@@ -413,7 +403,7 @@ export async function embedChunksForDoc(docId: string): Promise<Chunk[]> {
   for (const c of currentChunks) chunkStore.delete(c.id);
   for (const c of finalChunks) chunkStore.put(c);
 
-  if (doc.pendingEmbed && finalChunks.every(c => Boolean(c.embedding))) {
+  if (doc.pendingEmbed && finalChunks.every(c => isValidEmbeddingVector(c.embedding))) {
     delete doc.pendingEmbed;
     docStore.put(doc);
   }
@@ -422,15 +412,64 @@ export async function embedChunksForDoc(docId: string): Promise<Chunk[]> {
 }
 
 /**
+ * Stream over all documents one record at a time via an IDB cursor and return
+ * only IDs matching `predicate`, avoiding holding all bodies in heap together.
+ */
+export async function findDocumentIds(
+  predicate: (doc: StoredDocument) => boolean
+): Promise<string[]> {
+  const db = await openDB();
+  const matched: string[] = [];
+  await forEachStoreRecord<StoredDocument>(tx(db, 'documents', 'readonly').objectStore('documents'), (doc) => {
+    if (predicate(doc)) matched.push(doc.id);
+  });
+  return matched;
+}
+
+/**
+ * Return all document IDs ordered newest-first by `capturedAt` using a key-only
+ * cursor (never deserializes document bodies), appending any unindexed legacy keys.
+ */
+export async function listDocumentIds(): Promise<string[]> {
+  const db = await openDB();
+  const store = tx(db, 'documents', 'readonly').objectStore('documents');
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  await new Promise<void>((resolve, reject) => {
+    const req = store.index('capturedAt').openKeyCursor(null, 'prev');
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) { resolve(); return; }
+      const id = String(cursor.primaryKey);
+      seen.add(id);
+      ids.push(id);
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error);
+  });
+  const allKeys = await reqToPromise<IDBValidKey[]>(store.getAllKeys());
+  for (const key of allKeys) {
+    const id = String(key);
+    if (!seen.has(id)) ids.push(id);
+  }
+  return ids;
+}
+
+/**
  * Finish any captures whose background embed was cut off on worker startup.
+ * Streams only pending document IDs via an IDB cursor to avoid loading all
+ * document bodies into service-worker memory.
  */
 export async function resumePendingEmbeds(): Promise<number> {
-  const docs = await listAllDocuments();
-  const pending = docs.filter(d => d.pendingEmbed);
+  const pendingIds = await findDocumentIds((doc) => Boolean(doc.pendingEmbed));
   let done = 0;
-  for (const d of pending) {
-    try { await embedChunksForDoc(d.id); done++; }
-    catch (e) { console.warn('[embed] resume failed for', d.id, e); }
+  for (const docId of pendingIds) {
+    try {
+      const embedded = await embedChunksForDoc(docId);
+      if (embedded.every(c => isValidEmbeddingVector(c.embedding))) done++;
+    } catch (e) {
+      console.warn('[embed] resume failed for', docId, e);
+    }
   }
   return done;
 }
@@ -498,7 +537,7 @@ export async function updateDocumentContent(
   capturedAt?: string
 ): Promise<Chunk[]> {
   const db = await openDB();
-  const finalChunks: Chunk[] = chunks.map(chunk => ({ ...chunk, id: generateId(), docId: id }));
+  const finalChunks = finalizeChunksForDoc(id, chunks);
 
   const embs = await embedTextsBatched(finalChunks.map(c => c.text));
   embs.forEach((embedding, idx) => { if (embedding && finalChunks[idx]) finalChunks[idx].embedding = embedding; });
@@ -512,7 +551,8 @@ export async function updateDocumentContent(
 
   doc.content = content;
   doc.capturedAt = capturedAt || new Date().toISOString();
-  if (doc.pendingEmbed && finalChunks.every(c => Boolean(c.embedding))) {
+  doc.syncedToDrive = false;
+  if (doc.pendingEmbed && finalChunks.every(c => isValidEmbeddingVector(c.embedding))) {
     delete doc.pendingEmbed;
   }
   docStore.put(doc);

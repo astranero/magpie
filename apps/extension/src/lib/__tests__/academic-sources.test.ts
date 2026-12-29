@@ -28,6 +28,21 @@ describe('reconstructOpenAlexAbstract', () => {
     const idx = { a: [0], c: [2] };   // position 1 missing
     expect(reconstructOpenAlexAbstract(idx)).toBe('a c');
   });
+
+  it('FILE-78-02: ignores Infinity, NaN, floats, negatives, and huge positions without hanging', () => {
+    const start = Date.now();
+    const idx = {
+      valid: [0],
+      words: [2],
+      inf: [Infinity],
+      nan: [Number.NaN],
+      float: [1.5],
+      neg: [-3],
+      huge: [1e9],
+    };
+    expect(reconstructOpenAlexAbstract(idx)).toBe('valid words');
+    expect(Date.now() - start).toBeLessThan(50);
+  });
 });
 
 describe('openAlexWorkToPaper', () => {
@@ -168,5 +183,64 @@ describe('parsePubMedArticles', () => {
     const start = Date.now();
     expect(parsePubMedArticles(malicious)).toEqual([]);
     expect(Date.now() - start).toBeLessThan(200);
+  });
+
+  it('FILE-78-01: safely handles out-of-range and surrogate numeric XML entities without throwing RangeError', () => {
+    const badEntitiesXml = xml.replace(
+      'The disease spreads fast.',
+      'Valid &#65; &#x2014; invalid &#x110000; &#99999999999999; &#xD800; kept safely in the study abstract.',
+    );
+    const papers = parsePubMedArticles(badEntitiesXml);
+    expect(papers).toHaveLength(1);
+    expect(papers[0].abstract).toContain('Valid A — invalid \uFFFD \uFFFD \uFFFD kept safely');
+  });
+
+  it('FILE-78-03: does not attribute a cited ReferenceList DOI to an article lacking its own DOI', () => {
+    const articleWithoutOwnDoi = `<?xml version="1.0"?>
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID Version="1">11223344</PMID>
+      <Article>
+        <Journal><Title>Clinical Trials</Title></Journal>
+        <ArticleTitle>Article Without Own DOI</ArticleTitle>
+        <Abstract>
+          <AbstractText>Longitudinal clinical outcomes across ten thousand patients over five years of follow-up demonstrated sustained benefit.</AbstractText>
+        </Abstract>
+        <PubDate><Year>2024</Year></PubDate>
+      </Article>
+    </MedlineCitation>
+    <PubmedData>
+      <ArticleIdList>
+        <ArticleId IdType="pubmed">11223344</ArticleId>
+      </ArticleIdList>
+      <ReferenceList>
+        <Reference>
+          <Citation>Cited paper</Citation>
+          <ArticleIdList>
+            <ArticleId IdType="doi">10.1000/cited-reference-doi</ArticleId>
+          </ArticleIdList>
+        </Reference>
+        <ReferenceList>
+          <Reference>
+            <ArticleIdList>
+              <ArticleId IdType="doi">10.1000/nested-cited-doi</ArticleId>
+            </ArticleIdList>
+          </Reference>
+        </ReferenceList>
+      </ReferenceList>
+    </PubmedData>
+  </PubmedArticle>
+</PubmedArticleSet>`;
+
+    const [withoutDoi] = parsePubMedArticles(articleWithoutOwnDoi);
+    expect(withoutDoi.doi).toBeUndefined();
+
+    const withOwnDoiAndRefs = articleWithoutOwnDoi.replace(
+      '<ArticleId IdType="pubmed">11223344</ArticleId>',
+      '<ArticleId IdType="pubmed">11223344</ArticleId><ArticleId IdType="doi">10.1000/own-article-doi</ArticleId>',
+    );
+    const [withDoi] = parsePubMedArticles(withOwnDoiAndRefs);
+    expect(withDoi.doi).toBe('10.1000/own-article-doi');
   });
 });

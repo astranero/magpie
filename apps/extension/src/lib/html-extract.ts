@@ -76,9 +76,9 @@ export function isGenericTitle(title: string): boolean {
   const genericPatterns = [
     /^google\s*(gemini|docs|sheets|slides|drive|ai|bard)?$/i,
     /^\u200e?google\s*(gemini)?$/i,
-    /^chatgpt/i,
-    /^claude/i,
-    /^perplexity/i,
+    /^chatgpt(?:\s*[-–—|:]\s*(?:new\s+chat)?)?$/i,
+    /^claude(?:\s+(?:ai|assistant)|\s*[-–—|:]\s*(?:ai|assistant|new\s+chat)?)?$/i,
+    /^perplexity(?:\s+ai|\s*[-–—|:]\s*(?:ai)?)?$/i,
     /^notion$/i,
     /^untitled$/i,
     /^new\s+(tab|page|document)$/i,

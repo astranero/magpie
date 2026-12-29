@@ -46,6 +46,20 @@ describe('assessCoverage', () => {
 
   it('treats an empty page as fully covered rather than dividing by zero', () => {
     expect(assessCoverage('anything', '').ok).toBe(true);
+    expect(assessCoverage('', '').ok).toBe(true);
+  });
+
+  it('flags empty extraction on a non-empty short page as not ok', () => {
+    const v = assessCoverage('', filler(2000));
+    expect(v.ok).toBe(false);
+    expect(v.blocked).toBe(false);
+    expect(v.ratio).toBe(0);
+    expect(v.reason).toMatch(/almost nothing/i);
+
+    const ws = assessCoverage('   \n\t  ', 'Short page with real visible text.');
+    expect(ws.ok).toBe(false);
+    expect(ws.blocked).toBe(false);
+    expect(ws.ratio).toBe(0);
   });
 });
 
@@ -136,6 +150,41 @@ describe('demoteRunawayHeadings', () => {
   it('keeps a genuinely short heading like "what can fix this?"', () => {
     // If a site marks this as its own <h3>, it IS a heading — do not strip it.
     expect(demoteRunawayHeadings('### what can fix this?')).toBe('### what can fix this?');
+  });
+
+  it('preserves # comments inside backtick and tilde fenced code blocks', () => {
+    const pyComment = '# Check if file exists. If not, exit immediately with non-zero status.';
+    const longComment = '# ' + 'This is a long Python comment explaining configuration details in the script so readers understand the default behavior.';
+    const runaway = '### This sentence was accidentally tagged as a heading. Another sentence follows it right away.';
+    const md = [
+      '```python',
+      pyComment,
+      longComment,
+      'print("ok")',
+      '```',
+      '',
+      '~~~bash',
+      '# Verify environment variables. Abort if missing.',
+      'echo "hi"',
+      '~~~',
+      '',
+      '````markdown',
+      '```',
+      '# Nested fence comment. Must stay intact inside 4-backtick fence.',
+      '```',
+      '````',
+      '',
+      'Inline ```code``` span on one line.',
+      runaway,
+    ].join('\n');
+
+    const out = demoteRunawayHeadings(md);
+    expect(out).toContain(pyComment);
+    expect(out).toContain(longComment);
+    expect(out).toContain('# Verify environment variables. Abort if missing.');
+    expect(out).toContain('# Nested fence comment. Must stay intact inside 4-backtick fence.');
+    expect(out).not.toContain('### This sentence was accidentally tagged');
+    expect(out).toContain('This sentence was accidentally tagged as a heading. Another sentence follows it right away.');
   });
 });
 

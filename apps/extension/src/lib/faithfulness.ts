@@ -135,11 +135,30 @@ async function applyNliVerification(
   }
 }
 
+function spliceDroppedAnchor(before: string, after: string): string {
+  const lineStart = before.lastIndexOf('\n') + 1;
+  const hasContentOnLine = /[^\t ]/.test(before.slice(lineStart));
+  const endsWithSpace = /[ \t]$/.test(before);
+  const startsWithSpace = /^[ \t]/.test(after);
+
+  if (endsWithSpace && startsWithSpace) {
+    if (!hasContentOnLine) return before + after.replace(/^[ \t]+/, '');
+    const right = /^[ \t]+(?=\r?\n|$)/.test(after) ? after : after.replace(/^[ \t]+/, ' ');
+    return before.replace(/[ \t]+$/, '') + right;
+  }
+  if (endsWithSpace && hasContentOnLine && (/^[.,;:!?]/.test(after) || /^(?:\r?\n|$)/.test(after))) {
+    return before.replace(/[ \t]+$/, '') + after;
+  }
+  return before + after;
+}
+
 function stripDroppedAnchors(synthesis: string, occ: AnchorOccurrence[], drop: Set<number>): string {
   const removals = [...drop].map(i => occ[i]).sort((a, b) => b.start - a.start);
   let text = synthesis;
-  for (const o of removals) text = text.slice(0, o.start) + text.slice(o.end);
-  return text.replace(/[ \t]{2,}/g, ' ').replace(/ +([.,;:])/g, '$1');
+  for (const o of removals) {
+    text = spliceDroppedAnchor(text.slice(0, o.start), text.slice(o.end));
+  }
+  return text;
 }
 
 export async function verifyFaithfulness(

@@ -103,16 +103,60 @@ export async function fetchTimedtextTranscript(ytResponse: any): Promise<string>
   }
 }
 
-function readTranscriptSegments(): string {
-  const rows = document.querySelectorAll('ytd-transcript-segment-renderer');
+const TRANSCRIPT_PANEL_SELECTOR =
+  'ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-searchable-transcript"]';
+
+function isTranscriptPanelHidden(panel: HTMLElement): boolean {
+  if (panel.hasAttribute('hidden') || panel.getAttribute('aria-hidden') === 'true') {
+    return true;
+  }
+  const visibility = panel.getAttribute('visibility');
+  if (visibility && visibility !== 'ENGAGEMENT_PANEL_VISIBILITY_EXPANDED') {
+    return true;
+  }
+  return panel.style?.display === 'none' || panel.style?.visibility === 'hidden';
+}
+
+function collectSegmentsFromRoot(root: ParentNode): string {
+  const rows = root.querySelectorAll('ytd-transcript-segment-renderer');
   if (rows.length === 0) return '';
   let out = '';
   rows.forEach(row => {
+    if (row.closest('[hidden], [aria-hidden="true"]')) return;
     const ts = row.querySelector('.segment-timestamp')?.textContent?.trim() ?? '';
     const text = row.querySelector('.segment-text')?.textContent?.trim() ?? '';
     if (text) out += ts ? `[${ts}] ${text}\n` : `${text}\n`;
   });
   return out;
+}
+
+function readTranscriptSegments(): string {
+  const panels = Array.from(document.querySelectorAll<HTMLElement>(TRANSCRIPT_PANEL_SELECTOR));
+  if (panels.length > 0) {
+    for (const panel of panels) {
+      if (isTranscriptPanelHidden(panel)) continue;
+      const text = collectSegmentsFromRoot(panel);
+      if (text) return text;
+    }
+    return '';
+  }
+  return collectSegmentsFromRoot(document);
+}
+
+function readHiddenPanelSnapshot(): string {
+  const panels = Array.from(document.querySelectorAll<HTMLElement>(TRANSCRIPT_PANEL_SELECTOR));
+  for (const panel of panels) {
+    if (!isTranscriptPanelHidden(panel)) continue;
+    const rows = panel.querySelectorAll('ytd-transcript-segment-renderer');
+    let out = '';
+    rows.forEach(row => {
+      const ts = row.querySelector('.segment-timestamp')?.textContent?.trim() ?? '';
+      const text = row.querySelector('.segment-text')?.textContent?.trim() ?? '';
+      if (text) out += ts ? `[${ts}] ${text}\n` : `${text}\n`;
+    });
+    if (out) return out;
+  }
+  return '';
 }
 
 /**
@@ -123,6 +167,7 @@ export async function scrapeTranscriptPanel(): Promise<string> {
   let text = readTranscriptSegments();
   if (text) return text;
 
+  const staleHiddenText = readHiddenPanelSnapshot();
   const button =
     document.querySelector<HTMLElement>('ytd-video-description-transcript-section-renderer button') ||
     document.querySelector<HTMLElement>('button[aria-label="Show transcript"]');
@@ -132,11 +177,11 @@ export async function scrapeTranscriptPanel(): Promise<string> {
   for (let i = 0; i < 40; i++) {
     await sleep(250);
     text = readTranscriptSegments();
-    if (text) break;
+    if (text && (i > 0 || !staleHiddenText || text !== staleHiddenText)) break;
   }
 
   document.querySelector<HTMLElement>(
-    'ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-searchable-transcript"] #visibility-button button'
+    `${TRANSCRIPT_PANEL_SELECTOR} #visibility-button button`
   )?.click();
 
   return text;
@@ -168,6 +213,25 @@ function formatYouTubeMarkdown(
   );
 }
 
+function getCurrentWatchVideoId(): string | null {
+  const search = typeof window !== 'undefined' ? (window.location?.search || '') : '';
+  return new URLSearchParams(search).get('v');
+}
+
+function isMatchingPlayerResponse(ytResponse: any, currentVideoId: string | null): boolean {
+  if (!ytResponse) return false;
+  const responseVideoId = ytResponse?.videoDetails?.videoId;
+  if (
+    currentVideoId &&
+    typeof responseVideoId === 'string' &&
+    responseVideoId &&
+    responseVideoId !== currentVideoId
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Attempt YouTube transcript extraction when on a `/watch` page.
  * Returns null if not on YouTube or if captions cannot be obtained.
@@ -184,7 +248,10 @@ export async function tryScrapeYouTubePage(fallbackTitle: string): Promise<{
   }
 
   try {
-    const ytResponse = await requestMainWorldYtResponse();
+    const rawYtResponse = await requestMainWorldYtResponse();
+    const ytResponse = isMatchingPlayerResponse(rawYtResponse, getCurrentWatchVideoId())
+      ? rawYtResponse
+      : null;
     let transcriptText = '';
     if (ytResponse) {
       try {

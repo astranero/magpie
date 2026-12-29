@@ -45,7 +45,9 @@
     "theme": "Teema",
     "themeSystem": "Järjestelmä",
     "themeLight": "Vaalea",
-    "themeDark": "Tumma"
+    "themeDark": "Tumma",
+    "language": "Kieli",
+    "languageAuto": "Automaattinen"
   },
   "commands": {
     "usageHint": "Käyttö: {{usage}}"

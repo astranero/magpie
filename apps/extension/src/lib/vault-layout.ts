@@ -30,16 +30,16 @@ export interface DocumentLike {
 }
 
 /** Frontmatter types this extension writes, mapped to where they belong. */
-const BY_TYPE: Record<string, ProjectFolder> = {
-  'web-capture': 'captures',
-  'pdf': 'captures',
-  'selection': 'captures',
-  'image': 'captures',
-  'local-import': 'captures',
-  'research-sources': 'research',
-  'syllabus': 'research',
-  'flashcards': 'research',
-};
+const BY_TYPE: ReadonlyMap<string, ProjectFolder> = new Map([
+  ['web-capture', 'captures'],
+  ['pdf', 'captures'],
+  ['selection', 'captures'],
+  ['image', 'captures'],
+  ['local-import', 'captures'],
+  ['research-sources', 'research'],
+  ['syllabus', 'research'],
+  ['flashcards', 'research'],
+]);
 
 /** Read `type:` out of a document's YAML frontmatter, if it has any. */
 export function frontmatterType(content: string): string | undefined {
@@ -58,7 +58,7 @@ export function frontmatterType(content: string): string | undefined {
  * came from somewhere else, and one without was written here.
  */
 export function folderForDocument(doc: DocumentLike): ProjectFolder {
-  const declared = doc.frontmatterType && BY_TYPE[doc.frontmatterType];
+  const declared = doc.frontmatterType ? BY_TYPE.get(doc.frontmatterType) : undefined;
   if (declared) return declared;
 
   // Raw scrapes kept for citations are captured material, not a report.

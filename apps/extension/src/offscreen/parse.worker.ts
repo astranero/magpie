@@ -97,24 +97,67 @@ function formatSalvagedSpecs(
   return out;
 }
 
+function wrapSegmentInBody(before: string, after: string, prefix = ''): string {
+  const htmlClose = after.match(/<\/html>/i);
+  if (htmlClose && htmlClose.index != null) {
+    return `${before}${prefix}<body>${after.slice(0, htmlClose.index)}</body>${after.slice(htmlClose.index)}`;
+  }
+  return `${before}${prefix}<body>${after}</body>`;
+}
+
+/**
+ * linkedom's DOMParser leaves `parsed.body` empty when input omits `<body>`
+ * (fragments or `<html><div>...</div></html>`). Ensure a real `<body>` exists
+ * while keeping any existing `<head>` (title, JSON-LD, base) intact.
+ */
+function ensureBodyHtml(html: string): string {
+  if (/<body[\s>]/i.test(html)) return html;
+  const headClose = html.match(/<\/head>/i);
+  if (headClose && headClose.index != null) {
+    const splitAt = headClose.index + headClose[0].length;
+    return wrapSegmentInBody(html.slice(0, splitAt), html.slice(splitAt));
+  }
+  const htmlOpen = html.match(/<html\b[^>]*>/i);
+  if (htmlOpen && htmlOpen.index != null) {
+    const start = htmlOpen.index + htmlOpen[0].length;
+    return wrapSegmentInBody(html.slice(0, start), html.slice(start), '<head></head>');
+  }
+  return `<!DOCTYPE html><html><head></head><body>${html}</body></html>`;
+}
+
+/**
+ * linkedom leaves `baseURI === null` and `documentURI === undefined` even when
+ * a `<base href>` tag is inserted, breaking Readability's `_fixRelativeUris()`.
+ */
+function applyDocumentBaseUri(doc: any, url: string): void {
+  let baseUri = url;
+  const existingHref = doc.querySelector?.('base[href]')?.getAttribute?.('href');
+  if (existingHref) {
+    try { baseUri = new URL(existingHref, url).href; } catch { /* keep url */ }
+  }
+  Object.defineProperty(doc, 'baseURI', { value: baseUri, configurable: true });
+  Object.defineProperty(doc, 'documentURI', { value: url, configurable: true });
+}
+
 function renderHtmlNodeWithTurndown(turndown: ReturnType<typeof createTurndownService>, htmlContent: string): string {
   // Pass turndown a NODE, not a string. Turndown's STRING path calls an internal
   // HTML parser that needs a global DOMParser/document a Worker lacks (the captured
   // "document is not defined" error). Handing it an already-parsed linkedom node
   // skips that path entirely — turndown just clones and walks the node.
-  const doc: any = new (DOMParser as any)().parseFromString(`<div id="td-root">${htmlContent}</div>`, 'text/html');
+  const doc: any = new (DOMParser as any)().parseFromString(
+    `<!DOCTYPE html><html><body><div id="td-root">${htmlContent}</div></body></html>`,
+    'text/html',
+  );
   const node = doc.getElementById('td-root') || doc.body;
   return turndown.turndown(node as any);
 }
 
 export function extract(html: string, url: string): { title: string; markdown: string; wordCount: number } {
   // linkedom's DOM types don't line up with lib.dom's; treat the doc as `any`.
-  const parsed: any = new (DOMParser as any)().parseFromString(html, 'text/html');
+  const parsed: any = new (DOMParser as any)().parseFromString(ensureBodyHtml(html), 'text/html');
 
-  // Resolve relative URLs against the source page.
-  const base = parsed.createElement('base');
-  base.href = url;
-  parsed.head?.prepend(base);
+  // Resolve relative URLs against the source page (or its <base href>).
+  applyDocumentBaseUri(parsed, url);
 
   // Grab JSON-LD BEFORE stripping scripts and before Readability mutates `parsed`.
   const jsonLdBlocks = readJsonLdBlocks(parsed);

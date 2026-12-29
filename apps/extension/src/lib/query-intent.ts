@@ -10,7 +10,7 @@ import { countWords } from './quality-gate';
 const DEICTIC_RE = /\b(it|its|this|that|these|those|them|they|he|she|him|her|the (page|skill|tool|repo|site|article|paper|library|project|one)|the above|previous|earlier)\b/i;
 
 /** Elliptical openers that continue a prior turn rather than start fresh. */
-const CONTINUATION_RE = /^(and|also|what about|how about|why not|then|so|but|ok(ay)?[, ]|now|next|more|again|i mean\b)/i;
+const CONTINUATION_RE = /^(?:and|also|what about|how about|why not|then|so|but|ok(?:ay)?|now|next|more|again|i mean)\b/i;
 
 /**
  * True when the question likely depends on conversation/page context and
@@ -242,7 +242,7 @@ function parseGitHubRepoUrl(u: string, enterpriseHost?: string): RepoRef | null 
   const ghHosts = ['github.com'];
   if (enterpriseHost && enterpriseHost !== 'github.com') ghHosts.push(enterpriseHost);
   const hostAlternation = ghHosts.map(h => h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
-  const ghPattern = `^https?://(?:www\\.)?(${hostAlternation})/([\\w.-]+)/([\\w.-]+?)(?:\\.git)?(?:/(?:tree|blob)/([^/]+))?(?:[/?#]|$)`;
+  const ghPattern = `^https?://(?:www\\.)?(${hostAlternation})/([\\w.-]+)/([\\w.-]+?)(?:\\.git)?(?:/(?:tree|blob)/([^/?#]+))?(?:[/?#]|$)`;
 
   const m = u.match(new RegExp(ghPattern));
   if (!m) return null;
@@ -274,25 +274,33 @@ function parseGitLabRepoUrl(u: string): RepoRef | null {
   };
 }
 
+function safeDecodeURIComponent(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
 function parseAzureRepoUrl(u: string): RepoRef | null {
   const m = u.match(/^https?:\/\/dev\.azure\.com\/([\w.-]+)\/([\w.%-]+)\/_git\/([\w.%-]+)/);
   if (!m) return null;
   const [, org, project, repo] = m;
   const branchMatch = u.match(/[?&]version=GB([^&#]+)/);
-  const decodedProject = decodeURIComponent(project);
-  const decodedRepo = decodeURIComponent(repo);
+  const decodedProject = safeDecodeURIComponent(project);
+  const decodedRepo = safeDecodeURIComponent(repo);
   return {
     provider: 'azure',
     label: `${org}/${decodedProject}/${decodedRepo}`,
     owner: org,
     project: decodedProject,
     repo: decodedRepo,
-    branch: branchMatch ? decodeURIComponent(branchMatch[1]) : undefined,
+    branch: branchMatch ? safeDecodeURIComponent(branchMatch[1]) : undefined,
   };
 }
 
 function parseBitbucketRepoUrl(u: string): RepoRef | null {
-  const m = u.match(/^https?:\/\/(?:www\.)?bitbucket\.org\/([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:\/src\/([^/]+))?(?:[/?#]|$)/);
+  const m = u.match(/^https?:\/\/(?:www\.)?bitbucket\.org\/([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:\/src\/([^/?#]+))?(?:[/?#]|$)/);
   if (!m) return null;
   const [, owner, repo, branch] = m;
   return { provider: 'bitbucket', label: `${owner}/${repo}`, owner, repo, branch };

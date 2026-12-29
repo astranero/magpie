@@ -1,5 +1,5 @@
 import { search as oramaSearch, type AnyOrama } from '@orama/orama';
-import { Chunk, listDocuments, getChunksForDocs, isPrimaryCapture } from './db';
+import { Chunk, listDocuments, listDocumentIds, getChunksForDocs, isPrimaryCapture } from './db';
 import { sendToOffscreen } from './offscreen-client';
 import { crumb } from './crash-log';
 import { meaningfulTokens } from './unicode-text';
@@ -121,6 +121,9 @@ async function _ensureProjectIndexedInner(
   const db = await getSessionDB(projectId);
   if (currentEpoch(projectId) !== epoch) return;
 
+  const remainingBeforeList = Math.max(0, maxChunks - getSessionChunkCount(projectId));
+  if (remainingBeforeList === 0) return;
+
   const indexed = getIndexedSet(projectId);
   const explicitIds = new Set<string>([...(priorityDocIds || []), ...(requiredDocIds || [])]);
   const allDocs = await listDocuments(projectId);
@@ -133,7 +136,13 @@ async function _ensureProjectIndexedInner(
   const missing = docs.filter(d => !indexed.has(d.id)).map(d => d.id);
   if (missing.length === 0) return;
 
-  const rawChunks = await getChunksForDocs(missing);
+  const remainingBudget = Math.max(0, maxChunks - getSessionChunkCount(projectId));
+  if (remainingBudget === 0) return;
+
+  const orderedMissing = explicitIds.size > 0
+    ? [...missing].sort((a, b) => (explicitIds.has(b) ? 1 : 0) - (explicitIds.has(a) ? 1 : 0))
+    : missing;
+  const rawChunks = await getChunksForDocs(orderedMissing, remainingBudget);
   if (currentEpoch(projectId) !== epoch) return;
 
   // Re-filter synchronously AFTER async IDB reads so concurrent adds aren't duplicated.
@@ -273,11 +282,14 @@ async function runUnindexedDocFallback(ctx: UnindexedFallbackContext): Promise<v
     const matchingDocIds = selectMatchingUnindexedDocIds(allDocs, indexed, query, filterDocIds);
     if (matchingDocIds.length === 0) return;
 
-    const freshChunks = await getChunksForDocs(matchingDocIds);
+    const fallbackCap = Math.min(MAX_SESSION_CHUNKS, getSessionChunkCount(sessionId) + 500);
+    const remainingBudget = Math.max(0, fallbackCap - getSessionChunkCount(sessionId));
+    if (remainingBudget === 0) return;
+
+    const freshChunks = await getChunksForDocs(matchingDocIds, remainingBudget);
     if (currentEpoch(sessionId) !== epoch || freshChunks.length === 0) return;
 
     const boundedChunks = groupUnindexedChunks(freshChunks, indexed).flat();
-    const fallbackCap = Math.min(MAX_SESSION_CHUNKS, getSessionChunkCount(sessionId) + 500);
     await reserveAndInsertChunks(sessionId, db, epoch, boundedChunks, fallbackCap);
     if (currentEpoch(sessionId) !== epoch) return;
 
@@ -305,13 +317,12 @@ async function rerankCandidateChunks(
       const boost = opts?.qualityBoost ? (c: Chunk) => opts.qualityBoost!((c as any).docId) : undefined;
       const selected = gateRerankedChunks(scored, limit, boost);
       const scoreOf = new Map(scored.map(s => [s.chunk, s.score]));
-      for (const c of selected) (c as any).rerankScore = scoreOf.get(c);
-      return selected;
+      return selected.map(c => ({ ...c, rerankScore: scoreOf.get(c) }) as Chunk & { rerankScore?: number });
     }
   } catch (e) {
     console.warn('Local reranking failed, returning candidate chunks directly', e);
   }
-  return candidates.slice(0, limit);
+  return candidates.slice(0, limit).map(c => ({ ...c }));
 }
 
 export async function searchSessionChunks(
@@ -403,14 +414,22 @@ async function _ensureLibraryIndexedInner(epoch: string): Promise<void> {
   const db = await getSessionDB(LIBRARY_SESSION);
   if (currentEpoch(LIBRARY_SESSION) !== epoch) return;
 
+  const remainingBeforeList = Math.max(0, MAX_SESSION_CHUNKS - getSessionChunkCount(LIBRARY_SESSION));
+  if (remainingBeforeList === 0) return;
+
   const indexed = getIndexedSet(LIBRARY_SESSION);
-  const docs = await listDocuments(); // no projectId → all documents
+  const docIds = typeof listDocumentIds === 'function'
+    ? await listDocumentIds()
+    : (await listDocuments()).map(d => d.id);
   if (currentEpoch(LIBRARY_SESSION) !== epoch) return;
 
-  const missing = docs.filter(d => !indexed.has(d.id)).map(d => d.id);
+  const missing = docIds.filter(id => !indexed.has(id));
   if (missing.length === 0) return;
 
-  const rawChunks = await getChunksForDocs(missing);
+  const remainingBudget = Math.max(0, MAX_SESSION_CHUNKS - getSessionChunkCount(LIBRARY_SESSION));
+  if (remainingBudget === 0) return;
+
+  const rawChunks = await getChunksForDocs(missing, remainingBudget);
   if (currentEpoch(LIBRARY_SESSION) !== epoch) return;
 
   const unindexedChunks = groupUnindexedChunks(rawChunks, indexed).flat();

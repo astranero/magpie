@@ -45,7 +45,9 @@
     "theme": "Theme",
     "themeSystem": "System",
     "themeLight": "Light",
-    "themeDark": "Dark"
+    "themeDark": "Dark",
+    "language": "Language",
+    "languageAuto": "Auto"
   },
   "commands": {
     "usageHint": "Usage: {{usage}}"

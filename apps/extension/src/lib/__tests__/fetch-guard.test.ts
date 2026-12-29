@@ -18,9 +18,14 @@ describe('isAllowedFetchUrl', () => {
   });
   it('rejects static assets and tracking hosts', () => {
     expect(isAllowedFetchUrl('https://cdn.site.com/app.js')).toBe(false);
+    expect(isAllowedFetchUrl('https://cdn.site.com/app.js?v=1')).toBe(false);
     expect(isAllowedFetchUrl('https://site.com/logo.png')).toBe(false);
     expect(isAllowedFetchUrl('https://www.google-analytics.com/collect?x=1')).toBe(false);
     expect(isAllowedFetchUrl('https://sentry.io/api/1/store/')).toBe(false);
+  });
+  it('allows API URLs whose query parameter values end in asset extensions', () => {
+    expect(isAllowedFetchUrl('https://api.site.com/items?thumb=avatar.png')).toBe(true);
+    expect(isAllowedFetchUrl('https://api.site.com/render?file=bundle.js&format=json')).toBe(true);
   });
 });
 
@@ -210,5 +215,18 @@ describe('fetchJson', () => {
     });
     expect(r2.ok).toBe(true);
     expect(r2.text).toBe('fallback');
+  });
+
+  it('returns immediately without calling doFetch when opts.signal is already aborted', async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const doFetch = vi.fn();
+    const r = await fetchJson('https://api.site.com/list', {
+      signal: ac.signal,
+      timeoutMs: 15_000,
+      doFetch: doFetch as any,
+    });
+    expect(r).toEqual({ ok: false, status: 0, error: 'timed out or aborted' });
+    expect(doFetch).not.toHaveBeenCalled();
   });
 });

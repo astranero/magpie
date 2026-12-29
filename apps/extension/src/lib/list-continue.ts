@@ -40,9 +40,11 @@ export function continueList(value: string, caret: number): ContinueResult | nul
   if (!m) return null;
 
   const [, indent, marker, content] = m;
+  const lineEnd = value.indexOf('\n', pos);
+  const afterCaret = value.slice(pos, lineEnd === -1 ? value.length : lineEnd);
 
   // Empty item → end the list: drop the marker on this line, plain newline.
-  if (content.trim() === '') {
+  if (content.trim() === '' && afterCaret.trim() === '') {
     return {
       value: value.slice(0, lineStart) + value.slice(pos),
       caret: lineStart,

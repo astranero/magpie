@@ -33,10 +33,17 @@ const settingsRule = (match: (s: string) => boolean, title: string, actionLabel 
 const retryRule = (match: (s: string) => boolean, title: string): ErrorRule =>
   ({ match, title, action: 'retry', actionLabel: 'Retry' });
 
+const VISION_REJECTION = [
+  'not support', 'unsupported', 'cannot', "can't", 'invalid',
+  'unable', 'not accepted', 'disabled',
+];
+const HTTP_415_RE = /\b415\b/;
+
 const isVisionError = (s: string): boolean =>
-  has(s, 'vision', 'multimodal', 'modalit') ||
-  (has(s, 'image') && has(s, 'not support', 'unsupported', 'cannot', "can't", 'invalid', '415', 'unable')) ||
-  has(s, 'image_url', 'unsupported media type', '415');
+  (has(s, 'vision', 'multimodal', 'modalit', 'image') &&
+    (has(s, ...VISION_REJECTION) || HTTP_415_RE.test(s))) ||
+  has(s, 'image_url', 'unsupported media type') ||
+  HTTP_415_RE.test(s);
 
 const isUnavailableModelError = (s: string): boolean =>
   (has(s, 'model') && has(s, 'not found', 'does not exist', 'no such', 'unavailable', 'decommission', 'invalid model')) ||
@@ -63,14 +70,14 @@ const ERROR_RULES: readonly ErrorRule[] = [
     'Add your key',
   ),
   settingsRule(
-    s => has(s, '401', 'unauthor', 'rejected the api key', 'invalid api key', 'invalid_api_key'),
-    'The provider rejected your API key.',
-    'Fix the key',
-  ),
-  settingsRule(
     s => has(s, 'copilot sso', 'sign in again'),
     'Your Copilot sign-in expired.',
     'Sign in again',
+  ),
+  settingsRule(
+    s => has(s, '401', 'unauthor', 'rejected the api key', 'invalid api key', 'invalid_api_key'),
+    'The provider rejected your API key.',
+    'Fix the key',
   ),
   settingsRule(
     s => has(s, '402', 'needs credits', 'insufficient', 'quota', 'billing', 'payment required'),
@@ -80,7 +87,6 @@ const ERROR_RULES: readonly ErrorRule[] = [
     s => has(s, '429', 'rate-limit', 'rate limit', 'too many requests'),
     'The provider rate-limited the request.',
   ),
-  settingsRule(isVisionError, "This model can't read images.", 'Pick a vision model'),
   settingsRule(isUnavailableModelError, 'That model is not available.', 'Pick a model'),
   retryRule(
     s => has(s, 'failed to fetch', 'networkerror', 'load failed', 'err_', 'econnrefused', 'enotfound', 'dns', 'cors'),
@@ -94,6 +100,7 @@ const ERROR_RULES: readonly ErrorRule[] = [
     s => has(s, '500', '502', '503', '504', 'having trouble', 'internal error', 'bad gateway', 'service unavailable'),
     'The provider is having trouble.',
   ),
+  settingsRule(isVisionError, "This model can't read images.", 'Pick a vision model'),
 ];
 
 /**

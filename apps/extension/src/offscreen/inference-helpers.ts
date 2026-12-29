@@ -35,12 +35,23 @@ export async function disposeModel(model: any): Promise<void> {
   try { await model?.dispose?.(); } catch { /* best-effort */ }
 }
 
-function validateEmbeddingShape(dataLength: number, batchSize: number, dim: number): void {
-  if (!dim || !Number.isFinite(dim) || dim <= 0 || dim > 1024) {
+function validateEmbeddingShape(
+  dataLength: number,
+  batchSize: number,
+  dim: number,
+  dims?: number[],
+): void {
+  if (!Number.isInteger(batchSize) || batchSize <= 0) {
+    throw new Error(`Invalid batch size: ${batchSize}`);
+  }
+  if (dims && dims.length > 2) {
+    throw new Error(`Unexpected unpooled embedding rank: dims=[${dims.join(', ')}]`);
+  }
+  if (!Number.isInteger(dim) || dim <= 0 || dim > 1024) {
     throw new Error(`Invalid embedding dimension: ${dim}`);
   }
-  const expectedDataLength = Math.ceil(batchSize * dim);
-  if (dataLength !== expectedDataLength && dataLength % batchSize !== 0) {
+  const expectedDataLength = batchSize * dim;
+  if (dataLength !== expectedDataLength) {
     throw new Error(`Data length mismatch: got ${dataLength}, expected ${expectedDataLength}`);
   }
 }
@@ -51,7 +62,7 @@ export function sliceBatchEmbeddings(
 ): number[][] {
   const data = output.data as Float32Array;
   const dim = output.dims?.[1] ?? (data.length / batchSize);
-  validateEmbeddingShape(data.length, batchSize, dim);
+  validateEmbeddingShape(data.length, batchSize, dim, output.dims);
 
   const embeddings: number[][] = [];
   for (let i = 0; i < batchSize; i++) {

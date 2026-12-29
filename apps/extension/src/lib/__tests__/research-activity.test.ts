@@ -34,6 +34,28 @@ describe('parseResearchActivity', () => {
     expect(a.failed).toBe(1);
   });
 
+  it('FILE-46-03: ignores non-gathering checkmarks (e.g. [PLANNING] ✓) while still tallying gathering and REFS', () => {
+    const a = parseResearchActivity([
+      '[PLANNING] ✓ Research spec locked in — scope and success criteria defined',
+      '[SYNTHESIZING] ✓ Section drafted',
+      '[EVALUATING] ✗ Needs another revision',
+      '[AUDIT] ✓ Audit passed',
+      '[DONE] ✓ Finished',
+    ]);
+    expect(a.captured).toBe(0);
+    expect(a.failed).toBe(0);
+
+    const withRefs = parseResearchActivity([
+      '[PLANNING] ✓ Research spec locked in — scope and success criteria defined',
+      '[WEB] ✓ Captured "A"',
+      '[MCP] ✓ server/tool returned usable content',
+      '[REFS] ✓ https://example.com/cited',
+      '[REFS] ✗ https://example.com/broken',
+    ]);
+    expect(withRefs.captured).toBe(3);
+    expect(withRefs.failed).toBe(1);
+  });
+
   it('clears the read batch once analysis begins', () => {
     const a = parseResearchActivity([
       '[WEB] Reading 5/8: https://x',

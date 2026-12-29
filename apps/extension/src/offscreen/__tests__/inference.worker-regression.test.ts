@@ -266,4 +266,61 @@ describe('inference.worker regression tests', () => {
       'embed2:run',
     ]);
   });
+
+  it('FILE-29-3: propagates reranker model-load failure as ok:false without per-batch retries or fabricated 0 logits', async () => {
+    hfMocks.tokenizerFromPretrained.mockRejectedValue(new Error('offline: cannot download reranker'));
+    hfMocks.modelFromPretrained.mockRejectedValue(new Error('offline: cannot download reranker'));
+
+    const worker = await bootWorker();
+    // 35 passages = 3 batches of 16 (16 + 16 + 3)
+    const passages = Array.from({ length: 35 }, (_, i) => `Passage content ${i}`);
+    worker.send({ id: 20, type: 'rerank', query: 'magpie architecture', passages });
+
+    const res = await worker.waitForResponse(20);
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('offline: cannot download reranker');
+    expect(res.scores).toBeUndefined();
+    // Primary + fallback tried ONCE total (2 calls), NOT 2 * 3 = 6 per-batch download retries.
+    expect(hfMocks.tokenizerFromPretrained).toHaveBeenCalledTimes(2);
+  });
+
+  it('FILE-29-3: recovers from a batch runtime OOM by resetting reranker and scoring remaining batches', async () => {
+    let loadCount = 0;
+    const disposeCalls: number[] = [];
+
+    hfMocks.tokenizerFromPretrained.mockImplementation(async () => {
+      return vi.fn(async (queries: string[]) => ({ count: queries.length }));
+    });
+    hfMocks.modelFromPretrained.mockImplementation(async () => {
+      const id = ++loadCount;
+      let disposed = false;
+      const modelFn: any = vi.fn(async (inputs: { count: number }) => {
+        if (disposed) throw new Error(`Use-after-dispose on reranker #${id}`);
+        if (id === 1) throw new Error('WASM std::bad_alloc during rerank batch 1');
+        const data = new Float32Array(inputs.count);
+        for (let i = 0; i < inputs.count; i++) data[i] = 2.5 + i;
+        return { logits: { data } };
+      });
+      modelFn.dispose = vi.fn(async () => {
+        disposed = true;
+        disposeCalls.push(id);
+      });
+      return modelFn;
+    });
+
+    const worker = await bootWorker();
+    // 20 passages = 2 batches (16 + 4)
+    const passages = Array.from({ length: 20 }, (_, i) => `Doc snippet ${i}`);
+    worker.send({ id: 21, type: 'rerank', query: 'query', passages });
+
+    const res = await worker.waitForResponse(21);
+    expect(res.ok).toBe(true);
+    expect(res.scores).toHaveLength(20);
+    // Batch 1 fell back to neutral 0 logits and disposed poisoned session #1
+    expect(res.scores.slice(0, 16)).toEqual(Array(16).fill(0));
+    expect(disposeCalls).toEqual([1]);
+    // Batch 2 rebuilt model #2 and produced genuine logits
+    expect(loadCount).toBe(2);
+    expect(res.scores.slice(16)).toEqual([2.5, 3.5, 4.5, 5.5]);
+  });
 });

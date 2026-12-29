@@ -176,3 +176,161 @@ describe('sourceMode checkpointing (/academic must survive resume)', () => {
     expect((await researchStore.getJob())?.sourceMode).toBeUndefined();
   });
 });
+
+describe('scraped page cache IDB resilience (FILE-59-001 & FILE-59-002)', () => {
+  const originalIndexedDB = (globalThis as any).indexedDB;
+
+  afterEach(() => {
+    (globalThis as any).indexedDB = originalIndexedDB;
+    vi.resetModules();
+  });
+
+  function makeMockDb(opts: { abortMode?: boolean } = {}) {
+    const records = new Map<string, researchStore.CachedPage>();
+    const db: any = {
+      objectStoreNames: { contains: () => true },
+      createObjectStore: vi.fn(),
+      close: vi.fn(),
+      onclose: null as null | (() => void),
+      onversionchange: null as null | (() => void),
+      transaction: vi.fn((_store: string, _mode: string) => {
+        const tx: any = {
+          error: null,
+          oncomplete: null as null | (() => void),
+          onerror: null as null | (() => void),
+          onabort: null as null | (() => void),
+          objectStore: () => ({
+            put: (page: researchStore.CachedPage) => {
+              queueMicrotask(() => {
+                if (opts.abortMode) {
+                  tx.error = new Error('QuotaExceededError');
+                  tx.onabort?.();
+                } else {
+                  records.set(page.url, page);
+                  tx.oncomplete?.();
+                }
+              });
+            },
+            clear: () => {
+              queueMicrotask(() => {
+                if (opts.abortMode) {
+                  tx.error = new Error('Evicted');
+                  tx.onabort?.();
+                } else {
+                  records.clear();
+                  tx.oncomplete?.();
+                }
+              });
+            },
+            get: (url: string) => {
+              const req: any = { result: undefined, error: null, onsuccess: null, onerror: null };
+              queueMicrotask(() => {
+                if (opts.abortMode) {
+                  tx.error = new Error('Aborted read');
+                  tx.onabort?.();
+                } else {
+                  req.result = records.get(url);
+                  req.onsuccess?.();
+                }
+              });
+              return req;
+            },
+            getAll: () => {
+              const req: any = { result: undefined, error: null, onsuccess: null, onerror: null };
+              queueMicrotask(() => {
+                if (opts.abortMode) {
+                  tx.error = new Error('Aborted list');
+                  tx.onabort?.();
+                } else {
+                  req.result = Array.from(records.values());
+                  req.onsuccess?.();
+                }
+              });
+              return req;
+            },
+          }),
+        };
+        return tx;
+      }),
+    };
+    return db;
+  }
+
+  it('FILE-59-001: resets dbPromise on open error and invalidates on onclose/onversionchange', async () => {
+    vi.resetModules();
+    const db1 = makeMockDb();
+    const db2 = makeMockDb();
+    const db3 = makeMockDb();
+    let attempt = 0;
+
+    const openSpy = vi.fn(() => {
+      attempt++;
+      const req: any = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => {
+        if (attempt === 1) {
+          req.error = new Error('Transient IDB lock');
+          req.onerror?.();
+        } else if (attempt === 2) {
+          req.result = db1;
+          req.onsuccess?.();
+        } else if (attempt === 3) {
+          req.result = db2;
+          req.onsuccess?.();
+        } else {
+          req.result = db3;
+          req.onsuccess?.();
+        }
+      });
+      return req;
+    });
+    (globalThis as any).indexedDB = { open: openSpy };
+
+    const freshStore = await import('../research-store');
+
+    // First open fails -> must NOT poison dbPromise
+    await expect(freshStore.listPages()).rejects.toThrow(/Transient IDB lock/);
+
+    // Second call retries open and succeeds with db1
+    const page = { url: 'https://a.test', title: 'A', markdown: 'hi', label: 'WEB' };
+    await freshStore.savePage(page);
+    expect(await freshStore.getPage(page.url)).toEqual(page);
+    expect(openSpy).toHaveBeenCalledTimes(2);
+
+    // Chrome closes idle connection -> dbPromise invalidated -> re-opens db2
+    db1.onclose?.();
+    await freshStore.listPages();
+    expect(openSpy).toHaveBeenCalledTimes(3);
+
+    // Version change closes db2 and invalidates dbPromise -> re-opens db3
+    db2.onversionchange?.();
+    expect(db2.close).toHaveBeenCalledTimes(1);
+    await freshStore.listPages();
+    expect(openSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it('FILE-59-002: rejects on tx.onabort in all cache operations and never deadlocks startJob mutationChain', async () => {
+    vi.resetModules();
+    const abortingDb = makeMockDb({ abortMode: true });
+    (globalThis as any).indexedDB = {
+      open: vi.fn(() => {
+        const req: any = { result: abortingDb, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      }),
+    };
+
+    const freshStore = await import('../research-store');
+
+    await expect(freshStore.savePage({ url: 'https://x.test', title: 'X', markdown: 'm', label: 'WEB' }))
+      .rejects.toThrow(/QuotaExceededError/);
+    await expect(freshStore.clearPages()).rejects.toThrow(/Evicted/);
+    await expect(freshStore.getPage('https://x.test')).rejects.toThrow(/Aborted read/);
+    await expect(freshStore.listPages()).rejects.toThrow(/Aborted list/);
+
+    // startJob awaits clearPages().catch(() => {}) inside serialized(); abort must not deadlock mutationChain.
+    await freshStore.startJob({ projectId: 'p1', topic: 't', effectiveTopic: 't', mode: 'quick' });
+    await freshStore.appendJobLog('[PLANNING] started');
+    const job = await freshStore.getJob();
+    expect(job?.logs).toEqual(['[PLANNING] started']);
+  });
+});

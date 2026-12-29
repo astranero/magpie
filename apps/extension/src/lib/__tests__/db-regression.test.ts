@@ -17,6 +17,8 @@ import {
   saveDocument,
   getDocument,
   listDocuments,
+  listDocumentIds,
+  findDocumentIds,
   deleteDocument,
   linkDocumentToProject,
   unlinkDocumentFromProject,
@@ -24,12 +26,19 @@ import {
   saveDocImages,
   listDocImages,
   getChunksForDoc,
+  getChunksForDocs,
   getAllChunks,
   replaceChunksForDoc,
   embedChunksForDoc,
   resumePendingEmbeds,
   updateDocumentContent,
+  updateDocumentSync,
+  getUnsyncedDocuments,
+  getSyncStats,
+  searchChunks,
 } from '../db';
+import { openDB } from '../db-core';
+import { makeDocShortId } from '../chunker';
 
 let uid = 0;
 function makeChunk(text: string, idx = uid++): Omit<Chunk, 'id' | 'docId'> {
@@ -385,5 +394,123 @@ describe('db.ts — project/document integrity, migrations, and concurrency', ()
     expect((await listDocuments('p-migrated')).map(d => d.id)).toEqual(['doc-migrated']);
     // Modern project already had an explicit documentIds array — must stay untouched.
     expect((await getProject('p-modern'))?.documentIds).toEqual([]);
+  });
+
+  it('deduplicates concurrent openDB calls into a single indexedDB.open request (FILE-13-FILE-13-004)', async () => {
+    const openSpy = vi.spyOn(indexedDB, 'open');
+    const [db1, db2, db3] = await Promise.all([openDB(), openDB(), openDB()]);
+    expect(db1).toBe(db2);
+    expect(db2).toBe(db3);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    openSpy.mockRestore();
+  });
+
+  it('prevents duplicate documents when saveDocument races concurrently on the same URL (FILE-14-FILE-14-03)', async () => {
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>(r => { releaseFirst = r; });
+    let embedCalls = 0;
+    sendToOffscreenMock.mockImplementation(async (msg: any) => {
+      embedCalls++;
+      if (embedCalls <= 2) await gate;
+      return { ok: true, embeddings: (msg.texts as string[]).map(() => new Array(384).fill(0.4)) };
+    });
+
+    const p1 = saveDocument(makeDoc('https://race-dup.test/same', 'Dup A'), [makeChunk('body A', 0)]);
+    const p2 = saveDocument(makeDoc('https://race-dup.test/same', 'Dup B'), [makeChunk('body B', 0)]);
+    await new Promise(r => setTimeout(r, 0));
+    releaseFirst();
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    const dupFlags = [!!r1.isDuplicate, !!r2.isDuplicate].sort();
+    expect(dupFlags).toEqual([false, true]);
+    expect(r1.id).toBe(r2.id);
+
+    const allDocs = await listDocuments();
+    expect(allDocs.filter(d => d.url === 'https://race-dup.test/same').length).toBe(1);
+    expect((await getAllChunks()).length).toBe(1);
+  });
+
+  it('linkDocumentToProject does not write dangling references when project or doc is missing (XC-03-XC-03-8)', async () => {
+    const p1 = await createProject('Existing Project');
+    const { id: d1 } = await saveDocument(makeDoc('https://dangling.test/1'), [makeChunk('body')]);
+
+    // Missing project must not set doc.projectId.
+    await linkDocumentToProject('nonexistent-project', d1);
+    expect((await getDocument(d1))?.projectId).toBeUndefined();
+
+    // Missing doc must not append to project.documentIds.
+    await linkDocumentToProject(p1, 'nonexistent-doc');
+    expect((await getProject(p1))?.documentIds).toEqual([]);
+  });
+
+  it('updateDocumentContent finalizes chunk anchors, resets syncedToDrive while keeping driveFileId, and clears pendingEmbed (FILE-14-FILE-14-04)', async () => {
+    const { id } = await saveDocument(
+      makeDoc('https://yt.test/watch?v=1', 'Raw Video'),
+      [makeChunk('raw transcript', 0)],
+      { deferEmbed: true }
+    );
+    await updateDocumentSync(id, true, 'drive-file-42');
+
+    const updatedChunks = await updateDocumentContent(
+      id,
+      '# Synthesized\n\nDetailed notes.',
+      [makeChunk('synthesized chunk', 0)]
+    );
+
+    const doc = await getDocument(id);
+    expect(doc?.syncedToDrive).toBe(false);
+    expect(doc?.driveFileId).toBe('drive-file-42');
+    expect(doc?.pendingEmbed).toBeUndefined();
+    expect(updatedChunks.length).toBe(1);
+    expect(updatedChunks[0].anchorId.startsWith(`${makeDocShortId(id)}.`)).toBe(true);
+  });
+
+  it('rejects empty-array embeddings and preserves pendingEmbed on partial batch failures (FILE-14-FILE-14-02)', async () => {
+    const { id } = await saveDocument(
+      makeDoc('https://empty-vec.test/1'),
+      [makeChunk('c1', 0), makeChunk('c2', 1)],
+      { deferEmbed: true }
+    );
+
+    // Offscreen returning empty vectors [] must be treated as failure, keeping pendingEmbed.
+    sendToOffscreenMock.mockResolvedValueOnce({ ok: true, embeddings: [[], []] });
+    await expect(embedChunksForDoc(id)).rejects.toThrow(/Embedding failed/i);
+    expect((await getDocument(id))?.pendingEmbed).toBe(true);
+
+    // Partial result (1 valid vector + 1 empty) must persist valid vec but NOT clear pendingEmbed.
+    sendToOffscreenMock.mockResolvedValueOnce({ ok: true, embeddings: [new Array(384).fill(0.5), []] });
+    await embedChunksForDoc(id);
+    expect((await getDocument(id))?.pendingEmbed).toBe(true);
+  });
+
+  it('streams sync stats, unsynced docs, chunk search, and bounded getChunksForDocs accurately', async () => {
+    vi.stubGlobal('chrome', {
+      storage: { local: { get: vi.fn(async () => ({ syncResearchSources: false })) } },
+    });
+    try {
+      const { id: d1 } = await saveDocument(makeDoc('https://s.test/1', 'Synced'), [makeChunk('alpha needle', 0), makeChunk('alpha two', 1)]);
+      const { id: d2 } = await saveDocument(makeDoc('https://s.test/2', 'Pending'), [makeChunk('beta three', 0), makeChunk('beta four', 1)]);
+      await updateDocumentSync(d1, true, 'df-1');
+
+      const stats = await getSyncStats();
+      expect(stats).toEqual({ synced: 1, pending: 1, total: 2 });
+
+      const unsynced = await getUnsyncedDocuments();
+      expect(unsynced.map(d => d.id)).toEqual([d2]);
+
+      const hits = await searchChunks('needle');
+      expect(hits.map(c => c.docId)).toEqual([d1]);
+
+      const bounded = await getChunksForDocs([d1, d2], 3);
+      expect(bounded.length).toBe(3);
+
+      const ids = await listDocumentIds();
+      expect(new Set(ids)).toEqual(new Set([d1, d2]));
+
+      const matched = await findDocumentIds((d) => d.title === 'Pending');
+      expect(matched).toEqual([d2]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

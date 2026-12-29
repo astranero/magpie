@@ -4,19 +4,28 @@ import type { Chunk, StoredDocument } from '../db';
 const mockDocs = new Map<string, StoredDocument[]>();
 const mockChunks = new Map<string, Chunk[]>();
 let listDocumentsHook: ((projectId?: string) => Promise<StoredDocument[]>) | null = null;
-let getChunksHook: ((ids: string[]) => Promise<Chunk[]>) | null = null;
+let getChunksHook: ((ids: string[], maxChunks?: number) => Promise<Chunk[]>) | null = null;
+
+const listDocumentsMock = vi.fn(async (projectId?: string) => {
+  if (listDocumentsHook) return listDocumentsHook(projectId);
+  if (!projectId) return Array.from(mockDocs.values()).flat();
+  return mockDocs.get(projectId) || [];
+});
+const listDocumentIdsMock = vi.fn(async () => {
+  if (listDocumentsHook) return (await listDocumentsHook(undefined)).map((d) => d.id);
+  return Array.from(mockDocs.values()).flat().map((d) => d.id);
+});
+const getChunksForDocsMock = vi.fn(async (ids: string[], maxChunks?: number) => {
+  if (getChunksHook) return getChunksHook(ids, maxChunks);
+  const all = ids.flatMap((id) => mockChunks.get(id) || []);
+  return maxChunks !== undefined ? all.slice(0, maxChunks) : all;
+});
 
 vi.mock('../db', () => ({
   isPrimaryCapture: (d: StoredDocument) => d.isResearchSource !== true,
-  listDocuments: vi.fn(async (projectId?: string) => {
-    if (listDocumentsHook) return listDocumentsHook(projectId);
-    if (!projectId) return Array.from(mockDocs.values()).flat();
-    return mockDocs.get(projectId) || [];
-  }),
-  getChunksForDocs: vi.fn(async (ids: string[]) => {
-    if (getChunksHook) return getChunksHook(ids);
-    return ids.flatMap((id) => mockChunks.get(id) || []);
-  }),
+  listDocuments: (...args: [string?]) => listDocumentsMock(...args),
+  listDocumentIds: () => listDocumentIdsMock(),
+  getChunksForDocs: (...args: [string[], number?]) => getChunksForDocsMock(...args),
 }));
 
 const sendToOffscreenMock = vi.fn(
@@ -33,6 +42,7 @@ import {
   ensureProjectIndexed,
   getSessionChunkCount,
   invalidateDocInVectorStore,
+  isConfidentMatch,
   MAX_SESSION_CHUNKS,
   resetAllSessionIndexes,
   resetLibraryIndex,
@@ -89,6 +99,9 @@ describe('vector-store regression tests', () => {
     mockChunks.clear();
     listDocumentsHook = null;
     getChunksHook = null;
+    listDocumentsMock.mockClear();
+    listDocumentIdsMock.mockClear();
+    getChunksForDocsMock.mockClear();
     sendToOffscreenMock.mockReset();
     sendToOffscreenMock.mockResolvedValue({ ok: false });
     resetAllSessionIndexes();
@@ -402,5 +415,72 @@ describe('vector-store regression tests', () => {
     expect(getSessionChunkCount(session)).toBe(1);
     const fresh = await searchSessionChunks(session, 'newalltoken', 5);
     expect(fresh.map(c => c.docId)).toEqual(['doc-new-all']);
+  });
+
+  it('FILE-01-005: rerankCandidateChunks clones selected chunks instead of mutating Orama documents in-place', async () => {
+    const session = 'proj-rerank-immutability';
+    await addChunksToVectorStore(session, [
+      makeChunk('doc-rerank', 0, 'quantum entanglement protocol benchmark alpha'),
+    ]);
+
+    // First search: reranker returns a low negative score (-2, > RERANK_MIN_SCORE -4 so chunk is kept).
+    sendToOffscreenMock.mockImplementation(async (msg: unknown) => {
+      const m = msg as { action?: string };
+      if (m.action === 'OFFSCREEN_RERANK') return { ok: true, scores: [-2] };
+      return { ok: false };
+    });
+    const firstHits = await searchSessionChunks(session, 'quantum entanglement', 5);
+    expect(firstHits).toHaveLength(1);
+    expect((firstHits[0] as Chunk & { rerankScore?: number }).rerankScore).toBe(-2);
+    expect(isConfidentMatch(firstHits as Array<{ rerankScore?: number }>)).toBe(false);
+
+    // Second search: reranker fails and falls back to returning candidates directly.
+    // Must NOT carry stale rerankScore = -2 from Orama's cached document object.
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      sendToOffscreenMock.mockImplementation(async (msg: unknown) => {
+        const m = msg as { action?: string };
+        if (m.action === 'OFFSCREEN_RERANK') throw new Error('reranker unavailable');
+        return { ok: false };
+      });
+      const fallbackHits = await searchSessionChunks(session, 'quantum entanglement', 5);
+      expect(fallbackHits).toHaveLength(1);
+      expect((fallbackHits[0] as Chunk & { rerankScore?: number }).rerankScore).toBeUndefined();
+      expect(isConfidentMatch(fallbackHits as Array<{ rerankScore?: number }>)).toBe(true);
+      expect(fallbackHits[0]).not.toBe(firstHits[0]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('XC-03-XC-03-9: bounds getChunksForDocs reads to remaining MAX_SESSION_CHUNKS budget and uses listDocumentIds for library indexing', async () => {
+    const session = 'proj-bounded-read';
+    // Pre-fill 2800 chunks so only 200 slots remain in the session budget
+    await addChunksToVectorStore(
+      session,
+      Array.from({ length: 2800 }, (_, i) => makeChunk(`pre-${Math.floor(i / 50)}`, i % 50, `prefill ${i}`))
+    );
+    expect(getSessionChunkCount(session)).toBe(2800);
+
+    const docNew = makeDoc('doc-budget-new', 'Budgeted Doc');
+    mockDocs.set(session, [docNew]);
+    mockChunks.set('doc-budget-new', Array.from({ length: 600 }, (_, i) => makeChunk('doc-budget-new', i, `budgeted ${i}`)));
+
+    await ensureProjectIndexed(session);
+    expect(getChunksForDocsMock).toHaveBeenCalledWith(['doc-budget-new'], 200);
+    expect(getSessionChunkCount(session)).toBe(MAX_SESSION_CHUNKS);
+
+    // Library indexing must call listDocumentIds() instead of whole-store listDocuments() and bound chunk reads
+    listDocumentsMock.mockClear();
+    listDocumentIdsMock.mockClear();
+    getChunksForDocsMock.mockClear();
+    mockDocs.set('other', [makeDoc('lib-doc-1', 'Lib Doc 1')]);
+    mockChunks.set('lib-doc-1', [makeChunk('lib-doc-1', 0, 'library bounded search token')]);
+
+    const hits = await searchLibrary('library bounded search token', 5);
+    expect(hits.some(h => h.docId === 'lib-doc-1')).toBe(true);
+    expect(listDocumentIdsMock).toHaveBeenCalledTimes(1);
+    expect(listDocumentsMock.mock.calls.some(([pid]) => pid === undefined)).toBe(false);
+    expect(getChunksForDocsMock).toHaveBeenCalledWith(expect.any(Array), MAX_SESSION_CHUNKS);
   });
 });

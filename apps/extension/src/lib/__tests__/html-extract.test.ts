@@ -65,4 +65,24 @@ describe('html-extract', () => {
     expect(t1.length).toBeGreaterThan(2);
     expect(isGenericTitle(t1)).toBe(false);
   });
+
+  it('does not treat legitimate titles starting with ChatGPT, Claude, or Perplexity as generic', () => {
+    expect(isGenericTitle('ChatGPT - New Chat')).toBe(true);
+    expect(isGenericTitle('Claude')).toBe(true);
+    expect(isGenericTitle('Claude AI')).toBe(true);
+    expect(isGenericTitle('Claude - Assistant')).toBe(true);
+    expect(isGenericTitle('Perplexity')).toBe(true);
+    expect(isGenericTitle('Perplexity AI')).toBe(true);
+
+    expect(isGenericTitle('Claude Shannon and Information Theory')).toBe(false);
+    expect(isGenericTitle('Perplexity in Language Models')).toBe(false);
+    expect(isGenericTitle('ChatGPT vs Local Models: Latency Benchmarks')).toBe(false);
+
+    expect(resolveExtractedTitle('Claude Shannon and Information Theory', '', 'https://example.com/shannon')).toBe(
+      'Claude Shannon and Information Theory',
+    );
+    expect(resolveExtractedTitle('Perplexity in Language Models', '', 'https://example.com/ppl')).toBe(
+      'Perplexity in Language Models',
+    );
+  });
 });

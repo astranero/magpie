@@ -92,25 +92,22 @@ interface ParagraphContext {
 
 function emitOversizedParagraph(ctx: ParagraphContext, text: string, charStart: number): void {
   const { docShortId, section, sectionPath, sIdx, pIdx, state } = ctx;
-  const subChunks = splitAtSentences(text, MAX_CHUNK_CHARS);
-  let searchFrom = 0;
+  const subSpans = splitAtSentences(text, MAX_CHUNK_CHARS);
+  const subTexts = subSpans.map(s => s.text);
 
-  for (let subIdx = 0; subIdx < subChunks.length; subIdx++) {
-    const rawSubText = subChunks[subIdx];
-    const rel = text.indexOf(rawSubText, searchFrom);
-    const subStart = rel >= 0 ? charStart + rel : charStart + searchFrom;
-    if (rel >= 0) searchFrom = rel + rawSubText.length;
+  for (let subIdx = 0; subIdx < subSpans.length; subIdx++) {
+    const span = subSpans[subIdx];
 
     state.lastChunkSectionIdx = sIdx;
     state.chunks.push({
       chunkIndex: state.globalChunkIndex++,
-      text: prependOverlapSentence(subChunks, subIdx),
+      text: prependOverlapSentence(subTexts, subIdx),
       heading: section.heading,
       sectionPath,
       paragraphIndex: pIdx,
       anchorId: `${docShortId}.s${sIdx}.p${pIdx}.${subIdx}`,
-      charStart: subStart,
-      charEnd: subStart + rawSubText.length,
+      charStart: charStart + span.start,
+      charEnd: charStart + span.end,
     });
   }
 }
@@ -187,6 +184,8 @@ interface SectionParseState {
   currentParagraph: string;
   currentParaStart: number;
   sectionStartChar: number;
+  fenceChar: '`' | '~' | null;
+  fenceLen: number;
 }
 
 function flushParagraph(state: SectionParseState): void {
@@ -229,6 +228,37 @@ function appendLineToParagraph(state: SectionParseState, line: string, charPos: 
 }
 
 /**
+ * Update fenced code block state (CommonMark ``` or ~~~ fences).
+ * Returns true when the current line is inside or delimits a fenced block
+ * so `#` comments inside code are never misinterpreted as Markdown headings.
+ */
+function updateFenceState(state: SectionParseState, line: string): boolean {
+  if (state.fenceChar === null) {
+    const bt = line.match(/^ {0,3}(`{3,})[^`]*$/);
+    if (bt) {
+      state.fenceChar = '`';
+      state.fenceLen = bt[1].length;
+      return true;
+    }
+    const tilde = line.match(/^ {0,3}(~{3,})/);
+    if (tilde) {
+      state.fenceChar = '~';
+      state.fenceLen = tilde[1].length;
+      return true;
+    }
+    return false;
+  }
+
+  const closeRe = state.fenceChar === '`' ? /^ {0,3}(`{3,})[ \t]*$/ : /^ {0,3}(~{3,})[ \t]*$/;
+  const closeMatch = line.match(closeRe);
+  if (closeMatch && closeMatch[1].length >= state.fenceLen) {
+    state.fenceChar = null;
+    state.fenceLen = 0;
+  }
+  return true;
+}
+
+/**
  * Parse markdown into sections based on heading hierarchy.
  * Each paragraph carries its REAL start offset in the input string.
  */
@@ -242,11 +272,14 @@ function parseSections(content: string): Section[] {
     currentParagraph: '',
     currentParaStart: 0,
     sectionStartChar: 0,
+    fenceChar: null,
+    fenceLen: 0,
   };
 
   let charPos = 0;
   for (const line of content.split('\n')) {
-    const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
+    const inFence = updateFenceState(state, line);
+    const headingMatch = inFence ? null : line.match(/^(#{1,6})\s+(.+)$/);
     if (headingMatch) {
       applyHeading(state, headingMatch[1].length, headingMatch[2].trim(), charPos);
     } else if (line.trim() === '') {
@@ -261,31 +294,59 @@ function parseSections(content: string): Section[] {
   return state.sections;
 }
 
+interface TextSpan {
+  text: string;
+  start: number;
+  end: number;
+}
+
+function trimSpan(text: string, rawStart: number, rawEnd: number): TextSpan | null {
+  let start = rawStart;
+  let end = rawEnd;
+  while (start < end && /\s/.test(text[start])) start++;
+  while (end > start && /\s/.test(text[end - 1])) end--;
+  if (start >= end) return null;
+  return { text: text.slice(start, end), start, end };
+}
+
 /**
- * Split a long text into chunks at sentence boundaries.
+ * Split a long text into spans at sentence boundaries while preserving exact
+ * offsets and original separators (e.g. `\n` or multi-space) on tail merges.
  */
-function splitAtSentences(text: string, maxChars: number): string[] {
+function splitAtSentences(text: string, maxChars: number): TextSpan[] {
   const sentences = text.match(SENTENCE_RE) || [text];
-  const result: string[] = [];
-  let current = '';
+  const ranges: TextSpan[] = [];
+  let pos = 0;
+  let curStart = 0;
+  let curEnd = 0;
 
   for (const sentence of sentences) {
-    if (current.length + sentence.length > maxChars && current.length > 0) {
-      if (current.trim()) result.push(current.trim());
-      current = sentence;
-    } else {
-      current += sentence;
+    const sStart = pos;
+    const sEnd = pos + sentence.length;
+    pos = sEnd;
+
+    if (curEnd > curStart && (sEnd - curStart) > maxChars) {
+      const span = trimSpan(text, curStart, curEnd);
+      if (span) ranges.push(span);
+      curStart = sStart;
     }
+    curEnd = sEnd;
   }
 
-  if (current.trim()) result.push(current.trim());
+  const last = trimSpan(text, curStart, curEnd);
+  if (last) ranges.push(last);
 
-  if (result.length > 1 && result[result.length - 1].length < MIN_CHUNK_CHARS * 2) {
-    const tail = result.pop()!;
-    result[result.length - 1] += ' ' + tail;
+  if (ranges.length > 1 && ranges[ranges.length - 1].text.length < MIN_CHUNK_CHARS * 2) {
+    const tail = ranges.pop()!;
+    const prev = ranges[ranges.length - 1];
+    ranges[ranges.length - 1] = {
+      text: text.slice(prev.start, tail.end),
+      start: prev.start,
+      end: tail.end,
+    };
   }
 
-  return result.length > 0 ? result : [text];
+  return ranges.length > 0 ? ranges : [{ text, start: 0, end: text.length }];
 }
 
 /**

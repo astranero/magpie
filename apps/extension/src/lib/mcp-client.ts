@@ -47,10 +47,12 @@ export interface McpTool {
 const PROTOCOL_VERSION = '2025-03-26';
 const RPC_TIMEOUT_MS = 30000;
 
+const RPC_BODY_CT_RE = /(?:application\/(?:[\w.+-]+\+)?json|text\/event-stream)/i;
+
 /** Parse a Streamable HTTP response body: plain JSON or SSE-framed JSON. */
-async function parseRpcResponse(res: Response): Promise<any> {
-  const ct = res.headers.get('content-type') || '';
-  if (ct.includes('text/event-stream')) {
+export async function parseRpcResponse(res: Response): Promise<any> {
+  const ct = res.headers?.get?.('content-type') || '';
+  if (ct.toLowerCase().includes('text/event-stream')) {
     const text = await res.text();
     // Last data: frame carrying a JSON-RPC response wins
     let result: any = null;
@@ -66,10 +68,36 @@ async function parseRpcResponse(res: Response): Promise<any> {
   return res.json();
 }
 
+export async function readRpcErrorBody(response: Response): Promise<{ code?: unknown; message?: unknown } | null> {
+  const ct = response.headers?.get?.('content-type') || '';
+  if (!RPC_BODY_CT_RE.test(ct)) return null;
+  try {
+    const msg = await parseRpcResponse(response);
+    if (msg && msg.error && typeof msg.error === 'object') return msg.error;
+  } catch { /* fall through to HTTP status error */ }
+  return null;
+}
+
+function createRpcError(serverName: string, rpcErr: { code?: unknown; message?: unknown }): Error {
+  const code = typeof rpcErr.code === 'number' ? rpcErr.code : undefined;
+  const codePart = code !== undefined ? ` [${code}]` : '';
+  const err = new Error(`MCP server ${serverName}:${codePart} ${String(rpcErr.message || 'RPC error')}`);
+  if (code !== undefined) (err as Error & { code?: number }).code = code;
+  return err;
+}
+
+async function ensureOkOrThrowRpcError(response: Response, serverName: string): Promise<void> {
+  if (response.ok) return;
+  const rpcErr = await readRpcErrorBody(response);
+  if (rpcErr) throw createRpcError(serverName, rpcErr);
+  assertFetchOk(response, 'MCP server ' + serverName + ': HTTP');
+}
+
 export class McpConnection {
   private nextId = 1;
   private sessionId: string | null = null;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(private config: McpServerConfig) {}
 
@@ -107,14 +135,14 @@ export class McpConnection {
       if (response.url && !isAllowedMcpUrl(response.url)) {
         throw new Error(`MCP server ${this.config.name}: redirected to blocked URL (${response.url})`);
       }
-      assertFetchOk(response, 'MCP server ' + this.config.name + ': HTTP');
+      await ensureOkOrThrowRpcError(response, this.config.name);
 
-      const sid = response.headers.get('Mcp-Session-Id');
+      const sid = response.headers?.get?.('Mcp-Session-Id');
       if (sid) this.sessionId = sid;
 
       const msg = await parseRpcResponse(response);
       if (!msg) throw new Error('MCP server ' + this.config.name + ': empty response');
-      if (msg.error) throw new Error('MCP server ' + this.config.name + ': ' + String(msg.error.message || 'RPC error'));
+      if (msg.error) throw createRpcError(this.config.name, msg.error);
       return msg.result;
     } finally {
       clearTimeout(timer);
@@ -140,13 +168,21 @@ export class McpConnection {
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
-    await this.rpc('initialize', {
-      protocolVersion: PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: 'ai-research-assistant', version: '1.0.0' }
-    });
-    await this.notify('notifications/initialized');
-    this.initialized = true;
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        await this.rpc('initialize', {
+          protocolVersion: PROTOCOL_VERSION,
+          capabilities: {},
+          clientInfo: { name: 'ai-research-assistant', version: '1.0.0' }
+        });
+        await this.notify('notifications/initialized');
+        this.initialized = true;
+      })().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    return this.initPromise;
   }
 
   async listTools(): Promise<McpTool[]> {

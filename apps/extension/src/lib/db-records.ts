@@ -17,7 +17,7 @@ import {
   updateTimestampedField,
   listByIndexSorted,
   deleteAllByIndexKey,
-  listAllDocuments,
+  forEachStoreRecord,
   type Chat,
   type ChatMessage,
   type DocImage,
@@ -117,23 +117,33 @@ export function isSyncEligible(doc: Pick<StoredDocument, 'content'>, syncAll: bo
 }
 
 export async function getUnsyncedDocuments(): Promise<StoredDocument[]> {
-  const docs = await listAllDocuments();
   const s = await chrome.storage.local.get(['syncResearchSources']);
   const syncAll = !!s.syncResearchSources;
-  return docs.filter(d => !d.syncedToDrive && isSyncEligible(d, syncAll));
+  const db = await openDB();
+  const transaction = tx(db, 'documents', 'readonly');
+  const unsynced: StoredDocument[] = [];
+  await forEachStoreRecord<StoredDocument>(transaction.objectStore('documents'), (doc) => {
+    if (!doc.syncedToDrive && isSyncEligible(doc, syncAll)) {
+      unsynced.push(doc);
+    }
+  });
+  return unsynced.sort((a, b) => b.capturedAt.localeCompare(a.capturedAt));
 }
 
 export async function getSyncStats(): Promise<SyncStats> {
-  const docs = await listAllDocuments();
   const s = await chrome.storage.local.get(['syncResearchSources']);
   const syncAll = !!s.syncResearchSources;
+  const db = await openDB();
+  const transaction = tx(db, 'documents', 'readonly');
   let synced = 0;
   let pending = 0;
-  for (const d of docs) {
-    if (d.syncedToDrive) { synced++; continue; }
-    if (isSyncEligible(d, syncAll)) pending++;
-  }
-  return { synced, pending, total: docs.length };
+  let total = 0;
+  await forEachStoreRecord<StoredDocument>(transaction.objectStore('documents'), (doc) => {
+    total++;
+    if (doc.syncedToDrive) { synced++; return; }
+    if (isSyncEligible(doc, syncAll)) pending++;
+  });
+  return { synced, pending, total };
 }
 
 export async function getKnownDriveFileIds(): Promise<Set<string>> {
@@ -239,14 +249,25 @@ export function getChunksForDoc(docId: string): Promise<Chunk[]> {
   return listByIndexSorted<Chunk>('chunks', 'docId', docId, (a, b) => a.chunkIndex - b.chunkIndex);
 }
 
-export async function getChunksForDocs(docIds: string[]): Promise<Chunk[]> {
-  if (docIds.length === 0) return [];
+export async function getChunksForDocs(docIds: string[], maxChunks?: number): Promise<Chunk[]> {
+  if (docIds.length === 0 || (maxChunks !== undefined && maxChunks <= 0)) return [];
   const db = await openDB();
   const transaction = tx(db, 'chunks');
   const index = transaction.objectStore('chunks').index('docId');
-  const perDoc = await Promise.all(docIds.map(id => reqToPromise<Chunk[]>(index.getAll(id))));
+  if (maxChunks === undefined) {
+    const perDoc = await Promise.all(docIds.map(id => reqToPromise<Chunk[]>(index.getAll(id))));
+    const all: Chunk[] = [];
+    for (const chunks of perDoc) all.push(...chunks);
+    return all;
+  }
   const all: Chunk[] = [];
-  for (const chunks of perDoc) all.push(...chunks);
+  for (const id of docIds) {
+    if (all.length >= maxChunks) break;
+    await forEachStoreRecord<Chunk>(index, (chunk) => {
+      all.push(chunk);
+      return all.length < maxChunks;
+    }, id);
+  }
   return all;
 }
 
@@ -261,24 +282,26 @@ export function getChunkByAnchor(anchorId: string): Promise<Chunk | undefined> {
 }
 
 export async function searchChunks(query: string): Promise<Chunk[]> {
-  const allChunks = await getAllChunks();
   const lowerQuery = query.toLowerCase();
   const terms = lowerQuery.split(/\s+/).filter(t => t.length > 2);
+  const db = await openDB();
+  const transaction = tx(db, 'chunks', 'readonly');
+  const scored: Array<{ chunk: Chunk; score: number }> = [];
 
-  return allChunks
-    .map(chunk => {
-      const lowerText = chunk.text.toLowerCase();
-      const lowerHeading = chunk.heading.toLowerCase();
-      let score = 0;
-      if (lowerText.includes(lowerQuery)) score += 10;
-      if (lowerHeading.includes(lowerQuery)) score += 15;
-      for (const term of terms) {
-        if (lowerText.includes(term)) score += 2;
-        if (lowerHeading.includes(term)) score += 3;
-      }
-      return { chunk, score };
-    })
-    .filter(r => r.score > 0)
+  await forEachStoreRecord<Chunk>(transaction.objectStore('chunks'), (chunk) => {
+    const lowerText = chunk.text.toLowerCase();
+    const lowerHeading = chunk.heading.toLowerCase();
+    let score = 0;
+    if (lowerText.includes(lowerQuery)) score += 10;
+    if (lowerHeading.includes(lowerQuery)) score += 15;
+    for (const term of terms) {
+      if (lowerText.includes(term)) score += 2;
+      if (lowerHeading.includes(term)) score += 3;
+    }
+    if (score > 0) scored.push({ chunk, score });
+  });
+
+  return scored
     .sort((a, b) => b.score - a.score)
     .map(r => r.chunk);
 }

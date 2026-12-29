@@ -47,7 +47,10 @@ function buildLines(bucket: TextBlock[]): Line[] {
 }
 
 function computeMedianFontSize(items: TextBlock[]): number {
-  const fontSizes = items.map(it => it.fontSize).sort((a, b) => a - b);
+  const fontSizes = items
+    .map(it => it.fontSize)
+    .filter(s => Number.isFinite(s) && s > 0)
+    .sort((a, b) => a - b);
   return fontSizes.length > 0 ? fontSizes[Math.floor(fontSizes.length / 2)] : 10;
 }
 
@@ -74,7 +77,7 @@ function extractOrderedLines(items: TextBlock[], pageWidth: number): Line[] {
 
 function formatLineHeading(line: Line, medianFontSize: number): { text: string; isHeader: boolean } {
   const text = line.text;
-  if (text.length >= 120) return { text, isHeader: false };
+  if (medianFontSize <= 0 || text.length >= 120) return { text, isHeader: false };
   if (line.fontSize >= medianFontSize * 1.5) return { text: `# ${text}`, isHeader: true };
   if (line.fontSize >= medianFontSize * 1.25) return { text: `## ${text}`, isHeader: true };
   if (line.fontSize >= medianFontSize * 1.12) return { text: `### ${text}`, isHeader: true };

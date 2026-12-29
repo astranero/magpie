@@ -220,4 +220,48 @@ describe('pdf-parser offscreen lifecycle concurrency', () => {
     expect(createDocument).toHaveBeenCalledTimes(2);
     expect(docAlive).toBe(true);
   });
+
+  it('XC-04-XC-04-06: closeOffscreenDocument clears offscreenReady and gates concurrent ensureOffscreen until closed', async () => {
+    let docAlive = false;
+    const events: string[] = [];
+    const closeGate = deferred<void>();
+
+    const hasDocument = vi.fn(async () => docAlive);
+    const createDocument = vi.fn(async () => {
+      events.push('create');
+      docAlive = true;
+    });
+    const closeDocument = vi.fn(async () => {
+      events.push('close:start');
+      await closeGate.promise;
+      docAlive = false;
+      events.push('close:done');
+    });
+
+    (globalThis as any).chrome = {
+      offscreen: { hasDocument, createDocument, closeDocument },
+    };
+
+    const { ensureOffscreen, closeOffscreenDocument } = await import('../pdf-parser');
+
+    await ensureOffscreen();
+    expect(events).toEqual(['create']);
+
+    const closeP = closeOffscreenDocument();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).toEqual(['create', 'close:start']);
+
+    // ensureOffscreen starting during idle close must wait for close to finish, then create a fresh doc
+    const ensureP = ensureOffscreen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).toEqual(['create', 'close:start']);
+
+    closeGate.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.all([closeP, ensureP]);
+
+    expect(events).toEqual(['create', 'close:start', 'close:done', 'create']);
+    expect(createDocument).toHaveBeenCalledTimes(2);
+    expect(docAlive).toBe(true);
+  });
 });

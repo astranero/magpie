@@ -38,7 +38,7 @@ export function isAllowedFetchUrl(raw: string): boolean {
     const loopback = h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1' || h.endsWith('.localhost');
     if (!loopback) return false;
   }
-  if (ASSET_RE.test(u.pathname + u.search)) return false;
+  if (ASSET_RE.test(u.pathname)) return false;
   const hostPath = (u.hostname + u.pathname).toLowerCase();
   if (TRACKING_HOSTS.some(t => hostPath.includes(t))) return false;
   return true;
@@ -160,6 +160,9 @@ export async function fetchJson(
 ): Promise<FetchJsonResult> {
   if (!isAllowedFetchUrl(url)) {
     return { ok: false, status: 0, error: 'URL blocked by fetch policy (https, or http to loopback only; no assets/trackers)' };
+  }
+  if (opts.signal?.aborted) {
+    return { ok: false, status: 0, error: 'timed out or aborted' };
   }
   const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
   const doFetch = opts.doFetch ?? fetch;

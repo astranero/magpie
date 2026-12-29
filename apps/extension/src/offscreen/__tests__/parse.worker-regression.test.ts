@@ -103,4 +103,59 @@ describe('parse.worker regression tests (FILE-76-1 & XC-09-01)', () => {
     expect(res.markdown).toContain('## Description');
     expect(res.markdown).toContain('complete dealership service history');
   });
+
+  it('XC-09-03: resolves relative links and images via documentURI/baseURI in linkedom', () => {
+    const html = `
+      <!doctype html>
+      <html>
+        <head><title>Relative Links Article</title></head>
+        <body>
+          <article>
+            <h1>Relative Links Article</h1>
+            <p>Read the <a href="/docs/architecture">architecture guide</a> and check the <a href="appendix.html">local appendix</a> for complete details on how extraction resolves URLs cleanly.</p>
+            <p>Here is an inline diagram showing the pipeline stages: <img src="../assets/diagram.png" alt="Pipeline diagram" />.</p>
+          </article>
+        </body>
+      </html>
+    `;
+
+    const res = extract(html, 'https://example.com/blog/2026/post.html');
+    expect(res.markdown).toContain('https://example.com/docs/architecture');
+    expect(res.markdown).toContain('https://example.com/blog/2026/appendix.html');
+    expect(res.markdown).toContain('https://example.com/blog/assets/diagram.png');
+  });
+
+  it('XC-09-03: extracts content, title, JSON-LD, and relative URLs when <body> tag is omitted', () => {
+    const fragment = `
+      <article>
+        <h1>Fragment Guide</h1>
+        <p>This HTML fragment omits the body wrapper completely, yet still contains important technical documentation and a <a href="/guide/start">getting started link</a> for readers.</p>
+      </article>
+    `;
+    const fragRes = extract(fragment, 'https://docs.example.org/intro');
+    expect(fragRes.markdown).toContain('Fragment Guide');
+    expect(fragRes.markdown).toContain('important technical documentation');
+    expect(fragRes.markdown).toContain('https://docs.example.org/guide/start');
+    expect(fragRes.wordCount).toBeGreaterThan(15);
+
+    const headWithoutBody = `
+      <html>
+        <head>
+          <title>Head Without Body Page</title>
+          <script type="application/ld+json">{"@type":"Product","brand":"Acme","price":"499","priceCurrency":"USD"}</script>
+        </head>
+        <main>
+          <article>
+            <h1>Head Without Body Page</h1>
+            <p>Many malformed pages close head and emit markup directly inside html without a body tag. See <a href="specs.html">full specs</a> for additional measurements and hardware verification details.</p>
+          </article>
+        </main>
+      </html>
+    `;
+    const noBodyRes = extract(headWithoutBody, 'https://shop.example.org/items/widget');
+    expect(noBodyRes.title).toBe('Head Without Body Page');
+    expect(noBodyRes.markdown).toContain('malformed pages close head');
+    expect(noBodyRes.markdown).toContain('https://shop.example.org/items/specs.html');
+    expect(noBodyRes.markdown).toContain('499');
+  });
 });

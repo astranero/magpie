@@ -82,12 +82,42 @@ function unwrap(el: any, maxDepth = 4): any {
   return node;
 }
 
+const INLINE_LEAF_TAGS = new Set([
+  'SPAN', 'STRONG', 'B', 'EM', 'I', 'U', 'S', 'SMALL', 'SUB', 'SUP',
+  'A', 'ABBR', 'TIME', 'CODE', 'MARK', 'BR', 'WBR', 'IMG', 'SVG', 'FONT', 'LABEL',
+]);
+
 /** True when the element has no element children carrying text — a leaf cell. */
 function isLeafCell(el: any): boolean {
   const cs = kids(el);
   if (cs.length === 0) return true;
-  // A label wrapped in <strong>/<span> is still a leaf for our purposes.
-  return cs.every(c => kids(c).length === 0 && txt(c).length <= MAX_VALUE);
+  if (cs.length === 1) return kids(cs[0]).length === 0 && txt(cs[0]).length <= MAX_VALUE;
+  // Multiple children are still a leaf cell only when they are flat inline tags
+  // (e.g. <span>12 500</span> <span>km</span>), never nested block/table rows.
+  return cs.every(
+    c => INLINE_LEAF_TAGS.has((c.tagName || '').toUpperCase())
+      && kids(c).length === 0
+      && txt(c).length <= MAX_VALUE
+  );
+}
+
+function collectDlPairs(nodes: any[], out: SpecRow[], depth = 0): void {
+  let pendingLabel = '';
+  for (const child of nodes) {
+    const tag = (child.tagName || '').toUpperCase();
+    if (tag === 'DIV' && depth < 3) {
+      collectDlPairs(kids(child), out, depth + 1);
+      pendingLabel = '';
+    } else if (tag === 'DT') {
+      pendingLabel = txt(child);
+    } else if (tag === 'DD' && pendingLabel) {
+      const value = txt(child);
+      if (isCellish(pendingLabel, MAX_LABEL) && isCellish(value, MAX_VALUE) && pendingLabel !== value) {
+        out.push({ label: pendingLabel, value });
+      }
+      pendingLabel = '';
+    }
+  }
 }
 
 /** `<dl><dt>label</dt><dd>value</dd>` — the semantic version of a spec sheet. */
@@ -95,78 +125,80 @@ function fromDefinitionLists(doc: any): SpecRow[] {
   const out: SpecRow[] = [];
   for (const dl of Array.from(doc.querySelectorAll?.('dl') || []) as any[]) {
     if (inSkippedRegion(dl)) continue;
-    let pendingLabel = '';
-    for (const child of kids(dl)) {
-      const tag = (child.tagName || '').toUpperCase();
-      if (tag === 'DT') pendingLabel = txt(child);
-      else if (tag === 'DD' && pendingLabel) {
-        const value = txt(child);
-        if (isCellish(pendingLabel, MAX_LABEL) && value) out.push({ label: pendingLabel, value });
-        pendingLabel = '';
-      }
-    }
+    collectDlPairs(kids(dl), out);
   }
   return out;
+}
+
+function extractRowGrid(children: any[]): SpecRow[] | null {
+  const rows: SpecRow[] = [];
+  let twoCellRows = 0;
+  for (const rawRow of children) {
+    const row = unwrap(rawRow);
+    const cells = kids(row);
+    // 2 OR 3 cells: real markup splits a value across two elements often
+    // enough (value + unit, value + qualifier) that requiring exactly two
+    // misses whole tables. First cell is the label, the rest is the value.
+    if (cells.length < 2 || cells.length > 3) continue;
+    if (!cells.every(isLeafCell)) continue;
+    const label = txt(cells[0]);
+    const value = cells.slice(1).map(txt).filter(Boolean).join(' ');
+    if (isCellish(label, MAX_LABEL) && isCellish(value, MAX_VALUE) && label && value && label !== value) {
+      rows.push({ label, value });
+      twoCellRows++;
+    }
+  }
+  return twoCellRows >= 3 && twoCellRows >= children.length / 2 ? rows : null;
+}
+
+function extractFlatGrid(children: any[]): SpecRow[] | null {
+  if (children.length < 6 || children.length % 2 !== 0 || !children.every(isLeafCell)) {
+    return null;
+  }
+  const flat: SpecRow[] = [];
+  for (let i = 0; i < children.length; i += 2) {
+    const label = txt(children[i]);
+    const value = txt(children[i + 1]);
+    if (!isCellish(label, MAX_LABEL) || !isCellish(value, MAX_VALUE) || !label || !value) {
+      return null;
+    }
+    flat.push({ label, value });
+  }
+  return flat.length >= 3 ? flat : null;
+}
+
+function markBlockedChain(el: any, blocked: Set<any>): void {
+  for (let n = el; n; n = n.parentElement) blocked.add(n);
 }
 
 /**
  * Div grids, the case Readability actually loses. Two shapes cover almost all
  * of them:
- *   (a) a row element wrapping exactly two leaf cells, repeated;
+ *   (a) a row element wrapping 2–3 leaf cells, repeated;
  *   (b) a container of leaf cells in label, value, label, value order — the
  *       CSS-grid spec sheet, where nothing wraps a "row" at all.
  * Both need at least 3 pairs, which is what separates a spec table from two
- * stray sibling divs.
+ * stray sibling divs. Walked bottom-up so inner grids claim before outer
+ * layout wrappers, then reversed back to document order.
  */
 function fromDivGrids(doc: any): SpecRow[] {
-  const out: SpecRow[] = [];
-  const seenContainers = new Set<any>();
+  const groups: SpecRow[][] = [];
+  const blocked = new Set<any>();
+  const candidates = Array.from(doc.querySelectorAll?.('div, ul, section, table') || []) as any[];
 
-  for (const el of Array.from(doc.querySelectorAll?.('div, ul, section, table') || []) as any[]) {
-    if (seenContainers.has(el) || inSkippedRegion(el)) continue;
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const el = candidates[i];
+    if (blocked.has(el) || inSkippedRegion(el)) continue;
     const children = kids(el);
     if (children.length < 3) continue;
 
-    // (a) repeated two-cell rows
-    const rows: SpecRow[] = [];
-    let twoCellRows = 0;
-    for (const rawRow of children) {
-      const row = unwrap(rawRow);
-      const cells = kids(row);
-      // 2 OR 3 cells: real markup splits a value across two elements often
-      // enough (value + unit, value + qualifier) that requiring exactly two
-      // misses whole tables. First cell is the label, the rest is the value.
-      if (cells.length < 2 || cells.length > 3) continue;
-      const label = txt(cells[0]);
-      const value = cells.slice(1).map(txt).filter(Boolean).join(' ');
-      if (isCellish(label, MAX_LABEL) && isCellish(value, MAX_VALUE) && label && value && label !== value) {
-        rows.push({ label, value });
-        twoCellRows++;
-      }
-    }
-    if (twoCellRows >= 3 && twoCellRows >= children.length / 2) {
-      out.push(...rows);
-      seenContainers.add(el);
-      continue;
-    }
-
-    // (b) flat label,value,label,value sequence
-    if (children.length >= 6 && children.length % 2 === 0 && children.every(isLeafCell)) {
-      const flat: SpecRow[] = [];
-      let ok = true;
-      for (let i = 0; i < children.length; i += 2) {
-        const label = txt(children[i]);
-        const value = txt(children[i + 1]);
-        if (!isCellish(label, MAX_LABEL) || !isCellish(value, MAX_VALUE) || !label || !value) { ok = false; break; }
-        flat.push({ label, value });
-      }
-      if (ok && flat.length >= 3) {
-        out.push(...flat);
-        seenContainers.add(el);
-      }
+    const matched = extractRowGrid(children) ?? extractFlatGrid(children);
+    if (matched) {
+      groups.push(matched);
+      markBlockedChain(el, blocked);
     }
   }
-  return out;
+  return groups.reverse().flat();
 }
 
 /**
@@ -261,6 +293,7 @@ export function fromDomDescription(doc: any): string {
     let nodes: any[] = [];
     try { nodes = Array.from(doc?.querySelectorAll?.(sel) || []); } catch { continue; }
     for (const n of nodes) {
+      if (inSkippedRegion(n)) continue;
       const t = txt(n);
       // Require sentence-shaped prose so a class match that's really a label or
       // nav list doesn't win the "longest" contest.
@@ -298,6 +331,21 @@ export function rowsToMarkdown(rows: SpecRow[]): string {
   return `\n\n## Details\n\n| | |\n| --- | --- |\n${body}\n`;
 }
 
+/** Strip inline Markdown formatting so plain-text description probes match Turndown output. */
+function stripInlineMarkdown(md: string): string {
+  return md
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^[ \t]*(?:#{1,6}[ \t]+|>[ \t]?)/gm, '')
+    .replace(/(?<!\\)(\*\*|__|~~)/g, '')
+    .replace(/(?<!\\)[*`]/g, '')
+    .replace(/(?<!\\)(?:(?<!\w)_|_(?!\w))/g, '')
+    .replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 /**
  * Everything together: returns markdown to APPEND to the extracted content, or
  * '' when there was nothing Readability missed.
@@ -320,7 +368,7 @@ export function salvageSpecs(doc: any, jsonLd: string[] = [], opts: SalvageOptio
   const desc = [fromJsonLdDescription(jsonLd), fromDomDescription(doc)]
     .reduce((a, b) => (b.length > a.length ? b : a), '');
   if (desc.length > MAX_VALUE) {
-    const have = (opts.existingMarkdown || '').replace(/\s+/g, ' ').toLowerCase();
+    const have = stripInlineMarkdown(opts.existingMarkdown || '');
     const probe = desc.slice(0, 120).toLowerCase();
     if (!have.includes(probe)) out += `\n\n## Description\n\n${desc.slice(0, MAX_DESC)}\n`;
   }

@@ -55,4 +55,22 @@ describe('buildPageMarkdown', () => {
     const md = buildPageMarkdown(items, 600);
     expect(md).toMatch(/^#{1,3} Introduction/m);
   });
+
+  it('does not promote ordinary lines to H1 when most or all runs have zero fontSize', () => {
+    const rotated = Array.from({ length: 6 }, (_, i) =>
+      run(`rotated label ${i}`, 20, 700 - i * 12, { fontSize: 0, width: 80 }),
+    );
+    const body = Array.from({ length: 4 }, (_, i) =>
+      run(`ordinary body text line ${i}`, 100, 600 - i * 12, { fontSize: 10, width: 200 }),
+    );
+    const heading = run('Methods', 100, 620, { fontSize: 16, width: 80 });
+
+    const mixedMd = buildPageMarkdown([heading, ...rotated, ...body], 600);
+    expect(mixedMd).toContain('# Methods');
+    expect(mixedMd).not.toMatch(/^# ordinary body text line/m);
+    expect(mixedMd).not.toMatch(/^# rotated label/m);
+
+    const allZeroMd = buildPageMarkdown(rotated, 600);
+    expect(allZeroMd).not.toMatch(/^#/m);
+  });
 });

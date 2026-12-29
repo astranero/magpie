@@ -9,6 +9,7 @@ type MessageListener = (
 ) => boolean;
 
 const listeners: MessageListener[] = [];
+const mockSendMessage = vi.fn().mockResolvedValue(undefined);
 
 beforeAll(async () => {
   vi.stubGlobal('chrome', {
@@ -18,7 +19,7 @@ beforeAll(async () => {
           listeners.push(fn);
         },
       },
-      sendMessage: vi.fn().mockResolvedValue(undefined),
+      sendMessage: (...args: unknown[]) => mockSendMessage(...args),
     },
   });
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
@@ -205,5 +206,73 @@ describe('content.ts scrapeStandardPage & toast regressions', () => {
     });
     expect(toastRes).toEqual({ success: true });
     expect(document.documentElement.querySelector('#magpie-toast-container')).not.toBeNull();
+  });
+
+  it('FILE-35-03: ignores about:blank embed src on Chrome built-in PDF viewer and falls back to location.href', async () => {
+    const origContentType = Object.getOwnPropertyDescriptor(Document.prototype, 'contentType');
+    Object.defineProperty(document, 'contentType', {
+      value: 'application/pdf',
+      configurable: true,
+    });
+    try {
+      window.history.replaceState({}, '', '/papers/download?id=42');
+      document.body.innerHTML = '<embed type="application/pdf" src="about:blank">';
+
+      const res = await dispatchContentMessage({ action: 'SCRAPE_PAGE' });
+      expect(res.pdfUrl).toBe(window.location.href);
+      expect(res.pdfUrl).not.toBe('about:blank');
+
+      // Valid external PDF embed URL is still returned when present
+      document.body.innerHTML =
+        '<embed type="application/pdf" src="about:blank">' +
+        '<embed type="application/pdf" src="https://cdn.example.org/files/paper-42.pdf">';
+      const resExternal = await dispatchContentMessage({ action: 'SCRAPE_PAGE' });
+      expect(resExternal.pdfUrl).toBe('https://cdn.example.org/files/paper-42.pdf');
+    } finally {
+      if (origContentType) {
+        Object.defineProperty(document, 'contentType', origContentType);
+      } else {
+        Object.defineProperty(document, 'contentType', { value: 'text/html', configurable: true });
+      }
+    }
+  });
+
+  it('FILE-35-04: ignores hotkeys inside open Shadow DOM inputs and survives invalidated extension context', () => {
+    mockSendMessage.mockClear();
+    mockSendMessage.mockResolvedValue(undefined);
+
+    const host = document.createElement('div');
+    const shadow = host.attachShadow({ mode: 'open' });
+    const shadowInput = document.createElement('input');
+    shadow.appendChild(shadowInput);
+    document.body.appendChild(host);
+    shadowInput.focus();
+
+    const shadowEvt = new KeyboardEvent('keydown', {
+      code: 'KeyM',
+      altKey: true,
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    shadowInput.dispatchEvent(shadowEvt);
+    expect(shadowEvt.defaultPrevented).toBe(false);
+    expect(mockSendMessage).not.toHaveBeenCalled();
+
+    host.remove();
+
+    // Outside inputs: synchronous throw from invalidated chrome.runtime.sendMessage must not crash
+    mockSendMessage.mockImplementationOnce(() => {
+      throw new Error('Extension context invalidated.');
+    });
+    const globalEvt = new KeyboardEvent('keydown', {
+      code: 'KeyC',
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    expect(() => window.dispatchEvent(globalEvt)).not.toThrow();
+    expect(globalEvt.defaultPrevented).toBe(true);
+    expect(mockSendMessage).toHaveBeenCalledWith({ action: 'capture_current_page_via_hotkey' });
   });
 });

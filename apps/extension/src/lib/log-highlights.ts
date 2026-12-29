@@ -145,31 +145,85 @@ function collectContextWindow(lineCount: number, center: number, contextLines: n
   return block;
 }
 
+interface BlockState {
+  used: number;
+  overrides: Map<number, string>;
+}
+
+function addOversizedSlice(
+  lines: string[],
+  idx: number,
+  budget: number,
+  include: Set<number>,
+  state: BlockState
+): void {
+  const remaining = budget - state.used;
+  if (remaining <= 0 || include.has(idx)) return;
+  const clipped = remaining > 1 ? lines[idx].slice(0, remaining - 1) + '…' : lines[idx].slice(0, 1);
+  state.overrides.set(idx, clipped);
+  include.add(idx);
+  state.used = budget;
+}
+
+function tryAddLineOnly(
+  lines: string[],
+  idx: number,
+  budget: number,
+  include: Set<number>,
+  state: BlockState,
+  oversized: number[]
+): void {
+  const selfCost = include.has(idx) ? 0 : lines[idx].length + 1;
+  if (selfCost > 0 && state.used + selfCost <= budget) {
+    include.add(idx);
+    state.used += selfCost;
+  } else if (selfCost > budget) {
+    oversized.push(idx);
+  }
+}
+
 function addContextBlocks(
   lines: string[],
   indices: number[],
   contextLines: number,
   budget: number,
   include: Set<number>,
-  state: { used: number }
+  state: BlockState
 ): boolean {
+  let truncated = false;
+  const oversized: number[] = [];
+
   for (const i of indices) {
     const block = collectContextWindow(lines.length, i, contextLines);
     const cost = block.reduce((n, j) => (include.has(j) ? n : n + lines[j].length + 1), 0);
-    if (state.used + cost > budget) return true;
-    block.forEach(j => include.add(j));
-    state.used += cost;
+    if (state.used + cost <= budget) {
+      block.forEach(j => include.add(j));
+      state.used += cost;
+      continue;
+    }
+    truncated = true;
+    if (cost <= budget) break;
+    tryAddLineOnly(lines, i, budget, include, state, oversized);
   }
-  return false;
+
+  if (oversized.length > 0 && state.used < budget) {
+    addOversizedSlice(lines, oversized[0], budget, include, state);
+  }
+  return truncated;
 }
 
-function formatHighlightBlocks(lines: string[], include: Set<number>, truncated: boolean): string {
+function formatHighlightBlocks(
+  lines: string[],
+  include: Set<number>,
+  overrides: Map<number, string>,
+  truncated: boolean
+): string {
   const sorted = [...include].sort((a, b) => a - b);
   let out = '';
   let last = -2;
   for (const i of sorted) {
     if (last >= 0 && i > last + 1) out += '\n[…]\n';
-    out += lines[i] + '\n';
+    out += (overrides.get(i) ?? lines[i]) + '\n';
     last = i;
   }
   if (truncated) out += '\n[… more matches beyond the highlight budget]';
@@ -184,18 +238,18 @@ export function extractLogHighlights(text: string, contextLines = 2, budget = 4_
   const lines = (text || '').split('\n');
   const { errorIdx, warnIdx } = collectMatchIndices(lines);
 
+  if (errorIdx.length === 0 && warnIdx.length === 0) {
+    return { highlights: '', errorCount: 0, warningCount: 0, truncated: false };
+  }
+
   const include = new Set<number>();
-  const state = { used: 0 };
+  const state: BlockState = { used: 0, overrides: new Map() };
   const errTrunc = addContextBlocks(lines, errorIdx, contextLines, budget, include, state);
   const warnTrunc = addContextBlocks(lines, warnIdx, contextLines, budget, include, state);
   const truncated = errTrunc || warnTrunc;
 
-  if (include.size === 0) {
-    return { highlights: '', errorCount: 0, warningCount: 0, truncated: false };
-  }
-
   return {
-    highlights: formatHighlightBlocks(lines, include, truncated),
+    highlights: include.size > 0 ? formatHighlightBlocks(lines, include, state.overrides, truncated) : '',
     errorCount: errorIdx.length,
     warningCount: warnIdx.length,
     truncated,

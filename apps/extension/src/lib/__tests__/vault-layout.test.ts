@@ -66,4 +66,17 @@ describe('folderForDocument', () => {
     ];
     for (const c of cases) expect(PROJECT_FOLDERS).toContain(folderForDocument(c));
   });
+
+  it('FILE-56-06: ignores Object.prototype property names in frontmatterType', () => {
+    const protoKeys = ['constructor', 'toString', 'valueOf', 'hasOwnProperty', '__proto__'];
+    for (const key of protoKeys) {
+      const folder = folderForDocument({ frontmatterType: key });
+      expect(typeof folder).toBe('string');
+      expect(folder).toBe('research');
+      expect(PROJECT_FOLDERS).toContain(folder);
+
+      const captured = folderForDocument({ frontmatterType: key, url: 'https://example.com/p' });
+      expect(captured).toBe('captures');
+    }
+  });
 });

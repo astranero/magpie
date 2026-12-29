@@ -54,4 +54,36 @@ describe('extractLogHighlights', () => {
     expect(hl.highlights).toBe('');
     expect(hl.errorCount).toBe(0);
   });
+
+  it('captures subsequent errors and clipped oversized error instead of emitting warnings-only output', () => {
+    const hugeError = '##[error]Bundle failed: ' + 'x'.repeat(1_200);
+    const shortError = '##[error]Second failure: port already in use';
+    const warn = '##[warning]Minor deprecation notice';
+    const hl = extractLogHighlights([hugeError, shortError, warn].join('\n'), 0, 400);
+
+    expect(hl.errorCount).toBe(2);
+    expect(hl.warningCount).toBe(1);
+    expect(hl.truncated).toBe(true);
+    expect(hl.highlights).toContain('Second failure: port already in use');
+    expect(hl.highlights).toContain('Bundle failed:');
+    expect(hl.highlights).not.toContain('Minor deprecation notice');
+  });
+
+  it('preserves errorCount and emits a truncated slice when a single error exceeds budget', () => {
+    const hugeError = '##[error]Minified bundle error: ' + 'z'.repeat(1_000);
+    const hl = extractLogHighlights(hugeError, 1, 200);
+
+    expect(hl.errorCount).toBe(1);
+    expect(hl.warningCount).toBe(0);
+    expect(hl.truncated).toBe(true);
+    expect(hl.highlights).toContain('Minified bundle error:');
+  });
+
+  it('preserves counts and truncated flag even when budget cannot fit any characters', () => {
+    const hl = extractLogHighlights('##[error]fatal failure\n##[warning]warn', 0, 0);
+    expect(hl.highlights).toBe('');
+    expect(hl.errorCount).toBe(1);
+    expect(hl.warningCount).toBe(1);
+    expect(hl.truncated).toBe(true);
+  });
 });

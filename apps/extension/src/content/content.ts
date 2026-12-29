@@ -47,23 +47,45 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   return false;
 });
 
+function resolveSafePdfUrl(raw: string | null | undefined): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.startsWith('#')) return null;
+  const resolved = resolveAbsUrl(trimmed);
+  if (!resolved) return null;
+  try {
+    const parsed = new URL(resolved);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'blob:') {
+      return parsed.href;
+    }
+  } catch { /* invalid URL */ }
+  return null;
+}
+
 /** Best-effort absolute PDF URL for the current page (generic, no per-site map). */
 function findPdfUrl(): string | null {
   const meta = document.querySelector<HTMLMetaElement>('meta[name="citation_pdf_url"]');
-  if (meta?.content) return resolveAbsUrl(meta.content);
+  const metaUrl = resolveSafePdfUrl(meta?.content);
+  if (metaUrl) return metaUrl;
 
-  const embed = document.querySelector<HTMLEmbedElement>('embed[type="application/pdf"]');
-  if (embed?.getAttribute('src')) return resolveAbsUrl(embed.getAttribute('src'));
+  for (const embed of document.querySelectorAll<HTMLEmbedElement>('embed[type="application/pdf"]')) {
+    const embedUrl = resolveSafePdfUrl(embed.getAttribute('src'));
+    if (embedUrl) return embedUrl;
+  }
 
-  const obj = document.querySelector<HTMLObjectElement>('object[type="application/pdf"]');
-  if (obj?.getAttribute('data')) return resolveAbsUrl(obj.getAttribute('data'));
+  for (const obj of document.querySelectorAll<HTMLObjectElement>('object[type="application/pdf"]')) {
+    const objUrl = resolveSafePdfUrl(obj.getAttribute('data'));
+    if (objUrl) return objUrl;
+  }
 
-  const iframeSrc = Array.from(document.querySelectorAll<HTMLIFrameElement>('iframe[src]'))
-    .map(f => f.getAttribute('src') || '')
-    .find(s => /\.pdf(\?|$)|\/pdf\//i.test(s));
-  if (iframeSrc) return resolveAbsUrl(iframeSrc);
+  for (const frame of document.querySelectorAll<HTMLIFrameElement>('iframe[src]')) {
+    const src = frame.getAttribute('src') || '';
+    if (!/\.pdf(\?|$)|\/pdf\//i.test(src)) continue;
+    const iframeUrl = resolveSafePdfUrl(src);
+    if (iframeUrl) return iframeUrl;
+  }
 
   if (/\/epdf\//i.test(location.href)) return location.href.replace(/\/epdf\//i, '/pdf/');
+  if (document.contentType === 'application/pdf') return resolveSafePdfUrl(location.href);
   return null;
 }
 
@@ -200,35 +222,65 @@ async function scrapePage(): Promise<ScrapedPage> {
   return scrapeStandardPage(url, favicon, title);
 }
 
+function isEditableElement(el: Element | null | undefined): boolean {
+  if (!el) return false;
+  if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
+    return true;
+  }
+  if ((el as HTMLElement).isContentEditable) return true;
+  const ce = el.getAttribute('contenteditable');
+  return ce !== null && ce.toLowerCase() !== 'false';
+}
+
+function getDeepActiveElement(): Element | null {
+  let el: Element | null = document.activeElement;
+  while (el?.shadowRoot?.activeElement) {
+    el = el.shadowRoot.activeElement;
+  }
+  return el;
+}
+
+function isTypingTarget(e: KeyboardEvent): boolean {
+  const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+  for (const node of path) {
+    if (!(node instanceof Element)) continue;
+    if (node.getAttribute('contenteditable')?.toLowerCase() === 'false') break;
+    if (isEditableElement(node)) return true;
+  }
+  return isEditableElement(getDeepActiveElement());
+}
+
+function safeSendHotkeyMessage(action: string): void {
+  try {
+    const maybePromise = chrome.runtime?.sendMessage?.({ action });
+    if (maybePromise && typeof maybePromise.catch === 'function') {
+      maybePromise.catch(() => {});
+    }
+  } catch {
+    /* Extension context invalidated after reload/update */
+  }
+}
+
 // ─────────────────────────────────────────────
 // Keyboard Shortcuts Listener for Sidepanel & Capture
 // ─────────────────────────────────────────────
 window.addEventListener('keydown', (e) => {
   const code = e.code;
   if (code !== 'KeyM' && code !== 'KeyC') return;
-
-  const activeEl = document.activeElement;
-  const isTyping = activeEl && (
-    activeEl.tagName === 'INPUT' ||
-    activeEl.tagName === 'TEXTAREA' ||
-    activeEl.tagName === 'SELECT' ||
-    activeEl.hasAttribute('contenteditable') ||
-    (activeEl as HTMLElement).isContentEditable
-  );
-  if (isTyping) return;
+  if (isTypingTarget(e)) return;
 
   // Toggle Sidepanel: Alt + M (Option + M on Mac)
   if (code === 'KeyM' && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
     e.preventDefault();
     e.stopPropagation();
-    chrome.runtime.sendMessage({ action: 'toggle_sidepanel' }).catch(() => {});
+    safeSendHotkeyMessage('toggle_sidepanel');
   }
 
   // Instant Capture: Alt + C (Option + C on Mac)
   if (code === 'KeyC' && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
     e.preventDefault();
     e.stopPropagation();
-    chrome.runtime.sendMessage({ action: 'capture_current_page_via_hotkey' }).catch(() => {});
+    safeSendHotkeyMessage('capture_current_page_via_hotkey');
   }
 }, true);
 

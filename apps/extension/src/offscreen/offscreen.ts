@@ -106,27 +106,37 @@ spawnInferenceWorker();
 // thread's heap — which is the isolate that climbed to the V8 cap and OOM-crashed
 // the renderer. Recycled every N parses to reset its isolate (cheap — no model to
 // reload, unlike the inference worker). See parse.worker.ts.
-let parseWorker: Worker;
+let parseWorker: Worker | null = null;
 let parseReqSeq = 0;
 const parsePending = new Map<number, PendingEntry>();
 let parseCount = 0;
 const PARSE_RECYCLE_EVERY = 5;
 let parseRecyclePending = false;
+let parseRecycleFromTimeout = false;
 const parseRespawns: RespawnLimiter = { count: 0, windowStart: Date.now() };
 
 function flushDeferredParseRecycle(): void {
   if (!parseRecyclePending || parsePending.size > 0) return;
+  const fromTimeout = parseRecycleFromTimeout;
   parseRecyclePending = false;
-  try { parseWorker.terminate(); } catch { /* ignore */ }
+  parseRecycleFromTimeout = false;
+  try { parseWorker?.terminate(); } catch { /* ignore */ }
+  parseWorker = null;
+  if (fromTimeout && !canRespawn(parseRespawns)) {
+    crumb('offscreen', 'parse worker timeout respawn cap hit', { after: parseCount });
+    return;
+  }
   spawnParseWorker();
-  crumb('offscreen', 'parse worker recycled', { after: parseCount });
+  crumb('offscreen', 'parse worker recycled', { after: parseCount, fromTimeout });
 }
 
 function handleParseWorkerError(e: ErrorEvent): void {
   crumb('offscreen', 'parse worker crashed', e.message || 'unknown');
   rejectAllPending(parsePending, e.message || 'parse worker crashed');
   parseRecyclePending = false;
-  try { parseWorker.terminate(); } catch { /* already gone */ }
+  parseRecycleFromTimeout = false;
+  try { parseWorker?.terminate(); } catch { /* already gone */ }
+  parseWorker = null;
   if (canRespawn(parseRespawns)) spawnParseWorker();
 }
 
@@ -142,10 +152,17 @@ spawnParseWorker();
 
 const PARSE_CALL_TIMEOUT_MS = 30_000;
 function callParseWorker<T>(html: string, url: string): Promise<T> {
+  if (!parseWorker) {
+    if (canRespawn(parseRespawns)) spawnParseWorker();
+    else return Promise.reject(new Error('parse worker unavailable'));
+  }
+  const activeWorker = parseWorker!;
   const id = ++parseReqSeq;
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       if (parsePending.delete(id)) {
+        parseRecyclePending = true;
+        parseRecycleFromTimeout = true;
         reject(new Error('parse worker timed out'));
         flushDeferredParseRecycle();
       }
@@ -154,7 +171,13 @@ function callParseWorker<T>(html: string, url: string): Promise<T> {
       resolve: (v: any) => { clearTimeout(timer); resolve(v); },
       reject: (e: any) => { clearTimeout(timer); reject(e); },
     });
-    parseWorker.postMessage({ type: 'parse', id, html, url });
+    try {
+      activeWorker.postMessage({ type: 'parse', id, html, url });
+    } catch (err) {
+      parsePending.delete(id);
+      clearTimeout(timer);
+      reject(err);
+    }
   });
 }
 
@@ -224,14 +247,22 @@ const heapMB = (): number | undefined => {
   catch { return undefined; }
 };
 
-const generateEmbeddings = (texts: string[], kind?: 'query' | 'passage'): Promise<number[][]> => {
-  crumb('offscreen', 'embed start', { n: texts.length, chars: texts.reduce((a, t) => a + t.length, 0), heapMB: heapMB() });
-  return callWorker<{ embeddings: number[][] }>({ type: 'embed', texts, kind }).then(r => r.embeddings);
+const generateEmbeddings = async (texts: string[], kind?: 'query' | 'passage'): Promise<number[][]> => {
+  if (!Array.isArray(texts)) throw new Error('Invalid texts payload');
+  crumb('offscreen', 'embed start', {
+    n: texts.length,
+    chars: texts.reduce((a, t) => a + String(t ?? '').length, 0),
+    heapMB: heapMB(),
+  });
+  const r = await callWorker<{ embeddings: number[][] }>({ type: 'embed', texts, kind });
+  return r.embeddings;
 };
 
-const rerank = (query: string, passages: string[]): Promise<number[]> => {
+const rerank = async (query: string, passages: string[]): Promise<number[]> => {
+  if (typeof query !== 'string' || !Array.isArray(passages)) throw new Error('Invalid rerank payload');
   crumb('offscreen', 'rerank start', { n: passages.length });
-  return callWorker<{ scores: number[] }>({ type: 'rerank', query, passages }).then(r => r.scores);
+  const r = await callWorker<{ scores: number[] }>({ type: 'rerank', query, passages });
+  return r.scores;
 };
 
 interface NliResult {
@@ -240,9 +271,11 @@ interface NliResult {
   contradiction: number;
 }
 
-const classifyNli = (pairs: { premise: string; claim: string }[]): Promise<NliResult[]> => {
+const classifyNli = async (pairs: { premise: string; claim: string }[]): Promise<NliResult[]> => {
+  if (!Array.isArray(pairs)) throw new Error('Invalid NLI pairs payload');
   crumb('offscreen', 'nli start', { n: pairs.length });
-  return callWorker<{ results: NliResult[] }>({ type: 'nli', pairs }).then(r => r.results);
+  const r = await callWorker<{ results: NliResult[] }>({ type: 'nli', pairs });
+  return r.results;
 };
 
 function base64ToUint8Array(b64: string): Uint8Array {
@@ -269,14 +302,17 @@ async function parsePdf(base64: string, silent?: boolean): Promise<{ pages: stri
  */
 async function parsePdfOpfs(opfsName: string, silent?: boolean): Promise<{ pages: string[]; imagePages: { index: number; dataUrl: string }[]; images: EmbeddedImage[] }> {
   const root = await navigator.storage.getDirectory();
+  let buf: ArrayBuffer;
   try {
     const fh = await root.getFileHandle(opfsName);
     const file = await fh.getFile();
-    const buf = await file.arrayBuffer();
-    return await parsePdfData(new Uint8Array(buf), silent);
+    buf = await file.arrayBuffer();
   } finally {
+    // Delete the OPFS temp entry immediately once bytes are buffered (or on read error)
+    // so closing/recreating the offscreen doc mid-parse never orphans large PDFs.
     await root.removeEntry(opfsName).catch(() => {});
   }
+  return await parsePdfData(new Uint8Array(buf), silent);
 }
 
 /**
@@ -289,10 +325,17 @@ async function parsePdfOpfs(opfsName: string, silent?: boolean): Promise<{ pages
 // proceedings, a scanned book) buffers entirely in memory here and, with pdf.js
 // structures on top, can OOM the offscreen renderer. Cap it: skip oversize PDFs
 // (the run continues with its other sources) rather than risk the whole process.
+const PDF_HEAD_TIMEOUT_MS = 10_000;
+
 async function parsePdfUrl(url: string, silent?: boolean): Promise<{ pages: string[]; imagePages: { index: number; dataUrl: string }[]; images: EmbeddedImage[]; bytes: number }> {
+  if (typeof url !== 'string' || !url) throw new Error('Missing PDF URL');
   let sizeMb = 0;
   try {
-    const head = await fetch(url, { method: 'HEAD', redirect: 'follow' });
+    const head = await fetch(url, {
+      method: 'HEAD',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(PDF_HEAD_TIMEOUT_MS),
+    });
     const len = Number(head.headers.get('content-length') || 0);
     if (len > 0) sizeMb = len / (1024 * 1024);
   } catch { /* size probe optional */ }
@@ -365,26 +408,108 @@ async function parsePdfData(data: Uint8Array, silent?: boolean): Promise<{ pages
 // while a handler is in flight; parse progress also refreshes `lastActivity`.
 let lastActivity = Date.now();
 let inFlight = 0;
+let idleClosePending = false;
 const IDLE_CLOSE_MS = 60_000;
 setInterval(() => {
-  if (inFlight > 0) return; // busy — closing now would kill in-flight work
+  if (inFlight > 0 || idleClosePending) return; // busy — closing now would kill in-flight work
   if (Date.now() - lastActivity >= IDLE_CLOSE_MS) {
+    idleClosePending = true;
     try { crumb('offscreen', 'idle close — freeing renderer', {}); } catch { /* ignore */ }
-    try { chrome.runtime.sendMessage({ action: 'CLOSE_OFFSCREEN_DOCUMENT' }).catch(() => {}); } catch { /* ignore */ }
+    try {
+      Promise.resolve(chrome.runtime.sendMessage({ action: 'CLOSE_OFFSCREEN_DOCUMENT' }))
+        .then((res: any) => {
+          if (res?.closed === false) lastActivity = Date.now();
+        })
+        .catch(() => {})
+        .finally(() => { idleClosePending = false; });
+    } catch {
+      idleClosePending = false;
+    }
   }
 }, 30_000);
 
-const OFFSCREEN_WORK_ACTIONS = new Set([
-  'OFFSCREEN_PARSE_PDF',
-  'OFFSCREEN_PARSE_PDF_URL',
-  'OFFSCREEN_PARSE_PDF_OPFS',
-  'OFFSCREEN_PARSE_HTML',
-  'OFFSCREEN_GET_EMBEDDINGS',
-  'OFFSCREEN_RERANK',
-  'OFFSCREEN_NLI',
-  'SET_INFERENCE_DEVICE',
-  'OFFSCREEN_RECYCLE_WORKER',
-]);
+type WorkHandler = (request: Record<string, unknown>, sendResponse: (v?: any) => void) => void;
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function handleParseHtmlRequest(request: Record<string, unknown>, sendResponse: (v?: any) => void): void {
+  const rawHtml = request.html;
+  const url = request.url;
+  if (typeof rawHtml !== 'string' || typeof url !== 'string') {
+    throw new Error('Invalid HTML parse payload');
+  }
+  crumb('offscreen', 'parse html', { url: url.slice(0, 70) });
+  // Cheap string-only pre-processing stays on the main thread; the heap-heavy DOM
+  // build (DOMParser + Readability + Turndown) runs in the parse WORKER isolate so
+  // it can't grow this main isolate toward its V8-cap OOM. Fall back to an inline
+  // parse only if the worker errors/times out, so a hiccup never drops a source.
+  const html = prestripHtml(rawHtml);
+  callParseWorker<{ title: string; markdown: string; wordCount: number }>(html, url)
+    .then(res => { maybeRecycleParseWorker(); sendResponse({ ok: true, ...res }); })
+    .catch((err) => {
+      crumb('offscreen', 'parse worker failed → cheap extract', {
+        url: url.slice(0, 70),
+        err: String(err?.message || err).slice(0, 140),
+      });
+      sendResponse({ ok: true, ...cheapHtmlToText(html, url) });
+    });
+}
+
+function handleRecycleInferenceWorker(sendResponse: (v?: any) => void): void {
+  const beforeMB = heapMB();
+  rejectAllPending(workerPending, 'worker recycled for memory');
+  try { inferenceWorker.terminate(); } catch { /* already gone */ }
+  spawnInferenceWorker();
+  crumb('offscreen', 'worker recycled', { beforeMB });
+  sendResponse({ ok: true });
+}
+
+const OFFSCREEN_WORK_HANDLERS: Record<string, WorkHandler> = {
+  OFFSCREEN_PARSE_PDF: (request, sendResponse) => {
+    const base64 = typeof request.base64 === 'string' ? request.base64 : '';
+    crumb('offscreen', 'pdf parse (base64) start', { base64Mb: Math.round(base64.length / 1.33 / 1024 / 1024) });
+    parsePdf(request.base64 as string, !!request.silent)
+      .then(result => sendResponse({ ok: true, ...result }))
+      .catch(err => sendResponse({ ok: false, error: errMessage(err) }));
+  },
+  OFFSCREEN_PARSE_PDF_URL: (request, sendResponse) => {
+    parsePdfUrl(request.url as string, !!request.silent)
+      .then(result => sendResponse({ ok: true, ...result }))
+      .catch(err => sendResponse({ ok: false, error: errMessage(err) }));
+  },
+  OFFSCREEN_PARSE_PDF_OPFS: (request, sendResponse) => {
+    if (typeof request.opfsName !== 'string' || !request.opfsName) {
+      throw new Error('Invalid OPFS PDF payload');
+    }
+    parsePdfOpfs(request.opfsName, !!request.silent)
+      .then(result => sendResponse({ ok: true, ...result }))
+      .catch(err => sendResponse({ ok: false, error: errMessage(err) }));
+  },
+  OFFSCREEN_PARSE_HTML: handleParseHtmlRequest,
+  OFFSCREEN_GET_EMBEDDINGS: (request, sendResponse) => {
+    generateEmbeddings(request.texts as string[], request.kind as 'query' | 'passage' | undefined)
+      .then(embeddings => sendResponse({ ok: true, embeddings }))
+      .catch(err => sendResponse({ ok: false, error: errMessage(err) }));
+  },
+  OFFSCREEN_RERANK: (request, sendResponse) => {
+    rerank(request.query as string, request.passages as string[])
+      .then(scores => sendResponse({ ok: true, scores }))
+      .catch(err => sendResponse({ ok: false, error: errMessage(err) }));
+  },
+  OFFSCREEN_NLI: (request, sendResponse) => {
+    classifyNli(request.pairs as { premise: string; claim: string }[])
+      .then(results => sendResponse({ ok: true, results }))
+      .catch(err => sendResponse({ ok: false, error: errMessage(err) }));
+  },
+  SET_INFERENCE_DEVICE: (request, sendResponse) => {
+    workerDevice = request.device === 'webgpu' ? 'webgpu' : 'wasm';
+    inferenceWorker.postMessage({ type: 'set_device', device: workerDevice });
+    sendResponse({ ok: true });
+  },
+  OFFSCREEN_RECYCLE_WORKER: (_request, sendResponse) => handleRecycleInferenceWorker(sendResponse),
+};
 
 chrome.runtime.onMessage.addListener((request, sender, rawSendResponse) => {
   if (!isExtensionOriginSender(sender, chrome.runtime?.id || '')) {
@@ -401,9 +526,9 @@ chrome.runtime.onMessage.addListener((request, sender, rawSendResponse) => {
     rawSendResponse({ ok: true, heapMB: heapMB() });
     return true;
   }
-  if (!OFFSCREEN_WORK_ACTIONS.has(action)) {
-    return false;
-  }
+  const handler = OFFSCREEN_WORK_HANDLERS[action];
+  if (!handler) return false;
+
   lastActivity = Date.now();
   inFlight++;
   let responded = false;
@@ -411,100 +536,13 @@ chrome.runtime.onMessage.addListener((request, sender, rawSendResponse) => {
     if (!responded) { responded = true; inFlight--; }
     rawSendResponse(v);
   };
-  if (request?.action === 'OFFSCREEN_PARSE_PDF') {
-    crumb('offscreen', 'pdf parse (base64) start', { base64Mb: Math.round((request.base64 as string || '').length / 1.33 / 1024 / 1024) });
-    parsePdf(request.base64 as string, !!request.silent)
-      .then(result => sendResponse({ ok: true, ...result }))
-      .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+  try {
+    handler(request as Record<string, unknown>, sendResponse);
+    return true;
+  } catch (err) {
+    sendResponse({ ok: false, error: errMessage(err) });
     return true;
   }
-
-  if (request?.action === 'OFFSCREEN_PARSE_PDF_URL') {
-    parsePdfUrl(request.url as string, !!request.silent)
-      .then(result => sendResponse({ ok: true, ...result }))
-      .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-    return true;
-  }
-
-  if (request?.action === 'OFFSCREEN_PARSE_PDF_OPFS') {
-    parsePdfOpfs(request.opfsName as string, !!request.silent)
-      .then(result => sendResponse({ ok: true, ...result }))
-      .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-    return true;
-  }
-
-  if (request?.action === 'OFFSCREEN_PARSE_HTML') {
-    const { html: rawHtml, url } = request as { html: string; url: string };
-    // Diagnostic: which URLs actually reach the HTML parser. If a dl.acm.org/etc.
-    // Cloudflare page ever shows here, the scrapeUrl fast-path was bypassed — but on
-    // this build it shouldn't, and parsing is linkedom-in-worker + pre-stripped, so
-    // no <script>/<link> ever reaches a browser DOMParser (no CSP/preload spam).
-    crumb('offscreen', 'parse html', { url: url.slice(0, 70) });
-    // Cheap string-only pre-processing stays on the main thread; the heap-heavy DOM
-    // build (DOMParser + Readability + Turndown) runs in the parse WORKER isolate so
-    // it can't grow this main isolate toward its V8-cap OOM. Fall back to an inline
-    // parse only if the worker errors/times out, so a hiccup never drops a source.
-    const html = prestripHtml(rawHtml);
-    callParseWorker<{ title: string; markdown: string; wordCount: number }>(html, url)
-      .then(res => { maybeRecycleParseWorker(); sendResponse({ ok: true, ...res }); })
-      .catch((err) => {
-        // Capture WHY the worker failed — linkedom-in-worker is env-specific and
-        // works in Node, so the real error is the only way to fix it properly.
-        crumb('offscreen', 'parse worker failed → cheap extract', {
-          url: url.slice(0, 70),
-          err: String(err?.message || err).slice(0, 140),
-        });
-        sendResponse({ ok: true, ...cheapHtmlToText(html, url) });
-      });
-    return true;
-  }
-
-  if (request?.action === 'OFFSCREEN_GET_EMBEDDINGS') {
-    generateEmbeddings(request.texts as string[], request.kind as 'query' | 'passage' | undefined)
-      .then(embeddings => sendResponse({ ok: true, embeddings }))
-      .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-    return true;
-  }
-
-  if (request?.action === 'OFFSCREEN_RERANK') {
-    rerank(request.query as string, request.passages as string[])
-      .then(scores => sendResponse({ ok: true, scores }))
-      .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-    return true;
-  }
-
-  if (request?.action === 'OFFSCREEN_NLI') {
-    classifyNli(request.pairs as { premise: string; claim: string }[])
-      .then(results => sendResponse({ ok: true, results }))
-      .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-    return true;
-  }
-
-  // Service worker pushes device changes here (we can't watch chrome.storage).
-  if (request?.action === 'SET_INFERENCE_DEVICE') {
-    workerDevice = request.device === 'webgpu' ? 'webgpu' : 'wasm';
-    inferenceWorker.postMessage({ type: 'set_device', device: workerDevice });
-    sendResponse({ ok: true });
-    return true;
-  }
-
-  // Reclaim the inference worker's accumulated ONNX/WASM heap. The WASM heap only
-  // ever GROWS (~100 MB per embedded source, never shrinks), so over a long stage
-  // the renderer OOMs. closeDocument() from the SW doesn't reliably free it
-  // mid-run; terminate()-ing the worker and respawning a fresh one does. The SW
-  // sends this between sources when the worker is idle (no embed in flight).
-  if (request?.action === 'OFFSCREEN_RECYCLE_WORKER') {
-    const beforeMB = heapMB();
-    rejectAllPending(workerPending, 'worker recycled for memory');
-    try { inferenceWorker.terminate(); } catch { /* already gone */ }
-    spawnInferenceWorker();
-    crumb('offscreen', 'worker recycled', { beforeMB });
-    sendResponse({ ok: true });
-    return true;
-  }
-
-  inFlight--; // unknown action — no response will be sent
-  return false;
 });
 
 // Model preload now happens inside the inference worker (see its `init`

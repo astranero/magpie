@@ -72,6 +72,13 @@ export function assessCoverage(extracted: string, pageText: string): CoverageVer
 
   const ratio = page.length > 0 ? ex.length / page.length : 1;
 
+  if (ex.length === 0 && page.length > 0) {
+    return {
+      ratio: 0, ok: false, blocked: false,
+      reason: 'Almost nothing could be read from this page — its content may be rendered in a way the extractor cannot see.',
+    };
+  }
+
   // Short pages are exempt: a 500-char page extracted to 400 chars is fine.
   if (page.length < MIN_PAGE_CHARS) return { ratio, ok: true, blocked: false };
 
@@ -106,6 +113,23 @@ export function approxPageText(html: string): string {
     .trim();
 }
 
+function parseFenceOpen(line: string): { char: string; len: number } | null {
+  const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!m) return null;
+  const char = m[1][0];
+  if (char === '`' && m[2].includes('`')) return null;
+  return { char, len: m[1].length };
+}
+
+function isFenceClose(line: string, char: string, len: number): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < len) return false;
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] !== char) return false;
+  }
+  return true;
+}
+
 /**
  * Demote runaway headings — a paragraph that got captured as a heading.
  *
@@ -117,7 +141,17 @@ export function approxPageText(html: string): string {
  * genuinely short heading is never touched.
  */
 export function demoteRunawayHeadings(markdown: string, maxLen = 100): string {
+  let fence: { char: string; len: number } | null = null;
   return (markdown || '').split('\n').map(line => {
+    if (fence) {
+      if (isFenceClose(line, fence.char, fence.len)) fence = null;
+      return line;
+    }
+    const open = parseFenceOpen(line);
+    if (open) {
+      fence = open;
+      return line;
+    }
     const m = /^(#{1,6})\s+(.*\S)\s*$/.exec(line);
     if (!m) return line;
     const text = m[2];

@@ -15,6 +15,7 @@
 //   6. Session token expires (~30 min) — auto-refresh using stored access_token
 
 import { isAllowedProviderUrl } from './settings';
+import { fetchPollResponse, interpretPollOutcome, sleepForPoll } from './copilot-auth-poll';
 
 // Copilot's registered OAuth app client_id (public — same one `gh` CLI uses).
 // GitHub Enterprise deployments can register their own OAuth app; override it
@@ -124,14 +125,10 @@ export function resolveGithubEndpoints(
   };
 }
 
-/**
- * Copilot model listing is not consistently OpenAI-compatible. The public API
- * commonly exposes `/models` (not `/v1/models`); some enterprise/proxy setups
- * expose no list endpoint and only accept a known model id in chat completions.
- * In that case return [] instead of inventing models the user's entitlement may
- * not actually allow.
- */
-export async function fetchCopilotModels(copilotApiUrl: string, token: string): Promise<string[]> {
+async function fetchCopilotModelsDetailed(
+  copilotApiUrl: string,
+  token: string,
+): Promise<{ models: string[]; anySucceeded: boolean; lastError?: string }> {
   const base = (copilotApiUrl || COPILOT_API_URL).replace(/\/+$/, '');
   const noV1 = base.replace(/\/v1$/i, '');
   // `${base}/v1/models` would be /v1/v1/models when base already ends in /v1 —
@@ -141,6 +138,8 @@ export async function fetchCopilotModels(copilotApiUrl: string, token: string): 
     `${noV1}/models`,
     `${noV1}/v1/models`,
   ]));
+  let anySucceeded = false;
+  let lastError: string | undefined;
   for (const endpoint of candidates) {
     try {
       const res = await fetch(endpoint, {
@@ -151,24 +150,60 @@ export async function fetchCopilotModels(copilotApiUrl: string, token: string): 
         },
         signal: AbortSignal.timeout(5000),
       });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        lastError = `HTTP ${res.status} from ${endpoint}`;
+        continue;
+      }
       const data = await res.json();
-      const models = Array.isArray(data.data) ? data.data.map((m: any) => m.id).filter(Boolean) : [];
-      if (models.length) return models;
-    } catch { /* try next candidate */ }
+      if (!Array.isArray(data?.data)) {
+        lastError = `Invalid model list response from ${endpoint}`;
+        continue;
+      }
+      anySucceeded = true;
+      const models = data.data.map((m: any) => m.id).filter(Boolean);
+      if (models.length) return { models, anySucceeded: true };
+    } catch (e: any) {
+      lastError = e?.message || `Request failed for ${endpoint}`;
+    }
   }
-  return [];
+  return { models: [], anySucceeded, lastError };
+}
+
+/**
+ * Copilot model listing is not consistently OpenAI-compatible. The public API
+ * commonly exposes `/models` (not `/v1/models`); some enterprise/proxy setups
+ * expose no list endpoint and only accept a known model id in chat completions.
+ * In that case return [] instead of inventing models the user's entitlement may
+ * not actually allow.
+ */
+export async function fetchCopilotModels(copilotApiUrl: string, token: string): Promise<string[]> {
+  const { models } = await fetchCopilotModelsDetailed(copilotApiUrl, token);
+  return models;
+}
+
+interface ResolvedGithubEndpoints extends GithubEndpoints {
+  hasExplicitCopilotApiUrl: boolean;
 }
 
 /** Read the user's enterprise GitHub URL and resolve endpoints.
  *  Uses the single 'enterpriseGitHubUrl' key — set in Settings → Enterprise GitHub. */
-async function getGithubEndpoints(): Promise<GithubEndpoints> {
+async function getGithubEndpoints(): Promise<ResolvedGithubEndpoints> {
   const s = await chrome.storage.local.get(['enterpriseGitHubUrl', 'copilotApiUrl', 'githubClientId']);
-  return resolveGithubEndpoints(
+  const rawOverride = typeof s.copilotApiUrl === 'string' ? s.copilotApiUrl.trim() : '';
+  const endpoints = resolveGithubEndpoints(
     s.enterpriseGitHubUrl as string | undefined,
-    s.copilotApiUrl as string | undefined,
+    rawOverride || undefined,
     s.githubClientId as string | undefined,
   );
+  return { ...endpoints, hasExplicitCopilotApiUrl: rawOverride.length > 0 };
+}
+
+function resolveCopilotApiBase(
+  endpoints: Pick<ResolvedGithubEndpoints, 'copilotApiUrl' | 'hasExplicitCopilotApiUrl'>,
+  apiEndpoint?: string,
+): string {
+  if (endpoints.hasExplicitCopilotApiUrl) return endpoints.copilotApiUrl;
+  return normalizeCopilotApiBase(apiEndpoint || endpoints.copilotApiUrl);
 }
 
 export interface CopilotDeviceCode {
@@ -244,33 +279,56 @@ export async function startCopilotDeviceFlow(): Promise<CopilotDeviceCode> {
   return data;
 }
 
+async function assertDeviceFlowActive(deviceCode: string, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw new Error('Sign-in cancelled');
+  const pending = await getCopilotPending();
+  if (!pending || pending.deviceCode !== deviceCode || pending.status !== 'polling') {
+    throw new Error('Sign-in cancelled');
+  }
+}
+
 /** Poll until the user approves the device code. Resolves with the GitHub access token. */
-export async function pollForAccessToken(deviceCode: string, interval: number, expiresIn: number): Promise<string> {
+export async function pollForAccessToken(
+  deviceCode: string,
+  interval: number,
+  expiresIn: number,
+  signal?: AbortSignal,
+): Promise<string> {
   const { tokenUrl, clientId } = await getGithubEndpoints();
   const deadline = Date.now() + expiresIn * 1000;
-  const pollInterval = Math.max(interval, 5) * 1000;
+  let pollInterval = Math.max(Number.isFinite(interval) ? interval : 5, 5) * 1000;
 
   while (Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, pollInterval));
-    const res = await fetch(tokenUrl, {
-      method: 'POST',
-      headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client_id: clientId,
-        device_code: deviceCode,
-        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-      }),
-    });
-    if (!res.ok) continue;
-    const data = await res.json();
-    if (data.access_token) return data.access_token;
-    if (data.error === 'authorization_pending') continue;
-    if (data.error === 'slow_down') { await new Promise(r => setTimeout(r, 5000)); continue; }
-    if (data.error === 'expired_token') throw new Error('Device code expired — please try again');
-    if (data.error === 'access_denied') throw new Error('Access denied by user');
-    if (data.error) throw new Error(`OAuth error: ${data.error}`);
+    await assertDeviceFlowActive(deviceCode, signal);
+    await sleepForPoll(pollInterval, signal);
+    await assertDeviceFlowActive(deviceCode, signal);
+    const res = await fetchPollResponse(tokenUrl, clientId, deviceCode, signal);
+    await assertDeviceFlowActive(deviceCode, signal);
+    if (!res) continue;
+    const text = await res.text().catch(() => '');
+    const outcome = interpretPollOutcome(res, text, pollInterval);
+    if (outcome.kind === 'token') return outcome.token;
+    pollInterval = outcome.nextIntervalMs;
   }
   throw new Error('Device code expired — please try again');
+}
+
+function parseCopilotExpiresAt(raw: unknown): number {
+  const fallback = Date.now() + 25 * 60 * 1000;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return fallback;
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return numeric < 1e12 ? numeric * 1000 : numeric;
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
 }
 
 /** Exchange a GitHub access token for a short-lived Copilot session token. */
@@ -292,7 +350,7 @@ export async function getCopilotSessionToken(accessToken: string): Promise<{ tok
   if (!data.token) throw new Error('No token in Copilot response');
   return {
     token: data.token,
-    expiresAt: data.expires_at ? data.expires_at * 1000 : Date.now() + 25 * 60 * 1000,
+    expiresAt: parseCopilotExpiresAt(data.expires_at),
     apiEndpoint: typeof data.endpoints?.api === 'string' ? data.endpoints.api.replace(/\/+$/, '') : undefined,
   };
 }
@@ -343,16 +401,34 @@ export async function getValidCopilotToken(): Promise<string> {
   return promise;
 }
 
+function buildByokBackup(existing: Record<string, unknown>): Record<string, unknown> {
+  if (existing.customKey === '__copilot_sso__') return {};
+  const url = typeof existing.customUrl === 'string' ? existing.customUrl : '';
+  const key = typeof existing.customKey === 'string' ? existing.customKey : '';
+  const models = Array.isArray(existing.customModels) ? existing.customModels : [];
+  if (!url && !key && models.length === 0) return {};
+  const backup: Record<string, unknown> = { byokUrl: url, byokKey: key };
+  if (typeof existing.customModel === 'string' && existing.customModel) {
+    backup.byokModel = existing.customModel;
+  }
+  if (models.length > 0) backup.byokModels = models;
+  return backup;
+}
+
 /** Save the access token after successful device-code flow. */
 export async function saveCopilotAuth(accessToken: string): Promise<void> {
   const { token, expiresAt, apiEndpoint } = await getCopilotSessionToken(accessToken);
-  const { copilotApiUrl } = await getGithubEndpoints();
-  // The exchange returns the PUBLIC base without /v1; normalize or every chat
-  // call 401s ("No user or org id found in auth cookie").
-  const apiBase = normalizeCopilotApiBase(apiEndpoint || copilotApiUrl);
+  const endpoints = await getGithubEndpoints();
+  // Explicit user copilotApiUrl proxy override takes precedence; otherwise
+  // normalize the exchange endpoint so the public host always has `/v1`.
+  const apiBase = resolveCopilotApiBase(endpoints, apiEndpoint);
   const models = await fetchCopilotModels(apiBase, token);
   const preferred = models.find(m => /gpt-4o|gpt-4\.1/i.test(m)) || models[0] || COPILOT_DEFAULT_MODEL;
+  const existing = await chrome.storage.local.get(['customUrl', 'customKey', 'customModel', 'customModels']);
+  const byokBackup = buildByokBackup(existing);
+
   await chrome.storage.local.set({
+    ...byokBackup,
     [STORAGE_KEY]: { accessToken, sessionToken: token, sessionExpiresAt: expiresAt, apiEndpoint } satisfies CopilotAuth,
     // Copilot provider bucket (separate from BYOK so the picker can list both).
     copilotApiBase: apiBase,
@@ -367,20 +443,24 @@ export async function saveCopilotAuth(accessToken: string): Promise<void> {
 }
 
 /** Re-fetch the Copilot model list using a valid session token (not the
- *  initial-sign-in-only snapshot) and persist it. Used by the "Refresh
- *  models" control in Settings and by the chat model picker's refresh
- *  button, so enterprise users whose model list changes (or was empty at
- *  sign-in time) can pull it again without signing out and back in. */
+ *  initial-sign-in-only snapshot) and persist it. Preserves cached model lists
+ *  on transient failure and never overwrites BYOK `customModels` while BYOK is active. */
 export async function refreshCopilotModels(): Promise<{ models: string[]; apiBase: string }> {
   const token = await getValidCopilotToken();
-  const s = await chrome.storage.local.get([STORAGE_KEY]);
+  const s = await chrome.storage.local.get([STORAGE_KEY, 'activeProvider', 'customKey']);
   const auth = s[STORAGE_KEY] as CopilotAuth | undefined;
-  const { copilotApiUrl } = await getGithubEndpoints();
-  const apiBase = normalizeCopilotApiBase(auth?.apiEndpoint || copilotApiUrl);
-  const models = await fetchCopilotModels(apiBase, token);
-  // Keep both buckets in sync: `copilotModels` for anything Copilot-specific,
-  // `customModels` because that's the shared key the model pickers render.
-  await chrome.storage.local.set({ copilotModels: models, customModels: models });
+  const endpoints = await getGithubEndpoints();
+  const apiBase = resolveCopilotApiBase(endpoints, auth?.apiEndpoint);
+  const { models, anySucceeded, lastError } = await fetchCopilotModelsDetailed(apiBase, token);
+  if (!anySucceeded) {
+    throw new Error(lastError || 'Failed to fetch Copilot models');
+  }
+  if (models.length > 0) {
+    const isCopilotActive = s.activeProvider === 'copilot' || s.customKey === '__copilot_sso__';
+    const patch: Record<string, unknown> = { copilotModels: models };
+    if (isCopilotActive) patch.customModels = models;
+    await chrome.storage.local.set(patch);
+  }
   return { models, apiBase };
 }
 
@@ -390,18 +470,34 @@ export async function isCopilotConfigured(): Promise<boolean> {
   return !!(s[STORAGE_KEY] as CopilotAuth | undefined)?.accessToken;
 }
 
-/** Sign out of Copilot.
- *  Clears the Copilot-derived provider state too — leaving `activeProvider:
- *  'copilot'`, `copilotModels` and `customModels` behind made the panel keep
- *  showing Copilot as the active provider (with a stale model list) after a
- *  sign-out, so the next message failed against a provider the user had left. */
+async function restoreByokAfterSignOut(s: Record<string, unknown>): Promise<boolean> {
+  const byokUrl = typeof s.byokUrl === 'string' ? s.byokUrl : '';
+  const byokKey = typeof s.byokKey === 'string' ? s.byokKey : '';
+  const byokModels = Array.isArray(s.byokModels) ? (s.byokModels as string[]) : [];
+  if (!byokUrl && !byokKey && byokModels.length === 0) return false;
+
+  const byokModel = (typeof s.byokModel === 'string' && s.byokModel) || byokModels[0] || '';
+  const restored: Record<string, unknown> = {
+    activeProvider: 'byok',
+    customUrl: byokUrl,
+    customKey: byokKey,
+    customModels: byokModels,
+  };
+  if (byokModel) restored.customModel = byokModel;
+  else await chrome.storage.local.remove(['customModel']);
+  await chrome.storage.local.set(restored);
+  return true;
+}
+
+/** Sign out of Copilot and restore saved BYOK credentials when present. */
 export async function signOutCopilot(): Promise<void> {
   inflightTokenRefresh.clear();
   await chrome.storage.local.remove([STORAGE_KEY, COPILOT_PENDING_KEY, 'copilotApiBase', 'copilotModels']);
-  const s = await chrome.storage.local.get(['customKey']);
-  if (s.customKey === '__copilot_sso__') {
-    await chrome.storage.local.remove(['customUrl', 'customKey', 'customModel', 'customModels']);
-    // Fall back to BYOK so the UI doesn't advertise a provider we just left.
-    await chrome.storage.local.set({ activeProvider: 'byok' });
-  }
+  const s = await chrome.storage.local.get([
+    'customKey', 'activeProvider', 'byokUrl', 'byokKey', 'byokModel', 'byokModels',
+  ]);
+  if (s.customKey !== '__copilot_sso__' && s.activeProvider !== 'copilot') return;
+  if (await restoreByokAfterSignOut(s)) return;
+  await chrome.storage.local.remove(['customUrl', 'customKey', 'customModel', 'customModels']);
+  await chrome.storage.local.set({ activeProvider: 'byok' });
 }

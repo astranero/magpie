@@ -34,8 +34,8 @@
         parsed.searchParams.set(k, '[REDACTED]');
       }
     }
-    const href = parsed.href;
-    return ASSET.test(href) ? null : href;
+    if (ASSET.test(parsed.pathname)) return null;
+    return parsed.href;
   };
 
   const record = (methodRaw: string, urlRaw: string) => {
@@ -56,13 +56,27 @@
     } catch { /* never break the page */ }
   };
 
+  const extractFetchUrl = (input: unknown): string => {
+    if (typeof input === 'string') return input;
+    if (input instanceof URL) return input.href;
+    if (input && typeof input === 'object') {
+      const obj = input as { url?: unknown; href?: unknown };
+      if (typeof obj.url === 'string') return obj.url;
+      if (typeof obj.href === 'string') return obj.href;
+    }
+    return '';
+  };
+
   const origFetch = w.fetch as ((...args: unknown[]) => unknown) | undefined;
   if (typeof origFetch === 'function') {
     w.fetch = function (this: unknown, ...args: unknown[]) {
       try {
-        const [input, init] = args as [string | { url?: string; method?: string }, { method?: string } | undefined];
-        const url = typeof input === 'string' ? input : (input && input.url) || '';
-        const method = (init && init.method) || (typeof input === 'object' && input?.method) || 'GET';
+        const [input, init] = args as [unknown, { method?: string } | undefined];
+        const url = extractFetchUrl(input);
+        const inputMethod = input && typeof input === 'object' && 'method' in input
+          ? (input as { method?: string }).method
+          : undefined;
+        const method = (init && init.method) || inputMethod || 'GET';
         record(method, url);
       } catch { /* ignore */ }
       return origFetch.apply(this, args);
@@ -78,3 +92,5 @@
     };
   }
 })();
+
+export {};

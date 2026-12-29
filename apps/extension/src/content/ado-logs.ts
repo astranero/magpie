@@ -17,19 +17,38 @@ export function resolveAbsUrl(u: string | null | undefined): string | null {
   try { return new URL(u, document.baseURI).href; } catch { return null; }
 }
 
+function resolveHttpRawLogHref(href: string | null | undefined): string | null {
+  const trimmed = (href || '').trim();
+  if (!trimmed || trimmed.startsWith('#')) return null;
+  try {
+    const parsed = new URL(trimmed, document.baseURI);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Best-effort absolute URL for a "raw log" endpoint on CI/build-log viewer
  * pages (Azure DevOps, GitHub Actions, GitLab, Jenkins, ...).
  */
 export function findRawLogUrl(): string | null {
-  const ado = document.querySelector<HTMLAnchorElement>(
+  const adoLinks = document.querySelectorAll<HTMLAnchorElement>(
     'a#__bolt-download, a[aria-label="View raw log" i], a[href*="/_apis/build/builds/"][href*="/logs/"]'
   );
-  if (ado?.getAttribute('href')) return resolveAbsUrl(ado.getAttribute('href'));
+  for (const link of adoLinks) {
+    const resolved = resolveHttpRawLogHref(link.getAttribute('href'));
+    if (resolved) return resolved;
+  }
 
-  const generic = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href]'))
-    .find(a => /^(view raw log|raw log|complete raw|view as plain text|download( full)? log)$/i.test((a.textContent || '').trim()));
-  if (generic?.getAttribute('href')) return resolveAbsUrl(generic.getAttribute('href'));
+  for (const link of document.querySelectorAll<HTMLAnchorElement>('a[href]')) {
+    if (!/^(view raw log|raw log|complete raw|view as plain text|download( full)? log)$/i.test((link.textContent || '').trim())) {
+      continue;
+    }
+    const resolved = resolveHttpRawLogHref(link.getAttribute('href'));
+    if (resolved) return resolved;
+  }
   return null;
 }
 
@@ -58,9 +77,12 @@ function findAdoBaseAndParam(
 }
 
 function findAdoBuildApiBase(): { apiBase: string; buildId: string } | null {
-  const match = findAdoBaseAndParam(/\/_build\//i, /\/_build\/.*/i, 'buildId');
+  const match = findAdoBaseAndParam(/\/_build(\/.*)?$/i, /\/_build(\/.*)?$/i, 'buildId');
   if (!match) return null;
-  return { apiBase: `${match.base}/_apis/build/builds/${match.paramValue}`, buildId: match.paramValue };
+  return {
+    apiBase: `${match.base}/_apis/build/builds/${encodeURIComponent(match.paramValue)}`,
+    buildId: match.paramValue,
+  };
 }
 
 function findAdoPipelineApiBase(): { apiBase: string; definitionId: string } | null {

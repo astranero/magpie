@@ -92,6 +92,12 @@ describe('trimTruncatedTail', () => {
   it('KEEPS a list item that legitimately lacks punctuation', () => {
     const text = 'Body.\n\n- one thing worth noting about the subject at hand';
     expect(trimTruncatedTail(text)).toBe(text);
+
+    const numberedDot = 'Summary:\n\n1. Evaluate cache hit rates across multiple geographic regions';
+    expect(trimTruncatedTail(numberedDot)).toBe(numberedDot);
+
+    const numberedParen = 'Summary:\n\n2) Measure tail latency under sustained concurrent load';
+    expect(trimTruncatedTail(numberedParen)).toBe(numberedParen);
   });
 
   it('KEEPS ordinary prose that ends properly', () => {
@@ -211,6 +217,16 @@ describe('stripStubCodeBlocks', () => {
   it('drops a comment-plus-ellipsis stub', () => {
     const t = '```js\n// implementation omitted\n...\n```';
     expect(stripStubCodeBlocks(t).trim()).toBe('');
+  });
+
+  it('drops a stub block gesturing with trailing "etc."', () => {
+    const t = 'Steps:\n\n```ts\n// ... etc.\n```\n\nDone.';
+    const out = stripStubCodeBlocks(t);
+    expect(out).not.toContain('etc.');
+    expect(out).not.toContain('```');
+
+    const nonStub = '```sh\n# /etc.conf\n```';
+    expect(stripStubCodeBlocks(nonStub)).toContain('/etc.conf');
   });
 
   it('KEEPS a block with even one real line of code', () => {

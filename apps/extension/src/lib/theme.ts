@@ -14,13 +14,26 @@ export const THEME_CHANGED_EVENT = 'magpie-theme-changed';
 export const THEMES = ['system', 'light', 'dark', 'village', 'ghibli'] as const;
 export type ThemePref = (typeof THEMES)[number];
 
-export const THEME_LABELS: Record<ThemePref, { label: string; hint: string }> = {
-  system:  { label: 'System',  hint: 'Follow the OS setting' },
-  light:   { label: 'Light',   hint: 'Feather white' },
-  dark:    { label: 'Dark',    hint: 'Plumage at night' },
+export type ThemeLabelKey = 'settings.themeSystem' | 'settings.themeLight' | 'settings.themeDark';
+
+export const THEME_LABELS: Record<ThemePref, { label: string; hint: string; labelKey?: ThemeLabelKey }> = {
+  system:  { label: 'System',  hint: 'Follow the OS setting', labelKey: 'settings.themeSystem' },
+  light:   { label: 'Light',   hint: 'Feather white',         labelKey: 'settings.themeLight' },
+  dark:    { label: 'Dark',    hint: 'Plumage at night',      labelKey: 'settings.themeDark' },
   village: { label: 'Village', hint: 'Warm plaster & moss' },
   ghibli:  { label: 'Ghibli',  hint: 'Big sky & meadow' },
 };
+
+export function getThemeLabel(
+  pref: ThemePref,
+  t?: (key: string, opts?: { defaultValue?: string }) => string,
+): string {
+  const entry = THEME_LABELS[pref];
+  if (t && entry.labelKey) {
+    return t(entry.labelKey, { defaultValue: entry.label });
+  }
+  return entry.label;
+}
 
 /** The palettes that are a named illustration rather than a light/dark setting. */
 export const SCENE_THEMES = ['village', 'ghibli'] as const;
