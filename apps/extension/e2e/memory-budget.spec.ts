@@ -118,8 +118,11 @@ test('sidepanel heap stays bounded after loading the library (informational + ca
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await expect(page.getByText('Default Session').first()).toBeVisible({ timeout: 10000 });
   // Lore view triggers loadDocuments (global list) — the panel-open path that blew up.
-  await page.getByRole('button', { name: /lore/i }).click().catch(() => {});
-  await page.waitForTimeout(1500);
+  await page.locator('nav').getByRole('button', { name: /^lore$/i }).click();
+  await expect(page.getByPlaceholder(/Search your lore/i)).toBeVisible({ timeout: 8000 });
+  await page.getByRole('button', { name: /Global Lore/i }).click();
+  await expect(page.getByRole('button', { name: /^Seed 0$/ })).toBeVisible({ timeout: 10000 });
+  await expect(page.getByRole('button', { name: new RegExp(`^Seed ${SEED_DOCS - 1}$`) })).toBeVisible({ timeout: 10000 });
 
   const heapMB = await page.evaluate(() => {
     const m = (performance as any).memory;

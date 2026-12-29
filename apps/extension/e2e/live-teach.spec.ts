@@ -82,7 +82,11 @@ test('/grill asks one question at a time instead of a batch', async () => {
 
   const transcript = page.locator('[data-role="assistant"], .prose').last();
   await expect(transcript).toBeVisible({ timeout: 60000 });
-  await page.waitForTimeout(6000);
+  await page.waitForFunction(
+    () => !document.querySelector('.animate-pulse'),
+    undefined,
+    { timeout: 60000, polling: 200 }
+  );
   const text = (await transcript.innerText()).trim();
 
   // One question per reply is the whole point — a batch is the failure mode.

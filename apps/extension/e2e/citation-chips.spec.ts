@@ -8,12 +8,64 @@ const EXT_PATH = path.resolve(__dirname, '../dist');
 let context: BrowserContext;
 let extensionId: string;
 
-async function sendMessage(page: Page, action: string, data: Record<string, unknown>) {
+interface SearchLibraryHit {
+  id: string;
+  title: string;
+  anchorId?: string;
+}
+
+interface SearchLibraryResponse {
+  results?: SearchLibraryHit[];
+}
+
+interface CreateProjectResponse {
+  project?: { id: string };
+  id?: string;
+}
+
+interface ListedDocument {
+  id: string;
+  content?: string;
+}
+
+interface ListDocumentsResponse {
+  documents?: ListedDocument[];
+}
+
+interface GetChunkByAnchorResponse {
+  success?: boolean;
+  chunk?: { text: string };
+}
+
+interface ResolvedCitation {
+  anchorId: string;
+  docId: string;
+  docTitle: string;
+  chunkText: string;
+}
+
+interface ResolveCitationsResponse {
+  citations?: ResolvedCitation[];
+}
+
+async function sendMessage<T = unknown>(
+  page: Page,
+  action: string,
+  data: Record<string, unknown>
+): Promise<T> {
   return page.evaluate(([a, d]) => {
-    return new Promise((resolve) => {
-      (globalThis as any).chrome.runtime.sendMessage({ action: a, ...(d as object) }, (res: unknown) => resolve(res));
+    return new Promise<T>((resolve) => {
+      chrome.runtime.sendMessage({ action: a, ...d }, (res: T) => resolve(res));
     });
   }, [action, data] as const);
+}
+
+async function createProject(page: Page, title: string): Promise<string> {
+  const proj = await sendMessage<CreateProjectResponse>(page, 'CREATE_PROJECT', { title });
+  const projectId = proj?.project?.id || proj?.id;
+  expect(projectId, `CREATE_PROJECT failed for "${title}"`).toBeTruthy();
+  if (!projectId) throw new Error(`CREATE_PROJECT failed for "${title}"`);
+  return projectId;
 }
 
 test.beforeAll(async () => {
@@ -76,18 +128,20 @@ response out of buffering without touching global config.`;
 async function importAndHarvest(page: Page, projectId: string, name: string, content: string, phrase: string, salt: string) {
   const salted = content.replace(phrase, `${phrase} ${salt}`);
   await sendMessage(page, 'IMPORT_LOCAL_MD', { projectId, files: [{ name, content: salted }] });
-  const search: any = await sendMessage(page, 'SEARCH_LIBRARY', { query: `${phrase} ${salt}` });
-  const hit = (search?.results || []).find((r: any) => r.anchorId);
+  const search = await sendMessage<SearchLibraryResponse>(page, 'SEARCH_LIBRARY', { query: `${phrase} ${salt}` });
+  const hit = (search?.results || []).find(
+    (r): r is SearchLibraryHit & { anchorId: string } => Boolean(r.anchorId)
+  );
   expect(hit, `no anchored hit for "${phrase} ${salt}" — store returned ${JSON.stringify(search).slice(0, 200)}`).toBeTruthy();
-  return hit as { id: string; title: string; anchorId: string };
+  if (!hit) throw new Error(`no anchored hit for "${phrase} ${salt}"`);
+  return hit;
 }
 
 test('harvested anchors resolve to chunks of the CORRECT document with text present in it', async () => {
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await expect(page.getByRole('button', { name: /chat/i }).first()).toBeVisible({ timeout: 10000 });
-  const proj: any = await sendMessage(page, 'CREATE_PROJECT', { title: 'Cite Int A' });
-  const projectId = proj?.project?.id || proj?.id;
+  const projectId = await createProject(page, 'Cite Int A');
 
   const a = await importAndHarvest(page, projectId, 'vitest-mocking.md', SOURCE_A, 'quandong framework replaces', 'alpha');
   const b = await importAndHarvest(page, projectId, 'nginx-streaming.md', SOURCE_B, 'bilberry directive', 'alpha');
@@ -95,13 +149,15 @@ test('harvested anchors resolve to chunks of the CORRECT document with text pres
   // Round-trip each anchor through the store and hold it to the verifier bar:
   // (1) resolves; (2) chunk text really occurs in ITS OWN doc's content;
   // (3) never occurs in the OTHER doc (correct-source, not just some-source).
-  const docs: any = await sendMessage(page, 'LIST_DOCUMENTS', { projectId });
-  const contentById = new Map((docs?.documents || []).map((d: any) => [d.id, d.content as string]));
+  const docs = await sendMessage<ListDocumentsResponse>(page, 'LIST_DOCUMENTS', { projectId });
+  const contentById = new Map<string, string>(
+    (docs?.documents || []).map((d) => [d.id, d.content ?? ''])
+  );
 
   for (const [hit, otherId] of [[a, b.id], [b, a.id]] as const) {
-    const res: any = await sendMessage(page, 'GET_CHUNK_BY_ANCHOR', { anchorId: hit.anchorId });
+    const res = await sendMessage<GetChunkByAnchorResponse>(page, 'GET_CHUNK_BY_ANCHOR', { anchorId: hit.anchorId });
     expect(res?.success, `anchor ${hit.anchorId} did not resolve`).toBe(true);
-    const chunkText: string = res.chunk.text;
+    const chunkText = res?.chunk?.text ?? '';
     expect(chunkText.length).toBeGreaterThan(30);
 
     const own = (contentById.get(hit.id) || '').replace(/\s+/g, ' ');
@@ -120,8 +176,7 @@ test('RESOLVE_CITATIONS maps report anchors to the right docs; stale anchors res
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await expect(page.getByRole('button', { name: /chat/i }).first()).toBeVisible({ timeout: 10000 });
-  const proj: any = await sendMessage(page, 'CREATE_PROJECT', { title: 'Cite Int B' });
-  const projectId = proj?.project?.id || proj?.id;
+  const projectId = await createProject(page, 'Cite Int B');
 
   const a = await importAndHarvest(page, projectId, 'vitest-mocking.md', SOURCE_A, 'quandong framework replaces', 'bravo');
   const b = await importAndHarvest(page, projectId, 'nginx-streaming.md', SOURCE_B, 'bilberry directive', 'bravo');
@@ -129,20 +184,22 @@ test('RESOLVE_CITATIONS maps report anchors to the right docs; stale anchors res
   const reportText =
     `Factories replace the whole namespace [${a.anchorId}], while proxy buffering ` +
     `bursts streams [${b.anchorId}]. An orphaned claim [dzzzzzz.s0.p0] has no source.`;
-  const res: any = await sendMessage(page, 'RESOLVE_CITATIONS', { text: reportText });
-  const byAnchor = new Map((res?.citations || []).map((c: any) => [c.anchorId, c]));
+  const res = await sendMessage<ResolveCitationsResponse>(page, 'RESOLVE_CITATIONS', { text: reportText });
+  const byAnchor = new Map<string, ResolvedCitation>(
+    (res?.citations || []).map((c) => [c.anchorId, c])
+  );
 
-  const ca: any = byAnchor.get(a.anchorId);
-  const cb: any = byAnchor.get(b.anchorId);
+  const ca = byAnchor.get(a.anchorId);
+  const cb = byAnchor.get(b.anchorId);
   expect(ca, 'anchor A unresolved').toBeTruthy();
   expect(cb, 'anchor B unresolved').toBeTruthy();
   // The property the user doubts: chip → CORRECT source.
-  expect(ca.docId).toBe(a.id);
-  expect(cb.docId).toBe(b.id);
-  expect(ca.docTitle).toMatch(/vitest-mocking/i);
-  expect(cb.docTitle).toMatch(/nginx-streaming/i);
-  expect(ca.chunkText).toMatch(/quandong/);
-  expect(cb.chunkText).toMatch(/bilberry/);
+  expect(ca?.docId).toBe(a.id);
+  expect(cb?.docId).toBe(b.id);
+  expect(ca?.docTitle).toMatch(/vitest-mocking/i);
+  expect(cb?.docTitle).toMatch(/nginx-streaming/i);
+  expect(ca?.chunkText).toMatch(/quandong/);
+  expect(cb?.chunkText).toMatch(/bilberry/);
   // Stale anchor: absent from the map — never mapped to a wrong doc.
   expect(byAnchor.has('dzzzzzz.s0.p0')).toBe(false);
   await page.close();
@@ -177,8 +234,7 @@ test('UI click-through: chip in a saved report opens the source doc at the cited
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await expect(page.getByRole('button', { name: /chat/i }).first()).toBeVisible({ timeout: 10000 });
-  const proj: any = await sendMessage(page, 'CREATE_PROJECT', { title: 'Cite Int C' });
-  const projectId = proj?.project?.id || proj?.id;
+  const projectId = await createProject(page, 'Cite Int C');
 
   const a = await importAndHarvest(page, projectId, 'vitest-mocking.md', SOURCE_A, 'quandong framework replaces', 'charlie');
 
@@ -212,8 +268,7 @@ test('pre-linkified [[n](#cite:anchor)] report (the shape research saves) resolv
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await expect(page.getByRole('button', { name: /chat/i }).first()).toBeVisible({ timeout: 10000 });
-  const proj: any = await sendMessage(page, 'CREATE_PROJECT', { title: 'Cite Int D' });
-  const projectId = proj?.project?.id || proj?.id;
+  const projectId = await createProject(page, 'Cite Int D');
 
   const a = await importAndHarvest(page, projectId, 'vitest-mocking.md', SOURCE_A, 'quandong framework replaces', 'delta');
 
@@ -242,8 +297,7 @@ test('numbered chips [1] and [2] open the docs their Sources entries name — ne
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await expect(page.getByRole('button', { name: /chat/i }).first()).toBeVisible({ timeout: 10000 });
-  const proj: any = await sendMessage(page, 'CREATE_PROJECT', { title: 'Cite Int E' });
-  const projectId = proj?.project?.id || proj?.id;
+  const projectId = await createProject(page, 'Cite Int E');
 
   const a = await importAndHarvest(page, projectId, 'vitest-mocking.md', SOURCE_A, 'quandong framework replaces', 'echo');
   const b = await importAndHarvest(page, projectId, 'nginx-streaming.md', SOURCE_B, 'bilberry directive', 'echo');
