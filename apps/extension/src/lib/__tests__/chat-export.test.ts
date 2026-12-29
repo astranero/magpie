@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { buildSavedNoteMarkdown, formatChatTranscriptMarkdown } from '../chat-export';
+import {
+  buildSavedNoteMarkdown,
+  formatChatTranscriptMarkdown,
+  hasExportableChatContent,
+} from '../chat-export';
 
 describe('chat-export helpers', () => {
   it('formats a clean Markdown chat transcript with headings, model attribution, and stripped raw anchors', () => {
@@ -57,5 +61,21 @@ describe('chat-export helpers', () => {
 
     const emptyTranscript = formatChatTranscriptMarkdown('', [], '2026-06-15T00:00:00.000Z');
     expect(emptyTranscript).toContain('# Vesper Chat Export');
+  });
+
+  it('strips markdown link syntax in note headings, avoids hidden dotfile names, and detects empty transcripts', () => {
+    const linked = buildSavedNoteMarkdown(
+      '## [Argyrodite Study](https://example.com/paper) — **Summary** [a1.s0.p1]\n\nDetails.',
+      '',
+    );
+    expect(linked.title).toBe('Argyrodite Study — Summary');
+    expect(linked.fileName).toBe('Argyrodite Study — Summary.md');
+
+    const dotLeading = buildSavedNoteMarkdown('## .env configuration tips\n\nBody.', '');
+    expect(dotLeading.fileName).toBe('env configuration tips.md');
+
+    expect(hasExportableChatContent([{ role: 'assistant', text: '' }, { role: 'system', text: '   ' }])).toBe(false);
+    expect(hasExportableChatContent([{ role: 'assistant', text: '[a1.s0.p1]' }])).toBe(false);
+    expect(hasExportableChatContent([{ role: 'user', text: 'Hello' }])).toBe(true);
   });
 });

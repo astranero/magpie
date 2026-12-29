@@ -370,7 +370,7 @@ export function stripCitationsForCopy(text: string): string {
     normalizeCitations(seg)
       .replace(LINKIFIED_CITE_RE, '')
       .replace(CITATION_REGEX, '')
-      .replace(/[ \t]+([.,;:!?])/g, '$1')
+      .replace(/[ \t]+([,;!?]|\.(?![A-Za-z0-9_])|:(?![/\w]))/g, '$1')
       .replace(/[ \t]{2,}/g, ' ')
   ).trim();
 }

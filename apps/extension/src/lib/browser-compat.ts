@@ -130,6 +130,79 @@ async function toggleInPageDrawerOrWindow(
   return openFallbackWindow();
 }
 
+function openFirefoxSidebar(
+  isKnownOpen: boolean,
+  onStateChange: (open: boolean) => void
+): Promise<boolean> {
+  const sidebar = getSidebarAction();
+  if (!sidebar) return Promise.resolve(false);
+  try {
+    if (typeof sidebar.open === 'function') {
+      return Promise.resolve(sidebar.open()).then(
+        () => {
+          onStateChange(true);
+          return true;
+        },
+        () => false
+      );
+    }
+    if (!isKnownOpen && typeof sidebar.toggle === 'function') {
+      return Promise.resolve(sidebar.toggle()).then(
+        () => {
+          onStateChange(true);
+          return true;
+        },
+        () => false
+      );
+    }
+  } catch {
+    return Promise.resolve(false);
+  }
+  return Promise.resolve(isKnownOpen);
+}
+
+async function openInPageDrawerOrWindow(
+  tabId: number | undefined,
+  isKnownOpen: boolean,
+  onStateChange: (open: boolean) => void
+): Promise<boolean> {
+  if (typeof tabId === 'number' && chrome.tabs?.sendMessage) {
+    try {
+      const res = await chrome.tabs.sendMessage(tabId, { action: 'OPEN_INPAGE_DRAWER' }) as
+        | { open?: boolean }
+        | undefined;
+      if (res && typeof res.open === 'boolean') {
+        onStateChange(res.open);
+        return res.open;
+      }
+    } catch {
+      /* Restricted page — fall through to popup window */
+    }
+  }
+  if (isKnownOpen) return true;
+  return openFallbackWindow();
+}
+
+/**
+ * Idempotently ensure the Vesper panel is open (safe even if open-state tracking is stale):
+ * - Chromium: synchronously invokes `setOptions` + `sidePanel.open` (preserves user gesture)
+ * - Firefox: invokes `sidebarAction.open()` (never toggles an already-open sidebar closed)
+ * - Safari: sends `OPEN_INPAGE_DRAWER` (idempotent) or opens a fallback window
+ */
+export function openBrowserPanel(
+  tabId: number | undefined,
+  onStateChange: (open: boolean) => void,
+  isKnownOpen = false
+): Promise<boolean> {
+  if (typeof chrome !== 'undefined' && typeof chrome.sidePanel?.open === 'function' && typeof tabId === 'number') {
+    return toggleChromiumSidePanel(tabId, false, onStateChange);
+  }
+  if (getSidebarAction()) {
+    return openFirefoxSidebar(isKnownOpen, onStateChange);
+  }
+  return openInPageDrawerOrWindow(tabId, isKnownOpen, onStateChange);
+}
+
 /**
  * Open or toggle the Vesper panel on any browser:
  * - Chromium (Chrome/Edge/Brave/Arc/Vivaldi/Opera): native `chrome.sidePanel`

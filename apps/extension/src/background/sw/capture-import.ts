@@ -415,9 +415,16 @@ export async function handleImportLocalMd(request: Record<string, unknown>): Pro
   return { imported, total: files.length, errors };
 }
 
+interface LocalPdfImportFile {
+  name: string;
+  opfsName?: string;
+  base64?: string;
+  size: number;
+}
+
 async function importOneLocalPdf(
   projectId: string,
-  file: { name: string; opfsName: string; size: number }
+  file: LocalPdfImportFile
 ): Promise<void> {
   const title = file.name.replace(/\.pdf$/i, '');
   try {
@@ -425,14 +432,21 @@ async function importOneLocalPdf(
       throw new Error(`only ${file.size} bytes — this looks like a shortcut/alias to the real file; open its location and pick the original`);
     }
     const pdfImages: EmbeddedImage[] = [];
-    const body = await pdfOpfsToBody(file.opfsName, file.size, imageToText, false, pdfImages);
+    let body: string;
+    if (file.opfsName) {
+      body = await pdfOpfsToBody(file.opfsName, file.size, imageToText, false, pdfImages);
+    } else if (file.base64) {
+      body = await pdfBase64ToBody(file.base64, imageToText, false, pdfImages);
+    } else {
+      throw new Error('Missing PDF data payload');
+    }
     const content = buildFrontmatter({
       title, type: 'pdf', source: 'local-pdf',
       wordCount: body.split(/\s+/).filter(Boolean).length
     }) + body;
     await saveProcessedDoc(projectId, title, content, pdfImages);
   } finally {
-    await removeOpfsEntry(file.opfsName);
+    if (file.opfsName) await removeOpfsEntry(file.opfsName);
   }
 }
 
@@ -479,7 +493,7 @@ async function processLocalImportBatch<T extends { name: string }>(params: {
 
 export async function handleImportLocalPdf(request: Record<string, unknown>): Promise<Record<string, unknown>> {
   const projectId = request.projectId as string;
-  const files = request.files as Array<{ name: string; opfsName: string; size: number }>;
+  const files = request.files as LocalPdfImportFile[];
   if (!projectId) throw new Error('projectId is required');
   if (!Array.isArray(files) || files.length === 0) throw new Error('No PDF files provided');
 
@@ -490,7 +504,7 @@ export async function handleImportLocalPdf(request: Record<string, unknown>): Pr
     activeStatus: 'parsing',
     beforeAll: () => ensureOffscreenDoc(),
     onBeforeAllError: async (batch) => {
-      await Promise.all(batch.map(f => removeOpfsEntry(f.opfsName)));
+      await Promise.all(batch.filter((f) => Boolean(f.opfsName)).map((f) => removeOpfsEntry(f.opfsName!)));
     },
     processOne: (file) => importOneLocalPdf(projectId, file),
   }).catch(err => console.error('Async PDF import failed:', err));

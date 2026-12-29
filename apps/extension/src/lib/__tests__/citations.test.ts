@@ -309,4 +309,9 @@ describe('stripCitationsForCopy', () => {
       'Summary.',
     ].join('\n'));
   });
+
+  it('preserves leading spaces before dotfiles and extensions like .env or .pdf', () => {
+    const md = '## .env setup\n\nDrop .pdf or .md files into Vesper [d1.s0.p1].';
+    expect(stripCitationsForCopy(md)).toBe('## .env setup\n\nDrop .pdf or .md files into Vesper.');
+  });
 });

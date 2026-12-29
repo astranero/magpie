@@ -52,4 +52,4 @@ export type RuntimeBroadcastMessage =
   | { action: typeof RUNTIME_ACTION.DEEP_RESEARCH_DONE; projectId: string; chatId?: string; error?: string; cancelled?: boolean }
   | { action: typeof RUNTIME_ACTION.DEEP_RESEARCH_QUEUED; projectId: string; position: number }
   | { action: typeof RUNTIME_ACTION.SYNC_PROGRESS; text: string }
-  | { action: typeof RUNTIME_ACTION.PREFILL_CHAT_INPUT; text: string };
+  | { action: typeof RUNTIME_ACTION.PREFILL_CHAT_INPUT; text: string; tabId?: number };

@@ -462,4 +462,54 @@ describe('connectSidepanelLifecyclePort & unmount cleanup (XC-15-XC-15-02 & FILE
     expect(h.ctx.setResearchLogs).not.toHaveBeenCalled();
     expect(h.ctx.setResearching).not.toHaveBeenCalled();
   });
+
+  it('ignores PREFILL_CHAT_INPUT targeted at another tab or when panel is hidden so drafts are never clobbered', () => {
+    const h = makeBridgeHarness();
+    const onPrefillChat = vi.fn();
+    h.ctx.onPrefillChat = onPrefillChat;
+    h.refs.panelTabIdRef = { current: 10 };
+
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: { sidePanel: { open: vi.fn() } },
+    });
+
+    // Different tabId (22 vs 10) on Chromium must be ignored
+    dispatchRuntimeBridgeMessage(
+      { action: RUNTIME_ACTION.PREFILL_CHAT_INPUT, text: '> Tab 22 quote', tabId: 22 },
+      { id: EXT_ID },
+      EXT_ID,
+      h.actionMap,
+      h.refs,
+    );
+    expect(onPrefillChat).not.toHaveBeenCalled();
+
+    // Hidden panel must also ignore even matching tabId
+    const visDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    try {
+      dispatchRuntimeBridgeMessage(
+        { action: RUNTIME_ACTION.PREFILL_CHAT_INPUT, text: '> Hidden quote', tabId: 10 },
+        { id: EXT_ID },
+        EXT_ID,
+        h.actionMap,
+        h.refs,
+      );
+      expect(onPrefillChat).not.toHaveBeenCalled();
+    } finally {
+      if (visDesc) Object.defineProperty(document, 'visibilityState', visDesc);
+      else delete (document as unknown as Record<string, unknown>).visibilityState;
+    }
+
+    // Matching visible tabId prefills cleanly
+    dispatchRuntimeBridgeMessage(
+      { action: RUNTIME_ACTION.PREFILL_CHAT_INPUT, text: '> Tab 10 quote', tabId: 10 },
+      { id: EXT_ID },
+      EXT_ID,
+      h.actionMap,
+      h.refs,
+    );
+    expect(onPrefillChat).toHaveBeenCalledWith('> Tab 10 quote');
+  });
 });

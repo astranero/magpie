@@ -4,7 +4,11 @@ import {
   buildMarkdownBundle,
   classifyDroppedFiles,
   collectMarkdownFromFileList,
+  extractPastedImage,
+  MAX_BASE64_PDF_BYTES,
   pickFilesViaInput,
+  stagePdfFilesAsBase64,
+  triggerTextFileDownload,
 } from '../file-picker-fallback';
 
 afterEach(() => {
@@ -115,5 +119,105 @@ describe('file-picker-fallback', () => {
 
     const cancelled = await pickFilesViaInput({ directory: true });
     expect(cancelled).toEqual([]);
+  });
+
+  it('does not race window.focus against slow directory enumeration when native cancel is supported', async () => {
+    vi.useFakeTimers();
+    const picked = makeFile('nested.md', '# Nested', 'text/markdown', 'dir/nested.md');
+    let createdInput: HTMLInputElement | null = null;
+    const origCreate = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation(((tag: string) => {
+      const el = origCreate(tag);
+      if (tag === 'input') {
+        createdInput = el as HTMLInputElement;
+        Object.defineProperty(createdInput, 'oncancel', { value: null, configurable: true });
+        vi.spyOn(createdInput, 'click').mockImplementation(() => {
+          window.dispatchEvent(new Event('focus'));
+        });
+      }
+      return el;
+    }) as typeof document.createElement);
+
+    try {
+      const promise = pickFilesViaInput({ directory: true });
+      // Even after 2s of directory enumeration, window.focus must NOT prematurely cancel!
+      vi.advanceTimersByTime(2000);
+      Object.defineProperty(createdInput, 'files', { value: [picked], configurable: true });
+      createdInput!.dispatchEvent(new Event('change'));
+      const files = await promise;
+      expect(files.map((f) => f.name)).toEqual(['nested.md']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('appends and removes anchor on triggerTextFileDownload and defers URL revocation for Firefox/Safari', () => {
+    vi.useFakeTimers();
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const createObjectURL = vi.fn(() => 'blob:dl-test');
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: createObjectURL });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: revokeObjectURL });
+    let wasConnectedDuringClick = false;
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      wasConnectedDuringClick = this.isConnected;
+    });
+
+    try {
+      triggerTextFileDownload('notes.md', '# Hello');
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(wasConnectedDuringClick).toBe(true);
+      expect(document.querySelector('a')).toBeNull();
+      // Must NOT revoke synchronously or at 1s
+      expect(revokeObjectURL).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(5_000);
+      expect(revokeObjectURL).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(60_000);
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:dl-test');
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: origCreate });
+      Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: origRevoke });
+      vi.useRealTimers();
+    }
+  });
+
+  it('extracts clipboard images from items or files while preserving rich-text paste', () => {
+    const png = makeFile('shot.png', 'PNGDATA', 'image/png');
+
+    // Safari/Firefox fallback via clipboardData.files when items is empty
+    const safariPaste = { items: [], files: [png], getData: () => '' } as unknown as DataTransfer;
+    expect(extractPastedImage(safariPaste)).toBe(png);
+
+    // Rich text / spreadsheet copy (non-empty text/plain + thumbnail image) -> keep text paste
+    const sheetPaste = {
+      items: [{ type: 'image/png', getAsFile: () => png }],
+      files: [],
+      getData: (t: string) => (t === 'text/plain' ? 'Col1\tCol2\n12.4\t5 MPa' : ''),
+    } as unknown as DataTransfer;
+    expect(extractPastedImage(sheetPaste)).toBeNull();
+
+    // macOS Finder file copy puts filename in text/plain -> still attach image!
+    const finderPaste = {
+      items: [{ type: 'image/png', getAsFile: () => png }],
+      files: [png],
+      getData: (t: string) => (t === 'text/plain' ? 'shot.png' : ''),
+    } as unknown as DataTransfer;
+    expect(extractPastedImage(finderPaste)).toBe(png);
+  });
+
+  it('stages small PDFs as base64 and rejects oversized PDFs past the 32 MB fallback limit', async () => {
+    const pdf = makeFile('paper.pdf', '%PDF-1.7 hello', 'application/pdf');
+    Object.defineProperty(pdf, 'arrayBuffer', {
+      value: async () => new TextEncoder().encode('%PDF-1.7 hello').buffer,
+    });
+    const staged = await stagePdfFilesAsBase64([pdf]);
+    expect(staged).toHaveLength(1);
+    expect(staged[0].name).toBe('paper.pdf');
+    expect(atob(staged[0].base64)).toBe('%PDF-1.7 hello');
+
+    const huge = makeFile('huge.pdf', 'x', 'application/pdf');
+    Object.defineProperty(huge, 'size', { value: MAX_BASE64_PDF_BYTES + 1 });
+    await expect(stagePdfFilesAsBase64([huge])).rejects.toThrow(/32 MB/);
   });
 });

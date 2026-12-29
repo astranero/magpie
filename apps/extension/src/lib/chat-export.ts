@@ -24,10 +24,12 @@ export interface SavedNotePayload {
 
 const SLASH_CMD_PREFIX_RE = /^\/[a-z0-9-]+\s+/i;
 const HEADING_RE = /^#{1,3}\s+(.+)$/m;
+const MARKDOWN_LINK_RE = /\[([^\]]+)\]\([^)]+\)/g;
 const UNSAFE_FILE_CHARS_RE = /[/\\?%*:|"<>]/g;
 
 function cleanTitleCandidate(raw: string): string {
   const collapsed = raw
+    .replace(MARKDOWN_LINK_RE, '$1')
     .replace(/[*_`~]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -48,12 +50,16 @@ function deriveNoteTitle(cleanBody: string, promptText?: string): string {
   if (p.length >= 4) return p;
 
   const firstLine = cleanBody.split('\n').find((l) => l.trim().length > 0) || '';
-  const fallback = cleanTitleCandidate(firstLine.replace(/^[-*>\d.]+\s*/, ''));
+  const fallback = cleanTitleCandidate(firstLine.replace(/^[-*>\d.#]+\s*/, ''));
   return fallback || 'Vesper Note';
 }
 
 function toSafeFileName(title: string): string {
-  const safe = title.replace(UNSAFE_FILE_CHARS_RE, '-').replace(/\s+/g, ' ').trim();
+  const safe = title
+    .replace(UNSAFE_FILE_CHARS_RE, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/^\.+/, '')
+    .trim();
   return `${safe || 'vesper-note'}.md`;
 }
 
@@ -95,6 +101,11 @@ function formatTranscriptTurn(turn: ExportableChatTurn): string {
   if (turn.role === 'system') return `> ${body.replace(/\n/g, '\n> ')}`;
   const modelTag = turn.provider && turn.provider !== 'custom' ? ` · \`${turn.provider}\`` : '';
   return `## Vesper${modelTag}\n\n${body}`;
+}
+
+/** True when at least one chat turn contains non-empty text to export. */
+export function hasExportableChatContent(messages: ExportableChatTurn[]): boolean {
+  return messages.some((m) => stripCitationsForCopy(m.text || '').trim().length > 0);
 }
 
 /** Format a workspace chat thread as a clean, Obsidian-ready Markdown transcript. */

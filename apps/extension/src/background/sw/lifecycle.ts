@@ -5,7 +5,7 @@
 import { resumePendingEmbeds } from '../../lib/db';
 import { ensureOffscreen as ensureOffscreenDoc, recreateOffscreen } from '../../lib/pdf-parser';
 import { setEnsureOffscreen, setRecreateOffscreen, sendToOffscreen } from '../../lib/offscreen-client';
-import { openOrToggleBrowserPanel, getSidebarAction } from '../../lib/browser-compat';
+import { openBrowserPanel, openOrToggleBrowserPanel, getSidebarAction } from '../../lib/browser-compat';
 import { formatAskSelectionPrompt, storePendingAskPrompt } from '../../lib/ask-selection';
 import { RUNTIME_ACTION } from '../../lib/messages';
 import { migrateChromeStorageKeys } from '../../lib/storage-migration';
@@ -143,6 +143,7 @@ async function installDnrRules(): Promise<void> {
 }
 
 async function installContextMenus(): Promise<void> {
+  if (!chrome.contextMenus) return;
   await new Promise<void>((resolve) => chrome.contextMenus.removeAll(() => resolve()));
   chrome.contextMenus.create({
     id: 'ask-selection', title: 'Ask Vesper about selection', contexts: ['selection']
@@ -278,20 +279,23 @@ function handleAskSelectionContextMenu(selectionText: string, tab?: chrome.tabs.
   const prompt = formatAskSelectionPrompt(selectionText, tab?.title);
   if (!prompt) return;
   const tabId = typeof tab?.id === 'number' ? tab.id : undefined;
-  const alreadyOpen = tabId !== undefined ? (sidePanelOpen.get(tabId) ?? false) : false;
-  // Invoke panel open synchronously before any async storage writes so Chromium's
-  // user-gesture requirement for chrome.sidePanel.open() is preserved.
-  if (!alreadyOpen) {
-    void openOrToggleBrowserPanel(tabId, false, (nextOpen) => {
-      if (tabId !== undefined) setSidePanelOpen(tabId, nextOpen);
-    });
-  }
-  void storePendingAskPrompt(prompt).then(() => {
-    chrome.runtime.sendMessage({ action: RUNTIME_ACTION.PREFILL_CHAT_INPUT, text: prompt }).catch(() => {});
+  const isKnownOpen = tabId !== undefined ? (sidePanelOpen.get(tabId) ?? false) : false;
+  // Invoke idempotent panel open synchronously before any async storage writes so
+  // Chromium's user-gesture requirement for chrome.sidePanel.open() is preserved
+  // even when sidePanelOpen tracking is stale.
+  void openBrowserPanel(tabId, (nextOpen) => {
+    if (tabId !== undefined) setSidePanelOpen(tabId, nextOpen);
+  }, isKnownOpen);
+  void storePendingAskPrompt(prompt, tabId).then(() => {
+    const payload = typeof tabId === 'number'
+      ? { action: RUNTIME_ACTION.PREFILL_CHAT_INPUT, text: prompt, tabId }
+      : { action: RUNTIME_ACTION.PREFILL_CHAT_INPUT, text: prompt };
+    chrome.runtime.sendMessage(payload).catch(() => {});
   });
 }
 
 function registerContextMenuHandler(): void {
+  if (!chrome.contextMenus?.onClicked) return;
   chrome.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === 'ask-selection' && info.selectionText) {
       handleAskSelectionContextMenu(info.selectionText, tab);

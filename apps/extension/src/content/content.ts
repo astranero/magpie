@@ -12,7 +12,7 @@ import { resolveAbsUrl, tryScrapeAdoBuildLogs, tryScrapeLogPage } from './ado-lo
 import { getSafeFavicon } from './content-favicon';
 import { tryScrapeYouTubePage } from './youtube-transcript';
 import { appendPageExtras } from './page-extras';
-import { toggleVesperDrawer } from './vesper-drawer';
+import { openVesperDrawer, toggleVesperDrawer } from './vesper-drawer';
 
 // ─────────────────────────────────────────────
 // Enhanced Content Script — AI Research Assistant
@@ -296,6 +296,11 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   }
   if (request.action === 'TOGGLE_INPAGE_DRAWER') {
     const open = toggleVesperDrawer();
+    sendResponse({ success: true, open });
+    return false;
+  }
+  if (request.action === 'OPEN_INPAGE_DRAWER') {
+    const open = openVesperDrawer();
     sendResponse({ success: true, open });
     return false;
   }

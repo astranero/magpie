@@ -7,12 +7,21 @@
 
 import { splitFrontmatter } from './frontmatter';
 import { inlineRelativeImages } from './import-helpers';
+import { bufToBase64 } from './pdf-parser';
 
 export interface FilePickerOptions {
   accept?: string;
   multiple?: boolean;
   directory?: boolean;
 }
+
+export interface StagedBase64Pdf {
+  name: string;
+  base64: string;
+  size: number;
+}
+
+export const MAX_BASE64_PDF_BYTES = 32 * 1024 * 1024;
 
 export interface ClassifiedDroppedFiles {
   markdown: File[];
@@ -64,33 +73,73 @@ function createHiddenFileInput(opts: FilePickerOptions): HTMLInputElement {
   return input;
 }
 
+function attachFocusCancelFallback(
+  input: HTMLInputElement,
+  isSettled: () => boolean,
+  onCancel: () => void
+): () => void {
+  let focusTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearTimer = () => {
+    if (focusTimer !== null) {
+      clearTimeout(focusTimer);
+      focusTimer = null;
+    }
+  };
+  const onWindowFocus = () => {
+    clearTimer();
+    focusTimer = setTimeout(() => {
+      focusTimer = null;
+      if (!isSettled() && !input.files?.length) onCancel();
+    }, 1000);
+  };
+  window.addEventListener('focus', onWindowFocus);
+  return () => {
+    clearTimer();
+    window.removeEventListener('focus', onWindowFocus);
+  };
+}
+
 /** Open a standard browser file/folder chooser when File System Access API is unavailable. */
 export function pickFilesViaInput(opts: FilePickerOptions = {}): Promise<File[]> {
   if (typeof document === 'undefined') return Promise.resolve([]);
   return new Promise((resolve) => {
     const input = createHiddenFileInput(opts);
     let settled = false;
+    let cleanupFallback = () => {};
 
     const finish = (files: File[]) => {
       if (settled) return;
       settled = true;
-      window.removeEventListener('focus', onWindowFocus);
+      cleanupFallback();
       input.remove();
       resolve(files);
     };
 
-    const onWindowFocus = () => {
-      setTimeout(() => {
-        if (!settled && !input.files?.length) finish([]);
-      }, 400);
-    };
-
     input.addEventListener('change', () => finish(Array.from(input.files || [])), { once: true });
     input.addEventListener('cancel', () => finish([]), { once: true });
-    window.addEventListener('focus', onWindowFocus);
+    if (!('oncancel' in input)) {
+      cleanupFallback = attachFocusCancelFallback(input, () => settled, () => finish([]));
+    }
     document.body?.appendChild(input);
     input.click();
   });
+}
+
+/** Encode PDFs as base64 when OPFS createWritable() is unavailable (e.g. Safari 16.4–18.3 / iOS). */
+export async function stagePdfFilesAsBase64(
+  sources: Array<File | FileSystemFileHandle>
+): Promise<StagedBase64Pdf[]> {
+  const out: StagedBase64Pdf[] = [];
+  for (const src of sources) {
+    const file = 'getFile' in src && typeof src.getFile === 'function' ? await src.getFile() : (src as File);
+    if (file.size > MAX_BASE64_PDF_BYTES) {
+      const mb = Math.round(file.size / 1024 / 1024);
+      throw new Error(`${file.name} (${mb} MB) exceeds the 32 MB fallback limit on this browser.`);
+    }
+    const buf = await file.arrayBuffer();
+    out.push({ name: file.name, base64: bufToBase64(buf), size: file.size });
+  }
+  return out;
 }
 
 function normalizedRelativePath(file: File): string {
@@ -152,6 +201,43 @@ export function buildMarkdownBundle(
   ].join('\n');
 }
 
+function findImageInItems(items: DataTransferItemList | undefined): File | null {
+  if (!items) return null;
+  for (let i = 0; i < items.length; i++) {
+    const file = items[i].type.startsWith('image/') ? items[i].getAsFile() : null;
+    if (file) return file;
+  }
+  return null;
+}
+
+function findImageInFiles(files: FileList | undefined): File | null {
+  if (!files) return null;
+  for (let i = 0; i < files.length; i++) {
+    if (files[i].type.startsWith('image/')) return files[i];
+  }
+  return null;
+}
+
+function findClipboardImageFile(clipboardData: DataTransfer): File | null {
+  return findImageInItems(clipboardData.items) ?? findImageInFiles(clipboardData.files);
+}
+
+/**
+ * Extract an image File from a paste event across Chromium, Firefox, and Safari.
+ * Preserves normal text paste when copying rich text/tables (e.g. Sheets/Notion)
+ * that also place a thumbnail image on the clipboard.
+ */
+export function extractPastedImage(clipboardData: DataTransfer | null | undefined): File | null {
+  if (!clipboardData) return null;
+  const img = findClipboardImageFile(clipboardData);
+  if (!img) return null;
+  const plainText = typeof clipboardData.getData === 'function'
+    ? clipboardData.getData('text/plain').trim()
+    : '';
+  if (plainText && plainText !== img.name) return null;
+  return img;
+}
+
 /** Trigger a client-side file download via Blob URL (works across Chromium, Firefox, Safari). */
 export function triggerTextFileDownload(
   fileName: string,
@@ -163,6 +249,9 @@ export function triggerTextFileDownload(
   const a = document.createElement('a');
   a.href = url;
   a.download = fileName;
+  a.style.display = 'none';
+  document.body?.appendChild(a);
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }

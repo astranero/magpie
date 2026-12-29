@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import type { TFunction } from 'i18next';
 import { set } from 'idb-keyval';
+import { triggerTextFileDownload } from '../../lib/file-picker-fallback';
 import type { Chat, ChatMessage, LocalDocument, Project, TabInfo, View } from '../types';
-import { DEFAULT_TITLE_RE, msg, type ShowToastFn } from './sidepanelUtils';
+import { DEFAULT_TITLE_RE, msg, sanitizeSegment, type ShowToastFn } from './sidepanelUtils';
 
 interface UseWorkspaceDataArgs {
   tabInfo: TabInfo | null;
@@ -58,13 +59,8 @@ async function resolveFullDocContent(doc: LocalDocument): Promise<string> {
 }
 
 function triggerMarkdownDownload(title: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/markdown' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${title.replace(/[/\\?%*:|"<>]/g, '-')}.md`;
-  a.click();
-  URL.revokeObjectURL(url);
+  const safeStem = sanitizeSegment(title) || 'document';
+  triggerTextFileDownload(`${safeStem}.md`, content);
 }
 
 export const MAX_HYDRATED_GLOBAL_DOCS = 5;

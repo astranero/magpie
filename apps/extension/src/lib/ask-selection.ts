@@ -9,6 +9,7 @@ const MAX_SELECTION_CHARS = 1200;
 export interface PendingAskPrompt {
   text: string;
   createdAt: number;
+  tabId?: number;
 }
 
 /** Build a clean Markdown-quoted prompt from selected text on any web page. */
@@ -45,23 +46,38 @@ function getPendingStore(): chrome.storage.StorageArea | undefined {
 }
 
 /** Persist a pending selection prompt so a newly opened side panel can consume it. */
-export async function storePendingAskPrompt(text: string): Promise<void> {
+export async function storePendingAskPrompt(text: string, tabId?: number): Promise<void> {
   const store = getPendingStore();
   if (!store || !text.trim()) return;
-  const payload: PendingAskPrompt = { text, createdAt: Date.now() };
+  const payload: PendingAskPrompt = {
+    text,
+    createdAt: Date.now(),
+    ...(typeof tabId === 'number' ? { tabId } : {}),
+  };
   await store.set({ [PENDING_ASK_PROMPT_KEY]: payload }).catch(() => {});
 }
 
-/** Read and immediately clear any fresh pending selection prompt. */
-export async function consumePendingAskPrompt(): Promise<string | null> {
+/** Read and immediately clear any fresh pending selection prompt matching this tab. */
+export async function consumePendingAskPrompt(expectedTabId?: number): Promise<string | null> {
   const store = getPendingStore();
   if (!store) return null;
   try {
     const res = await store.get([PENDING_ASK_PROMPT_KEY]);
     const entry = res?.[PENDING_ASK_PROMPT_KEY];
     if (!entry) return null;
+    if (!isFreshPendingPrompt(entry)) {
+      await store.remove([PENDING_ASK_PROMPT_KEY]).catch(() => {});
+      return null;
+    }
+    if (
+      typeof expectedTabId === 'number' &&
+      typeof entry.tabId === 'number' &&
+      entry.tabId !== expectedTabId
+    ) {
+      return null;
+    }
     await store.remove([PENDING_ASK_PROMPT_KEY]).catch(() => {});
-    return isFreshPendingPrompt(entry) ? entry.text : null;
+    return entry.text;
   } catch {
     return null;
   }

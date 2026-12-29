@@ -1,5 +1,6 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
 import { consumePendingAskPrompt } from '../../lib/ask-selection';
+import { detectBrowserTarget } from '../../lib/browser-compat';
 import type { RUNTIME_ACTION } from '../../lib/messages';
 import { isExtensionOriginSender, type RuntimeSenderLike } from '../../lib/sender-guard';
 import type { ChatMessage } from '../types';
@@ -38,6 +39,7 @@ export interface RuntimeMessagePayload {
   action?: string;
   chatId?: string;
   projectId?: string;
+  tabId?: number;
   generating?: boolean;
   prompt?: string;
   text?: string;
@@ -52,6 +54,7 @@ export interface BridgeRuntimeRefs {
   logBufferRef: MutableRefObject<Record<string, string[]>>;
   logFlushTimerRef: MutableRefObject<ReturnType<typeof setTimeout> | null>;
   doneGuardRef: MutableRefObject<Record<string, number>>;
+  panelTabIdRef?: MutableRefObject<number | null>;
 }
 
 export function restoreResearchStatus(
@@ -141,9 +144,24 @@ function handleSyncProgressMsg(m: RuntimeMessagePayload, refs: BridgeRuntimeRefs
   refs.ctxRef.current.setSyncStatus(m.text || '');
 }
 
+function shouldAcceptPrefill(m: RuntimeMessagePayload, refs: BridgeRuntimeRefs): boolean {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false;
+  const myTabId = refs.panelTabIdRef?.current;
+  if (
+    typeof m.tabId === 'number' &&
+    typeof myTabId === 'number' &&
+    detectBrowserTarget() !== 'firefox' &&
+    m.tabId !== myTabId
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function handlePrefillChatMsg(m: RuntimeMessagePayload, refs: BridgeRuntimeRefs): void {
-  if (!m.text) return;
-  void consumePendingAskPrompt().catch(() => {});
+  if (!m.text || !shouldAcceptPrefill(m, refs)) return;
+  const expectedTabId = detectBrowserTarget() === 'firefox' ? undefined : m.tabId;
+  void consumePendingAskPrompt(expectedTabId).catch(() => {});
   refs.ctxRef.current.onPrefillChat?.(m.text);
 }
 
@@ -322,7 +340,7 @@ function openLifecyclePort(state: LifecyclePortState, tabId: number): void {
   }
 }
 
-export function connectSidepanelLifecyclePort(): () => void {
+export function connectSidepanelLifecyclePort(onTabResolved?: (tabId: number | null) => void): () => void {
   const state: LifecyclePortState = {
     port: null,
     timer: null,
@@ -335,8 +353,12 @@ export function connectSidepanelLifecyclePort(): () => void {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       if (state.disposed) return;
       const tabId = tabs?.[0]?.id;
-      if (typeof tabId !== 'number') return;
+      if (typeof tabId !== 'number') {
+        onTabResolved?.(null);
+        return;
+      }
       state.tabId = tabId;
+      onTabResolved?.(tabId);
       openLifecyclePort(state, tabId);
     });
   }
@@ -419,23 +441,41 @@ export async function pollResearchHealth(
   }
 }
 
+function consumeInitialAskPrompt(panelTabIdRef: MutableRefObject<number | null>, onPrefill?: (text: string) => void): void {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  const expectedTabId = detectBrowserTarget() === 'firefox' ? undefined : (panelTabIdRef.current ?? undefined);
+  void consumePendingAskPrompt(expectedTabId).then((text) => {
+    if (text) onPrefill?.(text);
+  });
+}
+
 export function useRuntimeBridge(args: UseRuntimeBridgeArgs): void {
   const ctxRef = useRef(args);
   ctxRef.current = args;
   const logBufferRef = useRef<Record<string, string[]>>({});
   const logFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const doneGuardRef = useRef<Record<string, number>>({});
+  const panelTabIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     restoreResearchStatus(ctxRef.current.setResearchLogs, ctxRef.current.setResearching);
-    void consumePendingAskPrompt().then((text) => {
-      if (text) ctxRef.current.onPrefillChat?.(text);
+    let consumedInitial = false;
+    const triggerConsume = () => {
+      if (consumedInitial) return;
+      consumedInitial = true;
+      consumeInitialAskPrompt(panelTabIdRef, (text) => ctxRef.current.onPrefillChat?.(text));
+    };
+    const disconnectLifecycle = connectSidepanelLifecyclePort((tabId) => {
+      panelTabIdRef.current = tabId;
+      triggerConsume();
     });
-    const disconnectLifecycle = connectSidepanelLifecyclePort();
+    if (typeof chrome === 'undefined' || typeof chrome.tabs?.query !== 'function' || typeof chrome.runtime?.connect !== 'function') {
+      triggerConsume();
+    }
     if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return disconnectLifecycle;
 
     const actionMap = buildRuntimeActionMap(ctxRef.current.runtimeAction);
-    const refs: BridgeRuntimeRefs = { ctxRef, logBufferRef, logFlushTimerRef, doneGuardRef };
+    const refs: BridgeRuntimeRefs = { ctxRef, logBufferRef, logFlushTimerRef, doneGuardRef, panelTabIdRef };
     const listener = (m: RuntimeMessagePayload, sender: chrome.runtime.MessageSender) => {
       dispatchRuntimeBridgeMessage(m, sender, chrome.runtime?.id || '', actionMap, refs);
     };

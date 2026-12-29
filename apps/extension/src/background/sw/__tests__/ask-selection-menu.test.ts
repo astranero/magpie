@@ -104,6 +104,51 @@ describe('ask-selection context menu integration', () => {
     expect(sendMessage).toHaveBeenCalledWith({
       action: RUNTIME_ACTION.PREFILL_CHAT_INPUT,
       text: stored.text,
+      tabId: 9,
     });
+  });
+
+  it('still calls chrome.sidePanel.open synchronously even when sidePanelOpen map is stale true', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    let menuClickHandler: ((info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab) => void) | undefined;
+    const open = vi.fn(() => Promise.resolve());
+    const setOptions = vi.fn(() => Promise.resolve());
+    const sendMessage = vi.fn(() => Promise.resolve());
+    const sessionSet = vi.fn(async () => {});
+
+    // Simulate stale open state after user closed Chromium panel via native X button
+    sidePanelOpen.set(14, true);
+
+    g.__BUILD_STAMP__ = 'test-build';
+    g.self = { setInterval: vi.fn(() => 1), addEventListener: vi.fn() };
+    g.chrome = {
+      offscreen: { hasDocument: vi.fn(async () => false) },
+      runtime: { id: 'ext-id', sendMessage, onInstalled: { addListener: vi.fn() } },
+      storage: {
+        onChanged: { addListener: vi.fn() },
+        session: { set: sessionSet, get: vi.fn(async () => ({})), remove: vi.fn(async () => {}) },
+        local: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) },
+      },
+      sidePanel: { setOptions, open },
+      tabs: { onRemoved: { addListener: vi.fn() } },
+      action: { onClicked: { addListener: vi.fn() } },
+      alarms: { get: vi.fn(), create: vi.fn(), onAlarm: { addListener: vi.fn() } },
+      contextMenus: {
+        onClicked: { addListener: vi.fn((cb) => { menuClickHandler = cb; }) },
+      },
+    };
+
+    initializeWorkerLifecycle();
+    menuClickHandler!(
+      { menuItemId: 'ask-selection', selectionText: 'Solid electrolyte interface' } as chrome.contextMenus.OnClickData,
+      { id: 14, title: 'Battery Review' } as chrome.tabs.Tab,
+    );
+
+    expect(open).toHaveBeenCalledWith({ tabId: 14 });
+    await new Promise<void>((r) => setImmediate(r));
+    expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      action: RUNTIME_ACTION.PREFILL_CHAT_INPUT,
+      tabId: 14,
+    }));
   });
 });

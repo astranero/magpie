@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   detectBrowserTarget,
+  openBrowserPanel,
   openOrToggleBrowserPanel,
   requestCollapsePanel,
 } from '../browser-compat';
@@ -89,5 +90,34 @@ describe('browser-compat cross-browser runtime adapter', () => {
     requestCollapsePanel(mockWindow as unknown as Window);
     expect(sidebarClose).toHaveBeenCalledTimes(1);
     expect(closeSpy).not.toHaveBeenCalled();
+  });
+
+  it('openBrowserPanel is idempotent across Chromium, Firefox, and Safari without toggling closed', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const onState = vi.fn();
+
+    // Chromium: always calls setOptions + open even if isKnownOpen=true
+    const crOpen = vi.fn().mockResolvedValue(undefined);
+    const crSetOptions = vi.fn().mockResolvedValue(undefined);
+    g.chrome = { sidePanel: { open: crOpen, setOptions: crSetOptions } };
+    delete g.browser;
+    expect(await openBrowserPanel(11, onState, true)).toBe(true);
+    expect(crOpen).toHaveBeenCalledWith({ tabId: 11 });
+
+    // Firefox: prefers sidebarAction.open() and never calls toggle()
+    const ffOpen = vi.fn().mockResolvedValue(undefined);
+    const ffToggle = vi.fn().mockResolvedValue(undefined);
+    g.chrome = {};
+    g.browser = { sidebarAction: { open: ffOpen, toggle: ffToggle } };
+    expect(await openBrowserPanel(11, onState, true)).toBe(true);
+    expect(ffOpen).toHaveBeenCalledTimes(1);
+    expect(ffToggle).not.toHaveBeenCalled();
+
+    // Safari: sends OPEN_INPAGE_DRAWER (never TOGGLE_INPAGE_DRAWER)
+    const sendMessage = vi.fn().mockResolvedValue({ open: true });
+    g.chrome = { tabs: { sendMessage } };
+    delete g.browser;
+    expect(await openBrowserPanel(11, onState, true)).toBe(true);
+    expect(sendMessage).toHaveBeenCalledWith(11, { action: 'OPEN_INPAGE_DRAWER' });
   });
 });

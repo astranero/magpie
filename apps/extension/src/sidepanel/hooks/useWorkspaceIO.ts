@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useRef } from 'react';
 import type { TFunction } from 'i18next';
 import i18n from '../../i18n';
-import { buildSavedNoteMarkdown, formatChatTranscriptMarkdown, type ExportableChatTurn } from '../../lib/chat-export';
+import {
+  buildSavedNoteMarkdown,
+  formatChatTranscriptMarkdown,
+  hasExportableChatContent,
+  type ExportableChatTurn,
+} from '../../lib/chat-export';
 import { contentHasTag } from '../../lib/frontmatter';
 import {
   buildMarkdownBundle,
   classifyDroppedFiles,
   collectMarkdownFromFileList,
   pickFilesViaInput,
+  stagePdfFilesAsBase64,
   triggerTextFileDownload,
 } from '../../lib/file-picker-fallback';
 import { collectDirectoryFiles, inlineRelativeImages } from '../../lib/import-helpers';
@@ -411,6 +417,29 @@ async function cleanupStagedOpfsBestEffort(names: readonly string[]): Promise<vo
   if (root) await cleanupOpfsEntries(root, names);
 }
 
+type StagedPdfPayload =
+  | { name: string; opfsName: string; size: number }
+  | { name: string; base64: string; size: number };
+
+async function stagePdfSourcesWithFallback(sources: PdfFileSource[]): Promise<StagedPdfPayload[]> {
+  if (typeof navigator === 'undefined' || typeof navigator.storage?.getDirectory !== 'function') {
+    return stagePdfFilesAsBase64(sources);
+  }
+  try {
+    return await streamPdfsToOpfs(sources);
+  } catch (err) {
+    if (err instanceof TypeError) {
+      return stagePdfFilesAsBase64(sources);
+    }
+    throw err;
+  }
+}
+
+function reportPdfImportError(err: unknown, showToast: ShowToastFn): void {
+  if ((err as { name?: string })?.name === 'AbortError') return;
+  showToast('error', err instanceof Error && err.message ? err.message : 'PDF import failed');
+}
+
 async function dispatchPdfSources(ctx: UseWorkspaceIOArgs, sources: PdfFileSource[]): Promise<void> {
   if (sources.length === 0) return;
   if (!ctx.activeProjectId) { ctx.showToast('error', 'No active session'); return; }
@@ -418,9 +447,9 @@ async function dispatchPdfSources(ctx: UseWorkspaceIOArgs, sources: PdfFileSourc
   let accepted = false;
   try {
     ctx.setImporting(true);
-    const files = await streamPdfsToOpfs(sources);
+    const files = await stagePdfSourcesWithFallback(sources);
     if (files.length === 0) return;
-    stagedNames = files.map((f) => f.opfsName);
+    stagedNames = files.flatMap((f) => ('opfsName' in f ? [f.opfsName] : []));
     const res = await msg('IMPORT_LOCAL_PDF', { projectId: ctx.activeProjectId, files });
     if (!res.success) {
       await cleanupStagedOpfsBestEffort(stagedNames);
@@ -432,7 +461,7 @@ async function dispatchPdfSources(ctx: UseWorkspaceIOArgs, sources: PdfFileSourc
     ctx.showToast('success', `📄 Sending ${files.length} PDF(s) for background parsing...`);
   } catch (err: unknown) {
     if (!accepted) await cleanupStagedOpfsBestEffort(stagedNames);
-    if ((err as { name?: string })?.name !== 'AbortError') ctx.showToast('error', 'PDF import failed');
+    reportPdfImportError(err, ctx.showToast);
   } finally {
     ctx.setImporting(false);
   }
@@ -453,30 +482,35 @@ export async function runImportPdfFiles(ctx: UseWorkspaceIOArgs): Promise<void> 
   }
 }
 
+async function importDroppedMarkdownFiles(ctx: UseWorkspaceIOArgs, markdown: File[]): Promise<void> {
+  ctx.setImporting(true);
+  try {
+    const files = await Promise.all(markdown.map(async (f) => ({ name: f.name, content: await f.text() })));
+    await runSendImportedFiles(ctx, files);
+  } catch {
+    ctx.showToast('error', 'Failed to read dropped markdown file(s)');
+  } finally {
+    ctx.setImporting(false);
+  }
+}
+
 export async function runImportDroppedFiles(
   ctx: UseWorkspaceIOArgs,
   dropped: File[],
   onAttachImage?: (file: File) => void | Promise<void>
 ): Promise<void> {
   const { markdown, pdfs, images, unsupported } = classifyDroppedFiles(dropped);
-  if (images.length > 0 && onAttachImage) {
-    await onAttachImage(images[0]);
-  }
-  if (markdown.length > 0) {
-    ctx.setImporting(true);
-    try {
-      const files = await Promise.all(
-        markdown.map(async (file) => ({ name: file.name, content: await file.text() }))
-      );
-      await runSendImportedFiles(ctx, files);
-    } finally {
-      ctx.setImporting(false);
+  const willImportDocs = markdown.length > 0 || pdfs.length > 0;
+  const attachedImage = images.length > 0 && Boolean(onAttachImage);
+  if (attachedImage) {
+    await onAttachImage!(images[0]);
+    if (images.length > 1 && !willImportDocs) {
+      ctx.showToast('info', `Attached ${images[0].name} (1 image per message — ${images.length - 1} extra skipped)`);
     }
   }
-  if (pdfs.length > 0) {
-    await dispatchPdfSources(ctx, pdfs);
-  }
-  if (markdown.length === 0 && pdfs.length === 0 && (images.length === 0 || !onAttachImage) && unsupported.length > 0) {
+  if (markdown.length > 0) await importDroppedMarkdownFiles(ctx, markdown);
+  if (pdfs.length > 0) await dispatchPdfSources(ctx, pdfs);
+  if (!willImportDocs && !attachedImage && (unsupported.length > 0 || images.length > 0)) {
     ctx.showToast('error', 'Drop .pdf, .md, or image files to add them to Vesper.');
   }
 }
@@ -509,7 +543,7 @@ export function runExportChatTranscript(
   ctx: UseWorkspaceIOArgs,
   messages: ExportableChatTurn[]
 ): void {
-  if (messages.length === 0) {
+  if (!hasExportableChatContent(messages)) {
     ctx.showToast('error', 'Nothing to export in this chat yet.');
     return;
   }
