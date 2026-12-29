@@ -1,28 +1,28 @@
 <div align="center">
 
-<img src="apps/extension/src/icons/icon128.png" width="88" alt="" />
+<img src="apps/extension/src/icons/icon128.png" width="88" alt="Vesper logo" />
 
-# Magpie
+# Vesper
 
-**Your research collector.**
+**Your research companion.**
 
-*A magpie gathers what glitters and keeps it somewhere safe. This one does it for
-reading: capture the page, keep the source, and every answer comes back with a
-thread you can pull.*
+*A local-first research workspace built into your browser side panel: capture
+pages and PDFs, search everything locally, and get grounded answers where every
+claim links straight back to the source passage.*
 
-[![Build](https://img.shields.io/github/actions/workflow/status/astranero/magpie/verify.yml?style=flat-square&label=build&labelColor=392C23&color=406D53)](https://github.com/astranero/magpie/actions/workflows/verify.yml)
-[![License](https://img.shields.io/badge/license-non--commercial-D15F2E?style=flat-square&labelColor=392C23)](LICENSE)
-[![Chrome MV3](https://img.shields.io/badge/chrome-MV3-CD7087?style=flat-square&labelColor=392C23)](ARCHITECTURE.md)
-[![Local first](https://img.shields.io/badge/data-stays%20local-406D53?style=flat-square&labelColor=392C23)](docs/SECURITY.md)
+[![Build](https://img.shields.io/github/actions/workflow/status/astranero/magpie/verify.yml?style=flat-square&label=build&labelColor=14161C&color=5E6AD2)](https://github.com/astranero/magpie/actions/workflows/verify.yml)
+[![License](https://img.shields.io/badge/license-non--commercial-4F5BD5?style=flat-square&labelColor=14161C)](LICENSE)
+[![Chrome MV3](https://img.shields.io/badge/chrome-MV3-7B8AFF?style=flat-square&labelColor=14161C)](ARCHITECTURE.md)
+[![Local first](https://img.shields.io/badge/data-stays%20local-2E9E6E?style=flat-square&labelColor=14161C)](docs/SECURITY.md)
 
 </div>
 
 ---
 
-A Chrome extension that turns your browser into a personal research library.
-Capture pages and PDFs, search everything you've collected, chat with your
-sources, and run multi-agent deep research — every claim traced back to the
-paragraph it came from.
+A Chrome extension that turns your browser into a focused, local-first research
+library. Capture pages and PDFs, search everything you've collected, chat with
+your sources, and run multi-agent deep research — every claim traced back to
+the exact paragraph it came from.
 
 ```
    capture  ─→  index  ─→  search  ─→  answer
@@ -32,7 +32,8 @@ paragraph it came from.
 ```
 
 Nothing leaves your machine except the model calls you configure. Embeddings,
-reranking, and the whole library run locally.
+reranking, and the entire library run locally. Existing **Magpie** libraries
+and settings migrate seamlessly into **Vesper** on first launch.
 
 ## Contents
 
@@ -45,35 +46,35 @@ reranking, and the whole library run locally.
 <table>
   <tr>
     <td align="center" width="33%">
-      <img src="docs/screenshots/chat-citations.png" alt="Grounded Chat with Markdown tables, KaTeX math, and inline citation chips" width="260" /><br />
+      <img src="docs/screenshots/chat-citations.png" alt="Vesper Grounded Chat in Obsidian Dark with Markdown tables, KaTeX math, inline citation chips, and floating composer" width="260" /><br />
       <strong>Grounded Chat &amp; Citations</strong><br />
-      <sub>Tables, KaTeX math, follow-ups, and clickable <code>[1]</code> <code>[2]</code> source chips</sub>
+      <sub>Tables, KaTeX math, follow-ups, clickable <code>[1]</code> <code>[2]</code> chips, and floating composer</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/document-reader.png" alt="Document Reader showing highlighted CITED source passage" width="260" /><br />
+      <img src="docs/screenshots/document-reader.png" alt="Vesper Document Reader showing highlighted CITED source passage" width="260" /><br />
       <strong>Source Traceability</strong><br />
-      <sub>Click any citation chip to jump directly to the <code>[CITED]</code> passage</sub>
+      <sub>Click any citation chip to jump directly to the highlighted <code>[CITED]</code> passage</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/research-plan.png" alt="In-chat Academic Research Plan card with Start and Cancel controls" width="260" /><br />
+      <img src="docs/screenshots/research-plan.png" alt="Vesper in-chat Academic Research Plan card with Start and Cancel controls" width="260" /><br />
       <strong>In-Chat Research Plans</strong><br />
       <sub>Refine <code>/research</code>, <code>/deepresearch</code>, and <code>/academic</code> plans before running</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="33%">
-      <img src="docs/screenshots/lore-library.png" alt="Lore Research Library showing Workspace and Global Lore tabs, search, and import tools" width="260" /><br />
-      <strong>Research Library (Lore)</strong><br />
-      <sub>Workspace &amp; Global Lore, full-text search, and <code>.md</code> / Folder / PDF import</sub>
+      <img src="docs/screenshots/sources-library.png" alt="Vesper Sources Library showing Workspace and All Sources tabs, search, and compact import controls" width="260" /><br />
+      <strong>Sources Library</strong><br />
+      <sub>Workspace &amp; All Sources, instant search, and <code>.md</code> / Folder / PDF import</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/theme-ghibli.png" alt="Studio Ghibli illustrated theme on Magpie starter chat view" width="260" /><br />
-      <strong>Illustrated Scenes (Ghibli)</strong><br />
-      <sub>Light, Dark, Village, and Ghibli palettes with instant switching</sub>
+      <img src="docs/screenshots/light-mode.png" alt="Vesper starter chat view in Crisp Daylight light mode" width="260" /><br />
+      <strong>Crisp Daylight Mode</strong><br />
+      <sub>Dark-first Obsidian precision + Crisp Light &amp; System themes with live switching</sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/settings-dark.png" alt="Settings view in Dark theme showing Appearance palettes and Language switcher" width="260" /><br />
-      <strong>Settings &amp; Ink Dark Mode</strong><br />
+      <img src="docs/screenshots/settings-appearance.png" alt="Vesper Settings view showing Appearance theme cards and Language switcher" width="260" /><br />
+      <strong>Settings &amp; Appearance</strong><br />
       <sub>BYOK, GitHub Copilot SSO, Local CLI companion, themes, and EN / FI UI</sub>
     </td>
   </tr>
@@ -88,9 +89,10 @@ reranking, and the whole library run locally.
 | **Ask** | Answers grounded in what you actually saved, with Auto / Sources / Web / General routing |
 | **Research** | Multi-stage agents: web, academic (arXiv, Semantic Scholar, OpenAlex, PubMed, CrossRef, HuggingFace), and news, cross-checked |
 | **Trace** | Every citation chip jumps straight back to the highlighted `[CITED]` source paragraph |
+| **Precision UI** | Zero-clutter 42px unified top bar, floating composer, Obsidian Dark + Crisp Light palettes, bundled Geist Variable typography |
 | **Providers** | Any OpenAI-compatible endpoint (OpenRouter, Ollama, OpenAI), GitHub Copilot SSO, or local CLIs (`claude`, `agy`, `copilot`, `gh`) via the loopback companion (`companion-mcp.js` v1.4) |
-| **Sync** | Optional two-way Google Drive sync — one subfolder per workspace, restores everything back after a reinstall |
-| **Themes & i18n** | 4 palettes (`Light`, `Dark`, `Village`, `Ghibli`) + English and Finnish (`Suomi`) interface |
+| **Sync & Migration** | Optional two-way Google Drive sync per workspace + automatic lossless migration from legacy Magpie databases and preferences |
+| **i18n** | English and Finnish (`Suomi`) interface with instant live switching |
 
 ## Quick start
 
@@ -111,12 +113,12 @@ Then load it:
 1. Open `chrome://extensions` (or `edge://extensions`)
 2. Turn on **Developer mode**
 3. **Load unpacked** → select `apps/extension/dist`
-4. Click the Magpie icon to open the side panel
+4. Click the Vesper icon (or press `Alt+V` / `Option+V`) to open the side panel
 
 > [!TIP]
 > **Installing with an AI agent?** Point it at
 > [.opencode/skill/install-magpie/SKILL.md](.opencode/skill/install-magpie/SKILL.md) —
-> a step-by-step guide it can follow to clone, build, and load Magpie.
+> a step-by-step guide it can follow to clone, build, and load Vesper.
 
 > [!NOTE]
 > **Windows:** if `node`/`npm` aren't on your `PATH`, install Node.js LTS
@@ -130,7 +132,7 @@ Then load it:
 | `/research <topic>` | Web search + cited report in ~30s |
 | `/deepresearch <topic>` | Multi-stage: web + academic + news, cross-checked |
 | `/academic <topic>` | Papers only (Semantic Scholar, OpenAlex, PubMed, CrossRef, arXiv, HuggingFace) |
-| `/recall <topic>` | Search your captured library (pull relevant docs from Global Lore) |
+| `/recall <topic>` | Search your captured library (pull relevant docs from All Sources) |
 | `/page <question>` | Ask about the current browser tab (not saved) |
 | `/analyze [focus]` | Analyze all workspace sources |
 | `/follow <url>` | Preview a link inside the panel — capture it if it's a keeper |
@@ -157,13 +159,14 @@ panel you talk to, and an offscreen document that does the heavy lifting.
 Service Worker              Side Panel              Offscreen
 ┌──────────────────┐     ┌──────────────────┐    ┌──────────────────┐
 │ Chat streaming   │     │ ChatView         │    │ PDF parser       │
-│ Research agents  │     │ Settings         │    │ HTML parser      │
-│ Capture pipeline │────▶│ LoreView         │    │ Embeddings (ONNX)│
+│ Research agents  │     │ SettingsView     │    │ HTML parser      │
+│ Capture pipeline │────▶│ Sources library  │    │ Embeddings (ONNX)│
 │ Auth (Copilot/   │     │ DocumentView     │    │ Reranker (ONNX)  │
 │   Google Drive)  │     │ Field log        │    │ Inference worker │
 └────────┬─────────┘     └──────────────────┘    └──────────────────┘
          │                                               │
          └────────────── IndexedDB ◄─────────────────────┘
+                        VesperDB (auto-migrates MagpieDB)
                         documents · chunks · chats · history
                         Orama vector index (in-memory)
 ```
@@ -178,6 +181,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full breakdown.
 | | |
 | :-- | :-- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Component map |
+| [apps/extension/DESIGN.md](apps/extension/DESIGN.md) | Vesper design system |
 | [docs/SECURITY.md](docs/SECURITY.md) | Trust model, CSP, egress |
 | [docs/STORAGE.md](docs/STORAGE.md) | IndexedDB schema |
 | [docs/CAPTURE.md](docs/CAPTURE.md) | Capture paths |

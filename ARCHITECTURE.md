@@ -1,4 +1,4 @@
-# Magpie — Architecture
+# Vesper — Architecture
 
 > Chrome MV3 extension: local-first research knowledge base with
 > citation-grounded chat and multi-agent staged deep research.
@@ -15,8 +15,8 @@ lifetime and capability:
 | **Service worker** (`src/background/`) | Ephemeral (~30 s idle kill) | Message router, capture orchestration, chat/research lifecycle, checkpointing |
 | **Offscreen document** (`src/offscreen/`) | Unbounded (`DOM_PARSER` reason) | Heavy compute: pdf.js parsing, HTML→markdown (Readability), embedding + reranker models (transformers.js) |
 | **Content script** (`src/content/`) | Bound to tab | DOM scraping (Readability + Turndown), YouTube transcripts |
-| **Side panel** (`src/sidepanel/`) | While open | React UI: Lore / Chat / Config views |
-| **Companion server** (`companion-mcp.js`, *optional*) | User-run Node process | Local loopback HTTP MCP bridge (`127.0.0.1:3920`) that runs allowlisted CLI binaries (`claude`, `agy`, `copilot`, `gh`, `echo`) without a shell (`shell: false`) plus pure-Node `detect_clis` — gated by Bearer auth (`MAGPIE_COMPANION_TOKEN` or ephemeral token) |
+| **Side panel** (`src/sidepanel/`) | While open | React UI: unified top-bar navigation for Chat / Sources / Settings views |
+| **Companion server** (`companion-mcp.js`, *optional*) | User-run Node process | Local loopback HTTP MCP bridge (`127.0.0.1:3920`) that runs allowlisted CLI binaries (`claude`, `agy`, `copilot`, `gh`, `echo`) without a shell (`shell: false`) plus pure-Node `detect_clis` — gated by Bearer auth (`VESPER_COMPANION_TOKEN`, legacy `MAGPIE_COMPANION_TOKEN`, or ephemeral token) |
 
 Communication: `chrome.runtime.sendMessage` for request/response,
 long-lived ports for chat streaming (`chat-stream`, also acts as SW
@@ -47,7 +47,7 @@ page/PDF/YouTube ──content script / offscreen──▶ markdown
   ▶ quality gate (anti-bot, paywall, thin, table-soup rejected)
   ▶ frontmatter (Obsidian-compatible YAML)
   ▶ chunker (heading/paragraph-aware, stable citation anchors d{id}.s{n}.p{n})
-  ▶ IndexedDB save (documents + chunks, vector-less first — BM25-searchable now)
+  ▶ IndexedDB save (`VesperDB`, auto-migrating legacy `MagpieDB` records; vector-less first — BM25-searchable now)
   ▶ background embeddings (384-dim, multilingual-e5-small in offscreen) backfilled
     onto the chunks; capture returns before this finishes (deferEmbed/pendingEmbed,
     resumed by resumePendingEmbeds() if the worker dies mid-backfill)
