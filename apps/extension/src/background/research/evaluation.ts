@@ -17,7 +17,7 @@ import {
   RESEARCH_LANGUAGE_RULE,
   stripModelBibliography,
 } from './prompts';
-import { withKeepAlive } from './runtime-state';
+import { throwIfAborted, withKeepAlive } from './runtime-state';
 import type { EvalDimensions, EvaluationResult, LlmChatFn } from './types';
 
 const EVAL_WEIGHTS: Record<keyof EvalDimensions, number> = {
@@ -89,15 +89,47 @@ function sliceReportForAudit(report: string): string {
   return reportSlice + '\n\n[… review excerpt ends here — the report continues; do NOT flag truncation or an abrupt ending.]';
 }
 
-function parseEvaluationResponse(res: string): EvaluationResult | null {
+function rethrowIfAborted(err: any, signal?: AbortSignal): void {
+  if (signal?.aborted) throwIfAborted(signal);
+  if (err?.name === 'AbortError' || err?.message === 'AbortError') throw err;
+}
+
+function normalizeEvalVerdict(v: unknown): EvaluationResult['verdict'] | null {
+  if (typeof v !== 'string') return null;
+  const norm = v.trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (norm === 'PASS' || norm === 'NEEDS_REVISION' || norm === 'FAIL') return norm;
+  return null;
+}
+
+function toStringList(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return v
+    .filter((item): item is string => typeof item === 'string')
+    .map(item => item.trim())
+    .filter(Boolean);
+}
+
+export function parseEvaluationResponse(res: string): EvaluationResult | null {
   const start = res.indexOf('{');
   const end = res.lastIndexOf('}');
-  if (start === -1 || end === -1) return null;
+  if (start === -1 || end <= start) return null;
   const parsed = JSON.parse(res.slice(start, end + 1));
-  if (!parsed.verdict || typeof parsed.score !== 'number') return null;
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const verdict = normalizeEvalVerdict(parsed.verdict);
+  if (!verdict || typeof parsed.score !== 'number' || !Number.isFinite(parsed.score)) return null;
+
   const weighted = weightedEvalScore(parsed.dimensions);
-  if (weighted !== null) parsed.score = weighted;
-  return parsed as EvaluationResult;
+  const result: EvaluationResult = {
+    verdict,
+    score: weighted !== null ? weighted : parsed.score,
+    strengths: toStringList(parsed.strengths),
+    weaknesses: toStringList(parsed.weaknesses),
+    flaggedSections: toStringList(parsed.flaggedSections),
+    recommendation: typeof parsed.recommendation === 'string' ? parsed.recommendation.trim() : '',
+  };
+  if (weighted !== null) result.dimensions = parsed.dimensions as EvalDimensions;
+  return result;
 }
 
 async function evaluateReport(opts: {
@@ -106,7 +138,9 @@ async function evaluateReport(opts: {
   llmChatFn: LlmChatFn;
   onProgress?: (status: string) => void;
   corpusHint?: string;
+  signal?: AbortSignal;
 }): Promise<EvaluationResult | null> {
+  if (opts.signal?.aborted) throwIfAborted(opts.signal);
   const sys = buildEvaluatorSystemPrompt(opts.topic, opts.corpusHint);
   try {
     const reportSlice = sliceReportForAudit(opts.report);
@@ -116,14 +150,18 @@ async function evaluateReport(opts: {
       opts.onProgress,
       30_000
     );
+    if (opts.signal?.aborted) throwIfAborted(opts.signal);
     return parseEvaluationResponse(res);
-  } catch {
+  } catch (err: any) {
+    rethrowIfAborted(err, opts.signal);
     return null;
   }
 }
 
 function formatHighPassBlock(ev: EvaluationResult): string {
-  const remaining = [...ev.weaknesses, ...(ev.recommendation ? [ev.recommendation] : [])]
+  const weaknesses = toStringList(ev.weaknesses);
+  const rec = typeof ev.recommendation === 'string' ? ev.recommendation.trim() : '';
+  const remaining = [...weaknesses, ...(rec ? [rec] : [])]
     .map(w => w.replace(/^⚠\s*/, '').trim())
     .filter(Boolean);
   if (remaining.length === 0) return '';
@@ -135,25 +173,28 @@ export function formatEvaluationBlock(ev: EvaluationResult, revised: boolean): s
   if (ev.verdict === 'PASS' && ev.score >= 8) return formatHighPassBlock(ev);
 
   const icon = ev.verdict === 'NEEDS_REVISION' ? '⚠️' : ev.verdict === 'PASS' ? '✅' : '❌';
+  const strengths = toStringList(ev.strengths);
+  const weaknesses = toStringList(ev.weaknesses);
+  const flaggedSections = toStringList(ev.flaggedSections);
   const lines = [
     '\n\n---\n',
     `#### ${icon} Quality audit: ${ev.verdict} (${ev.score}/10)${revised ? ' — after one revision pass' : ''}`,
     '',
-    `> ${ev.recommendation}`,
+    `> ${ev.recommendation || ''}`,
     '',
   ];
-  if (ev.dimensions) {
+  if (ev.dimensions && weightedEvalScore(ev.dimensions) !== null) {
     const d = ev.dimensions;
     lines.push(`*Coverage ${d.coverage} · Evidence ${d.evidence} · Depth ${d.depthPerSection} · Honesty ${d.epistemicHonesty} · Structure ${d.structure}*`, '');
   }
-  if (ev.strengths.length) {
-    lines.push('**Strengths:**', ...ev.strengths.map(s => `- ${s}`), '');
+  if (strengths.length) {
+    lines.push('**Strengths:**', ...strengths.map(s => `- ${s}`), '');
   }
-  if (ev.weaknesses.length) {
-    lines.push('**Weaknesses:**', ...ev.weaknesses.map(w => `- ⚠ ${w}`), '');
+  if (weaknesses.length) {
+    lines.push('**Weaknesses:**', ...weaknesses.map(w => `- ⚠ ${w}`), '');
   }
-  if (ev.flaggedSections.length) {
-    lines.push('**Sections flagged for revision:**', ...ev.flaggedSections.map(f => `- \`${f}\``), '');
+  if (flaggedSections.length) {
+    lines.push('**Sections flagged for revision:**', ...flaggedSections.map(f => `- \`${f}\``), '');
   }
   return lines.join('\n');
 }
@@ -165,8 +206,10 @@ async function reviseSynthesis(opts: {
   sourceContext: string;
   llmChatFn: LlmChatFn;
   onProgress: (status: string) => void;
+  signal?: AbortSignal;
 }): Promise<string> {
-  const { topic, synthesis, evaluation, sourceContext, llmChatFn, onProgress } = opts;
+  const { topic, synthesis, evaluation, sourceContext, llmChatFn, onProgress, signal } = opts;
+  if (signal?.aborted) throwIfAborted(signal);
   const flaggedLine = evaluation.flaggedSections.length
     ? `Flagged sections: ${evaluation.flaggedSections.join('; ')}`
     : '';
@@ -186,6 +229,7 @@ ${RESEARCH_LANGUAGE_RULE}
 ${RESEARCH_CITATION_RULES}`;
   const user = `ORIGINAL REPORT:\n\n${synthesis.slice(0, 24_000)}\n\nSOURCE EXCERPTS:\n\n${sourceContext.slice(0, 60_000)}${DATA_TRAILER}`;
   const revised = await withKeepAlive('[EVALUATING] Revising report', llmChatFn(sys, user), onProgress, 30_000);
+  if (signal?.aborted) throwIfAborted(signal);
   return revised.trim().length > 200 ? revised : synthesis;
 }
 
@@ -202,35 +246,60 @@ async function runFigureAudit(synthesis: string, onProgress: (s: string) => void
   }
 }
 
-async function faithfulnessPass(synthesis: string, onProgress: (s: string) => void): Promise<string> {
+async function faithfulnessPass(
+  synthesis: string,
+  onProgress: (s: string) => void,
+  signal?: AbortSignal
+): Promise<string> {
+  if (signal?.aborted) throwIfAborted(signal);
+  let out = synthesis;
   try {
     const fr = await verifyFaithfulness(synthesis, {
       rerank: async (claim, evidences) => {
+        if (signal?.aborted) throwIfAborted(signal);
         const res = await sendToOffscreen<{ ok: boolean; scores?: number[] }>(
           { action: 'OFFSCREEN_RERANK', query: claim, passages: evidences }
         ).catch(() => null);
+        if (signal?.aborted) throwIfAborted(signal);
         return res?.scores ?? evidences.map(() => 1);
       },
       classifyNli: async (pairs) => {
+        if (signal?.aborted) throwIfAborted(signal);
         const res = await sendToOffscreen<{ ok: boolean; results?: any[] }>(
           { action: 'OFFSCREEN_NLI', pairs }
         ).catch(() => null);
+        if (signal?.aborted) throwIfAborted(signal);
         return res?.results ?? pairs.map(() => ({ entailment: 1, neutral: 0, contradiction: 0 }));
       },
-      getChunkText: async a => (await getChunkByAnchor(a).catch(() => null))?.text ?? null,
+      getChunkText: async a => {
+        if (signal?.aborted) throwIfAborted(signal);
+        return (await getChunkByAnchor(a).catch(() => null))?.text ?? null;
+      },
     });
+    if (signal?.aborted) throwIfAborted(signal);
     if (fr.dropped > 0 && fr.dropped <= Math.ceil(fr.total * 0.25)) {
       onProgress(`[FAITHFULNESS] ${fr.verified}/${fr.total} citations verified — dropped ${fr.dropped} unsupported`);
-      return fr.text;
-    }
-    if (fr.dropped > 0) {
+      out = fr.text;
+    } else if (fr.dropped > 0) {
       onProgress(`[FAITHFULNESS] check skipped — flagged ${fr.dropped}/${fr.total} (over-broad, likely miscalibrated); keeping all citations`);
     } else if (fr.total > 0) {
       onProgress(`[FAITHFULNESS] all ${fr.total} citations verified`);
     }
-    await runFigureAudit(synthesis, onProgress);
-  } catch { /* verifier unavailable — keep the report as-is */ }
-  return synthesis;
+    await runFigureAudit(out, onProgress);
+    if (signal?.aborted) throwIfAborted(signal);
+  } catch (err: any) {
+    rethrowIfAborted(err, signal);
+    /* verifier unavailable — keep the report as-is */
+  }
+  return out;
+}
+
+function cleanRevisedSectionBody(raw: string): string {
+  let body = (raw || '').trim();
+  while (/^#{1,2}(?!#)\s+/.test(body)) {
+    body = body.replace(/^#{1,2}(?!#)\s+[^\n]*(?:\n+|$)/, '').trim();
+  }
+  return stripModelBibliography(body).trim();
 }
 
 async function reviseSingleFlaggedSection(
@@ -241,8 +310,10 @@ async function reviseSingleFlaggedSection(
     sourceContext: string;
     llmChatFn: LlmChatFn;
     onProgress: (status: string) => void;
+    signal?: AbortSignal;
   }
 ): Promise<string | null> {
+  if (opts.signal?.aborted) throwIfAborted(opts.signal);
   const shortHeading = sec.heading.replace(/^#+\s*/, '').slice(0, 40);
   const sys =
     `You are revising ONE SECTION of a research report on: "${opts.topic}" after a quality audit.\n` +
@@ -260,9 +331,13 @@ async function reviseSingleFlaggedSection(
     opts.llmChatFn(sys, user),
     opts.onProgress,
     30_000
-  ).catch(() => '');
+  ).catch((err: any) => {
+    rethrowIfAborted(err, opts.signal);
+    return '';
+  });
+  if (opts.signal?.aborted) throwIfAborted(opts.signal);
 
-  const body = (revised || '').trim();
+  const body = cleanRevisedSectionBody(revised);
   if (body.length < 100) return null;
   if (!revisionKeptCitations(sec.body, body)) {
     opts.onProgress(`[EVALUATING] ⚠ Revision of "${shortHeading}" dropped citations (${countCitations(sec.body)} → ${countCitations(body)}) — keeping the original`);
@@ -278,7 +353,9 @@ async function reviseFlaggedSections(opts: {
   sourceContext: string;
   llmChatFn: LlmChatFn;
   onProgress: (status: string) => void;
+  signal?: AbortSignal;
 }): Promise<string | null> {
+  if (opts.signal?.aborted) throwIfAborted(opts.signal);
   const { preamble, sections } = splitReportSections(opts.report);
   if (sections.length < 2) return null;
 
@@ -294,6 +371,7 @@ async function reviseFlaggedSections(opts: {
   let changed = 0;
 
   for (const i of flaggedIdx) {
+    if (opts.signal?.aborted) throwIfAborted(opts.signal);
     const newBody = await reviseSingleFlaggedSection(sections[i], opts);
     if (!newBody) continue;
     next[i] = { heading: sections[i].heading, body: newBody };
@@ -313,6 +391,7 @@ async function runSingleRevisionPass(
   ev: EvaluationResult,
   opts: EvaluateAndRefineOptions
 ): Promise<string> {
+  if (opts.signal?.aborted) throwIfAborted(opts.signal);
   const citesBefore = countCitations(current);
   const scoped = await reviseFlaggedSections({
     topic: opts.topic,
@@ -321,7 +400,12 @@ async function runSingleRevisionPass(
     sourceContext: opts.sourceContext,
     llmChatFn: opts.llmChatFn,
     onProgress: opts.onProgress,
-  }).catch(() => null);
+    signal: opts.signal,
+  }).catch((err: any) => {
+    rethrowIfAborted(err, opts.signal);
+    return null;
+  });
+  if (opts.signal?.aborted) throwIfAborted(opts.signal);
 
   const fallback = scoped ?? await reviseSynthesis({
     topic: opts.topic,
@@ -330,7 +414,12 @@ async function runSingleRevisionPass(
     sourceContext: opts.sourceContext,
     llmChatFn: opts.llmChatFn,
     onProgress: opts.onProgress,
-  }).catch(() => current);
+    signal: opts.signal,
+  }).catch((err: any) => {
+    rethrowIfAborted(err, opts.signal);
+    return current;
+  });
+  if (opts.signal?.aborted) throwIfAborted(opts.signal);
   const revised = stripModelBibliography(fallback);
 
   if (!scoped && citesBefore > 0 && !revisionKeptCitations(current, revised)) {
@@ -348,15 +437,17 @@ export interface EvaluateAndRefineOptions {
   evaluatorFn: LlmChatFn;
   onProgress: (s: string) => void;
   corpusHint?: string;
+  signal?: AbortSignal;
 }
 
 /** Run faithfulness check, external LLM audit, and up to two bounded revision passes. */
 export async function evaluateAndRefine(opts: EvaluateAndRefineOptions): Promise<string> {
   const PASS_SCORE = 8;
   const MAX_REVISIONS = 2;
+  if (opts.signal?.aborted) throwIfAborted(opts.signal);
 
   crumb('eval', 'faithfulness pass', {});
-  const verified = await faithfulnessPass(opts.synthesis, opts.onProgress);
+  const verified = await faithfulnessPass(opts.synthesis, opts.onProgress, opts.signal);
   let current = stripModelBibliography(verified);
 
   crumb('eval', 'evaluate start', {});
@@ -367,11 +458,13 @@ export async function evaluateAndRefine(opts: EvaluateAndRefineOptions): Promise
     llmChatFn: opts.evaluatorFn,
     onProgress: opts.onProgress,
     corpusHint: opts.corpusHint,
-  }).catch(() => null);
+    signal: opts.signal,
+  });
   if (!ev) return current;
   opts.onProgress(`[EVALUATING] Verdict: ${formatVerdictLabel(ev)} (${ev.score}/10) — ${ev.recommendation}`);
 
   for (let pass = 1; pass <= MAX_REVISIONS; pass++) {
+    if (opts.signal?.aborted) throwIfAborted(opts.signal);
     if (ev.verdict === 'PASS' || ev.score >= PASS_SCORE) break;
     opts.onProgress(`[EVALUATING] Revising report to reach ${PASS_SCORE}/10 (pass ${pass}/${MAX_REVISIONS})…`);
     const revised = await runSingleRevisionPass(current, ev, opts);
@@ -383,12 +476,14 @@ export async function evaluateAndRefine(opts: EvaluateAndRefineOptions): Promise
       llmChatFn: opts.evaluatorFn,
       onProgress: opts.onProgress,
       corpusHint: opts.corpusHint,
-    }).catch(() => null);
+      signal: opts.signal,
+    });
     if (!next) break;
     ev = next;
     opts.onProgress(`[EVALUATING] Post-revision verdict: ${formatVerdictLabel(ev)} (${ev.score}/10)`);
   }
 
+  if (opts.signal?.aborted) throwIfAborted(opts.signal);
   if (ev.verdict !== 'PASS' || ev.score < 8) {
     opts.onProgress(`[AUDIT] ${ev.verdict} (${ev.score}/10) — ${ev.recommendation}`);
   }

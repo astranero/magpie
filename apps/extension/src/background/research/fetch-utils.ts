@@ -42,7 +42,8 @@ const MAX_FETCH_BYTES = 8 * 1024 * 1024; // 8 MB
 
 function isSupportedTextContentType(type: string): boolean {
   if (!type) return true;
-  return type.includes('html') || type.includes('text') || type.includes('xml');
+  const lower = type.toLowerCase();
+  return lower.includes('html') || lower.includes('text') || lower.includes('xml');
 }
 
 async function readStreamCapped(
@@ -180,13 +181,36 @@ async function getS2AuthHeaders(): Promise<{ headers: Record<string, string>; ha
   return { headers, hasApiKey };
 }
 
+let s2CooldownUntilMs = 0;
+
+export function resetS2Cooldown(): void {
+  s2CooldownUntilMs = 0;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throwIfAborted(signal);
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject((signal as any)?.reason || new Error('AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function computeS2RetryWaitMs(response: Response | null, attempt: number, delays: number[]): number {
   const retryHeaderMs = parseRetryAfterMs(response?.headers?.get('retry-after'), 12_000);
-  return retryHeaderMs !== null ? retryHeaderMs : delays[attempt];
+  return retryHeaderMs !== null && retryHeaderMs > 0 ? retryHeaderMs : delays[attempt];
 }
 
 /**
- * Semantic Scholar Graph API fetch with Retry-After and authenticated-key fast path.
+ * Semantic Scholar Graph API fetch with Retry-After, shared 429 cooldown,
+ * abort-aware sleep, and authenticated-key fast path.
  */
 export async function s2Fetch(url: string, signal?: AbortSignal): Promise<any> {
   const { headers, hasApiKey } = await getS2AuthHeaders();
@@ -194,13 +218,17 @@ export async function s2Fetch(url: string, signal?: AbortSignal): Promise<any> {
   let response: Response | null = null;
 
   for (let attempt = 0; attempt < delays.length; attempt++) {
-    if (attempt > 0) {
-      const waitMs = computeS2RetryWaitMs(response, attempt, delays);
-      if (waitMs > 0) await new Promise(r => setTimeout(r, waitMs));
-    }
+    if (signal?.aborted) throwIfAborted(signal);
+    const cooldownWait = s2CooldownUntilMs - Date.now();
+    if (cooldownWait > 0) await sleepWithAbort(cooldownWait, signal);
     if (signal?.aborted) throwIfAborted(signal);
     response = await fetch(url, { signal: apiSignal(signal), headers });
     if (response.status !== 429) break;
+    const nextIdx = Math.min(attempt + 1, delays.length - 1);
+    const waitMs = computeS2RetryWaitMs(response, nextIdx, delays);
+    if (waitMs > 0) {
+      s2CooldownUntilMs = Math.max(s2CooldownUntilMs, Date.now() + waitMs);
+    }
   }
   return assertFetchOk(response, 'Semantic Scholar').json();
 }

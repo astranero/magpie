@@ -3,7 +3,7 @@
 // ─────────────────────────────────────────────
 
 import {
-  saveDocument, getDocument, linkDocumentToProject, saveDocImages, embedChunksForDoc
+  saveDocument, getDocument, linkDocumentToProject, embedChunksForDoc
 } from '../../lib/db';
 import { chunkDocument, makeDocShortId } from '../../lib/chunker';
 import { buildFrontmatter, hasFrontmatter } from '../../lib/frontmatter';
@@ -17,10 +17,14 @@ import {
 } from '../../lib/pdf-parser';
 import { scrapeUrl } from '../deep-researcher';
 import { notifyImportProgress, notifySidepanelSync, flashBadge } from './state';
-import { dataUrlToBlob, fetchViaJina, imageToText, resolveLinkTarget, urlIsPdf } from './media-utils';
+import { fetchViaJina, imageToText, resolveLinkTarget, urlIsPdf } from './media-utils';
 import { scrapeTabViaContentScript, type ScrapedPage } from './page-context';
 import { handleSyncToDrive } from './drive-sync';
 import { synthesizeYouTubeCapture } from './youtube-synthesis';
+import {
+  pdfTitleFromUrl, stripPdfPageHeaders, derivePdfTabTitle,
+  persistDocImages, removeOpfsEntry, parseImageOcrOutput
+} from './capture-import-helpers';
 
 interface FetchedLinkPage {
   title: string;
@@ -49,7 +53,7 @@ function storeLinkPreview(url: string, page: FetchedLinkPage): void {
 
 async function fetchPdfLinkPage(url: string): Promise<FetchedLinkPage> {
   const markdown = await pdfUrlToBody(url);
-  const title = decodeURIComponent(url.split('/').pop() || url).replace(/\.pdf.*$/i, '') || url;
+  const title = pdfTitleFromUrl(url, url);
   const wordCount = markdown.split(/\s+/).filter(Boolean).length;
   return { title, url, markdown, wordCount, isPdf: true };
 }
@@ -126,17 +130,6 @@ export async function handleCapture(request: Record<string, unknown>): Promise<R
   return captureTab(tab, explicitProjectId);
 }
 
-async function persistDocImages(docId: string, images?: EmbeddedImage[]): Promise<void> {
-  if (!images?.length) return;
-  const blobs = await Promise.all(images.map(async im => ({
-    imgId: im.imgId,
-    blob: await dataUrlToBlob(im.dataUrl),
-    width: im.width,
-    height: im.height,
-  })));
-  await saveDocImages(docId, blobs).catch(e => console.warn('saveDocImages failed', e));
-}
-
 async function runBackgroundEmbed(
   docId: string,
   linkTarget: string | null,
@@ -197,7 +190,7 @@ async function saveCapturedWebPage(
 
   const docShortId = makeDocShortId(crypto.randomUUID?.() ?? `${Date.now()}`);
   const chunks = chunkDocument({ docShortId, content: fullMarkdown });
-  const { id: docId } = await saveDocument({
+  const { id: docId, isDuplicate } = await saveDocument({
     title: scraped.title,
     url: scraped.url,
     content: fullMarkdown,
@@ -209,15 +202,16 @@ async function saveCapturedWebPage(
 
   if (linkTarget) await linkDocumentToProject(linkTarget, docId);
 
-  if (scraped.kind === 'youtube') {
-    void runYouTubePostCapture(docId, linkTarget, scraped);
-  } else {
-    void runBackgroundEmbed(docId, linkTarget);
+  if (!isDuplicate) {
+    if (scraped.kind === 'youtube') {
+      void runYouTubePostCapture(docId, linkTarget, scraped);
+    } else {
+      void runBackgroundEmbed(docId, linkTarget);
+    }
+    handleSyncToDrive().catch(() => {});
   }
 
-  handleSyncToDrive().catch(() => {});
-
-  return { docId, title: scraped.title, chunkCount: chunks.length, linkedTo: linkTarget };
+  return { docId, title: scraped.title, chunkCount: chunks.length, linkedTo: linkTarget, isDuplicate: !!isDuplicate };
 }
 
 export async function captureTab(tab: chrome.tabs.Tab, explicitProjectId: string | null): Promise<Record<string, unknown>> {
@@ -244,10 +238,6 @@ export async function captureTab(tab: chrome.tabs.Tab, explicitProjectId: string
   }
 
   return saveCapturedWebPage(tab, scraped, linkTarget);
-}
-
-function stripPdfPageHeaders(body: string): string {
-  return body.replace(/## Page \d+/g, '').replace(/\*\(no extractable text\)\*/g, '').trim();
 }
 
 function sendExtractPdfMessage(tabId: number, url: string): Promise<any> {
@@ -281,13 +271,6 @@ async function fetchPdfBodyViaJina(url: string, pdfImages: EmbeddedImage[]): Pro
   }
   pdfImages.length = 0;
   return md;
-}
-
-function derivePdfTabTitle(tab: chrome.tabs.Tab, url: string): string {
-  if (tab.title && tab.title.trim() && tab.title !== url) {
-    return tab.title.replace(/\.pdf$/i, '').trim();
-  }
-  return decodeURIComponent(url.split('/').pop() || 'PDF').replace(/\.pdf.*$/i, '');
 }
 
 async function capturePdfUrl(projectId: string | null, tab: chrome.tabs.Tab): Promise<Record<string, unknown>> {
@@ -402,10 +385,7 @@ async function importSingleLocalMd(projectId: string, file: { name: string; cont
     title, url: '', content, capturedAt: new Date().toISOString(), favicon: '', wordCount, syncedToDrive: false
   }, chunks);
 
-  if (extracted.length) {
-    const blobs = await Promise.all(extracted.map(async im => ({ imgId: im.imgId, blob: await dataUrlToBlob(im.dataUrl) })));
-    await saveDocImages(docId, blobs).catch(e => console.warn('saveDocImages failed', e));
-  }
+  await persistDocImages(docId, extracted);
   await linkDocumentToProject(projectId, docId);
   await addChunksToVectorStore(projectId, savedChunks);
 }
@@ -436,16 +416,20 @@ async function importOneLocalPdf(
   file: { name: string; opfsName: string; size: number }
 ): Promise<void> {
   const title = file.name.replace(/\.pdf$/i, '');
-  if (file.size > 0 && file.size < 16_384) {
-    throw new Error(`only ${file.size} bytes — this looks like a shortcut/alias to the real file; open its location and pick the original`);
+  try {
+    if (file.size > 0 && file.size < 16_384) {
+      throw new Error(`only ${file.size} bytes — this looks like a shortcut/alias to the real file; open its location and pick the original`);
+    }
+    const pdfImages: EmbeddedImage[] = [];
+    const body = await pdfOpfsToBody(file.opfsName, file.size, imageToText, false, pdfImages);
+    const content = buildFrontmatter({
+      title, type: 'pdf', source: 'local-pdf',
+      wordCount: body.split(/\s+/).filter(Boolean).length
+    }) + body;
+    await saveProcessedDoc(projectId, title, content, pdfImages);
+  } finally {
+    await removeOpfsEntry(file.opfsName);
   }
-  const pdfImages: EmbeddedImage[] = [];
-  const body = await pdfOpfsToBody(file.opfsName, file.size, imageToText, false, pdfImages);
-  const content = buildFrontmatter({
-    title, type: 'pdf', source: 'local-pdf',
-    wordCount: body.split(/\s+/).filter(Boolean).length
-  }) + body;
-  await saveProcessedDoc(projectId, title, content, pdfImages);
 }
 
 async function processLocalImportBatch<T extends { name: string }>(params: {
@@ -454,10 +438,21 @@ async function processLocalImportBatch<T extends { name: string }>(params: {
   completeType: string;
   activeStatus: string;
   beforeAll?: () => Promise<void>;
+  onBeforeAllError?: (files: T[]) => Promise<void>;
   processOne: (file: T) => Promise<void>;
 }): Promise<void> {
-  const { files, progressType, completeType, activeStatus, beforeAll, processOne } = params;
-  if (beforeAll) await beforeAll();
+  const { files, progressType, completeType, activeStatus, beforeAll, onBeforeAllError, processOne } = params;
+  if (beforeAll) {
+    try {
+      await beforeAll();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (onBeforeAllError) await onBeforeAllError(files).catch(() => {});
+      notifyImportProgress({ type: completeType, imported: 0, total: files.length, errors: [msg] });
+      notifySidepanelSync();
+      return;
+    }
+  }
   let imported = 0;
   const errors: string[] = [];
 
@@ -490,29 +485,12 @@ export async function handleImportLocalPdf(request: Record<string, unknown>): Pr
     completeType: 'pdf-complete',
     activeStatus: 'parsing',
     beforeAll: () => ensureOffscreenDoc(),
+    onBeforeAllError: async (batch) => {
+      await Promise.all(batch.map(f => removeOpfsEntry(f.opfsName)));
+    },
     processOne: (file) => importOneLocalPdf(projectId, file),
   }).catch(err => console.error('Async PDF import failed:', err));
   return { accepted: true, total: files.length };
-}
-
-function parseImageOcrOutput(raw: string, fileName: string): { title: string; body: string } {
-  let title: string;
-  let body: string;
-  const titleMatch = raw.match(/^TITLE:\s*(.+)/i);
-  if (titleMatch) {
-    title = titleMatch[1].trim().replace(/^["']|["']$/g, '');
-    body = raw.slice(titleMatch[0].length).replace(/^[\s-]+/, '').trim();
-  } else {
-    const headingMatch = raw.match(/^#+\s+(.+)/m);
-    const sentenceMatch = raw.match(/^([A-Z][^.!?]{10,80}[.!?])/m);
-    title = headingMatch?.[1]
-      || sentenceMatch?.[1]
-      || raw.slice(0, 60).replace(/\s+/g, ' ').trim()
-      || fileName.replace(/\.(png|jpe?g|gif|webp|avif)$/i, '');
-    body = raw;
-  }
-  if (title.length > 80) title = title.slice(0, 77) + '...';
-  return { title, body };
 }
 
 async function importOneLocalImage(projectId: string, file: { name: string; dataUrl: string }): Promise<void> {

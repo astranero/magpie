@@ -116,14 +116,36 @@ describe('deeper-stage runStageSynthesisAndReflect abort propagation (FILE-22-FI
     expect(mocks.indexResearchDoc).not.toHaveBeenCalled();
   });
 
-  it('still degrades gracefully to false on non-abort synthesis errors', async () => {
+  it('still degrades gracefully to false on non-abort synthesis errors and records gatheredDocIds + resets phase (FILE-22-FILE-22-2)', async () => {
     const controller = new AbortController();
     mocks.synthesizeStageBrief.mockRejectedValue(new Error('HTTP 502 Bad Gateway'));
 
     const { state, progress } = makeState(controller.signal);
-    const stoppedEarly = await runStageSynthesisAndReflect(1, ['doc-1'], state);
+    const stoppedEarly = await runStageSynthesisAndReflect(1, ['doc-1', 'doc-2', 'doc-1'], state);
     expect(stoppedEarly).toBe(false);
     expect(progress.some(p => p.includes('Brief synthesis failed: HTTP 502 Bad Gateway'))).toBe(true);
     expect(progress.some(p => p.includes('No brief generated'))).toBe(true);
+    expect(Array.from(state.gatheredDocIds)).toEqual(['doc-1', 'doc-2']);
+    expect(mocks.updateJob).toHaveBeenLastCalledWith(expect.objectContaining({
+      phase: 'gathering',
+      currentStage: 1,
+      gatheredDocIds: ['doc-1', 'doc-2'],
+    }));
+  });
+
+  it('persists gatheredDocIds and restores phase=gathering when brief returns empty string (FILE-22-FILE-22-2)', async () => {
+    mocks.synthesizeStageBrief.mockResolvedValue('');
+
+    const { state } = makeState();
+    state.gatheredDocIds.add('prior-doc');
+    const stoppedEarly = await runStageSynthesisAndReflect(2, ['stage2-doc'], state);
+
+    expect(stoppedEarly).toBe(false);
+    expect(Array.from(state.gatheredDocIds)).toEqual(['prior-doc', 'stage2-doc']);
+    expect(mocks.updateJob).toHaveBeenLastCalledWith(expect.objectContaining({
+      phase: 'gathering',
+      currentStage: 2,
+      gatheredDocIds: ['prior-doc', 'stage2-doc'],
+    }));
   });
 });

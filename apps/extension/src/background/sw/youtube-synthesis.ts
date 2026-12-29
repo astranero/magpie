@@ -2,11 +2,12 @@
 // YouTube Transcript Background Synthesis
 // ─────────────────────────────────────────────
 
-import { isPrimaryCapture, listDocuments, listProjects, updateDocumentContent, type StoredDocument } from '../../lib/db';
+import { findDocumentIds, getDocument, isPrimaryCapture, listProjects, updateDocumentContent, type StoredDocument } from '../../lib/db';
 import { chunkDocument, makeDocShortId } from '../../lib/chunker';
 import { buildFrontmatter, contentHasTag, parseFrontmatterFields, splitFrontmatter } from '../../lib/frontmatter';
 import { addChunksToVectorStore, invalidateDocInVectorStore } from '../../lib/vector-store';
 import { chatWithCustom } from '../llm-client';
+import { handleSyncToDrive } from './drive-sync';
 
 const synthesizingDocIds = new Set<string>();
 
@@ -34,6 +35,7 @@ export interface SynthesizeYouTubeParams {
   author: string;
   url: string;
   rawMarkdown: string;
+  skipDriveSync?: boolean;
 }
 
 export function buildSynthesizedMarkdown(params: SynthesizeYouTubeParams, synthesis: string): string {
@@ -82,9 +84,9 @@ async function reindexSynthesizedDoc(
  * with executive summary, key tools/concepts, costs/mistakes, and actionable advice.
  * Updates IndexedDB content, re-chunks, re-embeds, and updates the vector store.
  */
-export async function synthesizeYouTubeCapture(params: SynthesizeYouTubeParams): Promise<void> {
+export async function synthesizeYouTubeCapture(params: SynthesizeYouTubeParams): Promise<boolean> {
   const { docId, linkTarget, title, author, url, rawMarkdown } = params;
-  if (synthesizingDocIds.has(docId)) return;
+  if (synthesizingDocIds.has(docId)) return false;
   synthesizingDocIds.add(docId);
   try {
     console.log('[YOUTUBE SYNTHESIS] Starting background synthesis:', title, docId);
@@ -97,14 +99,17 @@ export async function synthesizeYouTubeCapture(params: SynthesizeYouTubeParams):
     const synthesis = await chatWithCustom(YOUTUBE_SYNTHESIS_SYSTEM_PROMPT, [], userPrompt);
     if (!synthesis || synthesis.trim().length < 50) {
       console.warn('[YOUTUBE SYNTHESIS] Empty synthesis result, keeping raw capture:', docId);
-      return;
+      return false;
     }
 
     const fullMarkdown = buildSynthesizedMarkdown(params, synthesis);
     const chunkCount = await reindexSynthesizedDoc(docId, linkTarget, fullMarkdown);
     console.log('[YOUTUBE SYNTHESIS] Synthesized and re-indexed:', title, docId, 'chunks:', chunkCount);
+    if (!params.skipDriveSync) handleSyncToDrive().catch(() => {});
+    return true;
   } catch (e) {
     console.warn('[YOUTUBE SYNTHESIS] Background synthesis failed:', docId, e);
+    return false;
   } finally {
     synthesizingDocIds.delete(docId);
   }
@@ -165,26 +170,29 @@ function extractYouTubeAuthor(content: string | undefined): string {
  */
 export async function synthesizePendingYouTubeDocs(): Promise<number> {
   try {
-    const docs = await listDocuments();
-    const youtubeDocs = docs.filter(isUnsynthesizedYouTubeDoc);
-    if (youtubeDocs.length === 0) return 0;
+    const pendingIds = await findDocumentIds(isUnsynthesizedYouTubeDoc);
+    if (pendingIds.length === 0) return 0;
 
-    console.log('[YOUTUBE SYNTHESIS] Found un-synthesized YouTube docs:', youtubeDocs.length);
+    console.log('[YOUTUBE SYNTHESIS] Found un-synthesized YouTube docs:', pendingIds.length);
     const projects = await listProjects().catch(() => []);
 
     let count = 0;
-    for (const doc of youtubeDocs) {
+    for (const docId of pendingIds) {
+      const doc = await getDocument(docId);
+      if (!doc || !isUnsynthesizedYouTubeDoc(doc)) continue;
       const linkTarget = projects.find(p => p.documentIds?.includes(doc.id))?.id || null;
-      await synthesizeYouTubeCapture({
+      const succeeded = await synthesizeYouTubeCapture({
         docId: doc.id,
         linkTarget,
         title: doc.title,
         author: extractYouTubeAuthor(doc.content),
         url: doc.url,
-        rawMarkdown: doc.content
+        rawMarkdown: doc.content,
+        skipDriveSync: true,
       });
-      count++;
+      if (succeeded) count++;
     }
+    if (count > 0) handleSyncToDrive().catch(() => {});
     return count;
   } catch (e) {
     console.warn('[YOUTUBE SYNTHESIS] Error checking pending YouTube docs:', e);

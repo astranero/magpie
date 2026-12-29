@@ -2,7 +2,7 @@
 // Library Re-indexing & Embedding-Model Migration
 // ─────────────────────────────────────────────
 
-import { listDocuments, getChunksForDoc, replaceChunksForDoc } from '../../lib/db';
+import { getDocument, getDocumentCount, listDocumentIds, getChunksForDoc, replaceChunksForDoc } from '../../lib/db';
 import { chunkDocument, makeDocShortId } from '../../lib/chunker';
 import { needsReembed } from '../../lib/reindex-helper';
 import { resetAllSessionIndexes } from '../../lib/vector-store';
@@ -10,9 +10,15 @@ import { sendToOffscreen } from '../../lib/offscreen-client';
 import { crumb } from '../../lib/crash-log';
 
 let reindexRunning = false;
+let pendingEmbeddingMigration = false;
+let migrationRunning = false;
 const REINDEX_EMBED_BATCH = 64;
 const EMBED_MODEL_STORAGE_KEY = 'magpie-embedding-model';
 const CURRENT_EMBED_MODEL = 'multilingual-e5-small';
+
+function formatReindexError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 async function embedRawChunksBatched(texts: string[]): Promise<{ embeddings: (number[] | undefined)[]; hadFailure: boolean }> {
   const embeddings: (number[] | undefined)[] = [];
@@ -50,37 +56,87 @@ async function reindexSingleDocument(
   return hadFailure ? 'failed' : 'reindexed';
 }
 
+async function processDocumentIdForReindex(
+  docId: string,
+  forceReembed: boolean,
+  total: number,
+  counts: { done: number; skipped: number; failed: number },
+  ch: BroadcastChannel
+): Promise<void> {
+  let title = docId;
+  try {
+    const doc = await getDocument(docId);
+    if (!doc) {
+      counts.skipped++;
+      counts.done++;
+      return;
+    }
+    title = doc.title;
+    const outcome = await reindexSingleDocument(doc, forceReembed);
+    if (outcome === 'skipped') counts.skipped++;
+    if (outcome === 'failed') counts.failed++;
+    counts.done++;
+    ch.postMessage({
+      type: 'reindex-progress', done: counts.done, total, title,
+      ...(outcome === 'skipped' && doc.content ? { skipped: true } : {})
+    });
+  } catch (e: unknown) {
+    counts.failed++;
+    counts.done++;
+    ch.postMessage({
+      type: 'reindex-progress', done: counts.done, total, title, error: formatReindexError(e)
+    });
+  }
+}
+
+async function runEmbeddingMigrationPass(): Promise<void> {
+  if (migrationRunning) return;
+  if (reindexRunning) {
+    pendingEmbeddingMigration = true;
+    return;
+  }
+  reindexRunning = true;
+  migrationRunning = true;
+  try {
+    const result = await runReindexPass(true);
+    if (result.failed === 0) {
+      await chrome.storage.local.set({ [EMBED_MODEL_STORAGE_KEY]: CURRENT_EMBED_MODEL });
+    }
+  } catch (e) {
+    console.warn('[SW] embedding-model migration pass failed', e);
+  } finally {
+    migrationRunning = false;
+  }
+}
+
 export async function runReindexPass(forceReembed: boolean): Promise<{ done: number; skipped: number; failed: number; total: number }> {
-  const ch = new BroadcastChannel('ai_research_assistant_import');
+  reindexRunning = true;
+  let ch: BroadcastChannel | null = null;
   const keepAlive = setInterval(() => { chrome.runtime.getPlatformInfo?.().catch(() => {}); }, 20000);
   try {
-    const docs = await listDocuments();
-    let done = 0;
-    let skipped = 0;
-    let failed = 0;
-    for (const doc of docs) {
-      try {
-        const outcome = await reindexSingleDocument(doc, forceReembed);
-        if (outcome === 'skipped') skipped++;
-        if (outcome === 'failed') failed++;
-        done++;
-        ch.postMessage({
-          type: 'reindex-progress', done, total: docs.length, title: doc.title,
-          ...(outcome === 'skipped' && doc.content ? { skipped: true } : {})
-        });
-      } catch (e: any) {
-        failed++;
-        ch.postMessage({ type: 'reindex-progress', done, total: docs.length, title: doc.title, error: e.message });
-      }
+    ch = new BroadcastChannel('ai_research_assistant_import');
+    const docIds = await listDocumentIds();
+    const counts = { done: 0, skipped: 0, failed: 0 };
+    for (const docId of docIds) {
+      await processDocumentIdForReindex(docId, forceReembed, docIds.length, counts, ch);
       await new Promise(r => setTimeout(r, 0));
     }
     resetAllSessionIndexes();
-    ch.postMessage({ type: 'reindex-complete', done, skipped, failed, total: docs.length });
-    return { done, skipped, failed, total: docs.length };
+    ch.postMessage({ type: 'reindex-complete', ...counts, total: docIds.length });
+    return { ...counts, total: docIds.length };
+  } catch (e: unknown) {
+    const errMsg = formatReindexError(e);
+    console.warn('[SW] reindex pass failed:', e);
+    ch?.postMessage({ type: 'reindex-progress', done: 0, total: 0, title: 'Library', error: errMsg });
+    return { done: 0, skipped: 0, failed: 1, total: 0 };
   } finally {
     clearInterval(keepAlive);
     reindexRunning = false;
-    ch.close();
+    ch?.close();
+    if (pendingEmbeddingMigration && !migrationRunning) {
+      pendingEmbeddingMigration = false;
+      queueMicrotask(() => { void runEmbeddingMigrationPass(); });
+    }
   }
 }
 
@@ -88,31 +144,31 @@ export async function handleReindexLibrary(request?: Record<string, unknown>): P
   if (reindexRunning) return { success: false, error: 'Re-index already running' };
   reindexRunning = true;
   const forceReembed = request?.force === true;
-  void runReindexPass(forceReembed);
+  void runReindexPass(forceReembed).catch((e) => {
+    console.warn('[SW] unhandled reindex failure:', e);
+  });
   return { success: true, started: true };
 }
 
-async function checkEmbeddingModelMigration(): Promise<void> {
+export async function checkEmbeddingModelMigration(): Promise<void> {
   try {
     const s = await chrome.storage.local.get([EMBED_MODEL_STORAGE_KEY]);
     if (s[EMBED_MODEL_STORAGE_KEY] === CURRENT_EMBED_MODEL) return;
-    const docs = await listDocuments();
-    if (docs.length === 0) {
+    const docCount = await getDocumentCount();
+    if (docCount === 0) {
       await chrome.storage.local.set({ [EMBED_MODEL_STORAGE_KEY]: CURRENT_EMBED_MODEL });
       return;
     }
-    crumb('sw', 'embedding model changed — background re-index', { docs: docs.length });
+    crumb('sw', 'embedding model changed — background re-index', { docs: docCount });
     chrome.runtime.sendMessage({
       action: 'DEEP_RESEARCH_LOG',
       status: '[INDEX] Upgrading the search index for multilingual support… (one-time, runs in background)'
     }).catch(() => {});
-    if (!reindexRunning) {
-      reindexRunning = true;
-      const result = await runReindexPass(true);
-      if (result.failed === 0) {
-        await chrome.storage.local.set({ [EMBED_MODEL_STORAGE_KEY]: CURRENT_EMBED_MODEL });
-      }
+    if (reindexRunning) {
+      pendingEmbeddingMigration = true;
+      return;
     }
+    await runEmbeddingMigrationPass();
   } catch (e) {
     console.warn('[SW] embedding-model migration check failed', e);
   }

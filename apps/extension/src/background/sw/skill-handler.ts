@@ -9,6 +9,7 @@ import { builtinCommandNames } from '../../lib/commands';
 import { chatWithCustom } from '../llm-client';
 
 const SKILL_CMD_SHAPE = /^\/[a-z0-9-]{2,24}$/;
+const MAX_SKILL_CMD_LEN = 25; // '/' + 24 chars matching SKILL_CMD_SHAPE
 
 const SKILL_GENERATOR_SYSTEM_PROMPT =
   `You are building a reusable "skill" — a custom slash command for a research assistant. A skill is a system prompt that captures domain knowledge distilled from the user's research, so future chats can apply that knowledge instantly.\n\n` +
@@ -75,7 +76,9 @@ async function registerCustomSkill(parsed: { cmd: string; desc: string; systemPr
   let finalCmd = parsed.cmd;
   let n = 2;
   while (taken.has(finalCmd) || builtins.has(finalCmd)) {
-    finalCmd = `${parsed.cmd}-${n++}`;
+    const suffix = `-${n++}`;
+    const stem = parsed.cmd.slice(0, MAX_SKILL_CMD_LEN - suffix.length).replace(/-+$/, '');
+    finalCmd = `${stem}${suffix}`;
   }
   skills.push({ cmd: finalCmd, desc: parsed.desc, systemPrompt: parsed.systemPrompt });
   await chrome.storage.local.set({ customSkills: skills });

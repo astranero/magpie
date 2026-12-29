@@ -16,6 +16,8 @@ let onMessageListener: OnMessageListener | null = null;
 const closeOffscreenDoc = vi.fn().mockResolvedValue(undefined);
 const sendRuntimeMessage = vi.fn().mockResolvedValue(undefined);
 const storageLocalGet = vi.fn().mockResolvedValue({});
+const storageSessionGet = vi.fn().mockResolvedValue({});
+const storageSessionSet = vi.fn().mockResolvedValue(undefined);
 
 const initializeWorkerLifecycle = vi.fn();
 const handleToggleSidepanel = vi.fn();
@@ -53,6 +55,10 @@ vi.stubGlobal('chrome', {
   storage: {
     local: {
       get: storageLocalGet,
+    },
+    session: {
+      get: storageSessionGet,
+      set: storageSessionSet,
     },
   },
 });
@@ -99,7 +105,8 @@ vi.mock('../sw/page-context', () => ({
 }));
 
 await import('../service-worker');
-const { sidePanelOpen, abortControllers, liveChatStreams } = await import('../sw/state');
+const { sidePanelOpen, sidePanelPorts, abortControllers, liveChatStreams, SIDEPANEL_SESSION_KEY } = await import('../sw/state');
+const { sendToOffscreen, setEnsureOffscreen } = await import('../../lib/offscreen-client');
 
 interface MockPortHarness {
   port: chrome.runtime.Port;
@@ -155,9 +162,12 @@ describe('service-worker.ts runtime message & port authorization wiring', () => 
   beforeEach(() => {
     vi.clearAllMocks();
     sidePanelOpen.clear();
+    sidePanelPorts.clear();
     abortControllers.clear();
     liveChatStreams.clear();
     storageLocalGet.mockResolvedValue({});
+    storageSessionGet.mockResolvedValue({});
+    storageSessionSet.mockResolvedValue(undefined);
     isChatWebFallbackEnabled.mockResolvedValue(false);
     getProviderSettings.mockResolvedValue({ model: 'test-model', visionModel: '' });
   });
@@ -186,16 +196,26 @@ describe('service-worker.ts runtime message & port authorization wiring', () => 
     expect(sidePanelOpen.size).toBe(0);
   });
 
-  it('tracks sidepanel-lifecycle state for authorized extension ports and clears on disconnect', async () => {
-    const harness = createMockPort('sidepanel-lifecycle', extensionSender);
-    onConnectListener!(harness.port);
-    expect(harness.disconnect).not.toHaveBeenCalled();
+  it('tracks sidepanel-lifecycle state for authorized extension ports, handles overlapping reconnect ports, and persists to session storage', async () => {
+    const port1 = createMockPort('sidepanel-lifecycle', extensionSender);
+    onConnectListener!(port1.port);
+    expect(port1.disconnect).not.toHaveBeenCalled();
 
-    await harness.emitMessage({ type: 'OPEN', tabId: 42 });
+    await port1.emitMessage({ type: 'OPEN', tabId: 42 });
+    expect(sidePanelOpen.get(42)).toBe(true);
+    expect(storageSessionSet).toHaveBeenLastCalledWith({ [SIDEPANEL_SESSION_KEY]: [42] });
+
+    // Reconnecting port overlaps briefly before stale port disconnects: must stay open
+    const port2 = createMockPort('sidepanel-lifecycle', extensionSender);
+    onConnectListener!(port2.port);
+    await port2.emitMessage({ type: 'OPEN', tabId: 42 });
+
+    port1.emitDisconnect();
     expect(sidePanelOpen.get(42)).toBe(true);
 
-    harness.emitDisconnect();
+    port2.emitDisconnect();
     expect(sidePanelOpen.get(42)).toBe(false);
+    expect(storageSessionSet).toHaveBeenLastCalledWith({ [SIDEPANEL_SESSION_KEY]: [] });
   });
 
   it('rejects privileged runtime messages from untrusted content scripts and foreign extensions', () => {
@@ -228,8 +248,10 @@ describe('service-worker.ts runtime message & port authorization wiring', () => 
 
     const offscreenResp = vi.fn();
     expect(onMessageListener!({ action: 'CLOSE_OFFSCREEN_DOCUMENT' }, extensionSender, offscreenResp)).toBe(true);
+    await vi.waitFor(() => {
+      expect(offscreenResp).toHaveBeenCalledWith({ success: true, closed: true });
+    });
     expect(closeOffscreenDoc).toHaveBeenCalledTimes(1);
-    expect(offscreenResp).toHaveBeenCalledWith({ success: true });
 
     listDocumentsHandler.mockResolvedValue({ documents: [{ id: 'd1' }] });
     const listResp = vi.fn();
@@ -248,6 +270,33 @@ describe('service-worker.ts runtime message & port authorization wiring', () => 
 
     const unknownResp = vi.fn();
     expect(onMessageListener!({ action: 'UNKNOWN_ACTION' }, extensionSender, unknownResp)).toBe(false);
+  });
+
+  it('XC-04-XC-04-06: ignores CLOSE_OFFSCREEN_DOCUMENT while a SW offscreen request is in flight', async () => {
+    setEnsureOffscreen(async () => {});
+    let releaseSend!: (val: unknown) => void;
+    sendRuntimeMessage.mockImplementationOnce(() => new Promise((r) => { releaseSend = r; }));
+
+    const pendingSend = sendToOffscreen({ action: 'OFFSCREEN_GET_EMBEDDINGS', texts: ['hello'] });
+    await Promise.resolve();
+
+    const busyResp = vi.fn();
+    expect(onMessageListener!({ action: 'CLOSE_OFFSCREEN_DOCUMENT' }, extensionSender, busyResp)).toBe(true);
+    await vi.waitFor(() => {
+      expect(busyResp).toHaveBeenCalledWith({ success: true, closed: false });
+    });
+    expect(closeOffscreenDoc).not.toHaveBeenCalled();
+
+    releaseSend({ ok: true, embeddings: [[0.1]] });
+    await pendingSend;
+
+    // Once idle again, CLOSE_OFFSCREEN_DOCUMENT closes cleanly
+    const idleResp = vi.fn();
+    expect(onMessageListener!({ action: 'CLOSE_OFFSCREEN_DOCUMENT' }, extensionSender, idleResp)).toBe(true);
+    await vi.waitFor(() => {
+      expect(idleResp).toHaveBeenCalledWith({ success: true, closed: true });
+    });
+    expect(closeOffscreenDoc).toHaveBeenCalledTimes(1);
   });
 });
 

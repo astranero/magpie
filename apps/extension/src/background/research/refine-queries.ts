@@ -105,19 +105,32 @@ Return ONLY the JSON.`;
   }
 }
 
+function nonEmptyStrings(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map(item => item.trim());
+}
+
 /** Format research spec JSON as a readable preamble injected into stage brief prompts. */
 export function formatSpecPreamble(specJson: string): string {
   try {
     const spec = JSON.parse(specJson);
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return '';
     const lines = ['RESEARCH SPECIFICATION:'];
-    if (spec.scope) lines.push(`Scope: ${spec.scope}`);
-    if (spec.exclusions?.length) lines.push(`Exclusions: ${spec.exclusions.join(', ')}`);
-    if (spec.successCriteria?.length) {
-      lines.push('Success criteria:');
-      spec.successCriteria.forEach((c: string) => lines.push(`  - ${c}`));
+    if (typeof spec.scope === 'string' && spec.scope.trim()) {
+      lines.push(`Scope: ${spec.scope.trim()}`);
     }
-    if (spec.keyTerms?.length) lines.push(`Key terms: ${spec.keyTerms.join(', ')}`);
-    return lines.join('\n') + '\n\n';
+    const exclusions = nonEmptyStrings(spec.exclusions);
+    if (exclusions.length) lines.push(`Exclusions: ${exclusions.join(', ')}`);
+    const criteria = nonEmptyStrings(spec.successCriteria);
+    if (criteria.length) {
+      lines.push('Success criteria:');
+      criteria.forEach(c => lines.push(`  - ${c}`));
+    }
+    const keyTerms = nonEmptyStrings(spec.keyTerms);
+    if (keyTerms.length) lines.push(`Key terms: ${keyTerms.join(', ')}`);
+    return lines.length > 1 ? lines.join('\n') + '\n\n' : '';
   } catch {
     return '';
   }

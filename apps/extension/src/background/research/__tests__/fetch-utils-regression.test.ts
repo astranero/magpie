@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { setEnsureOffscreen, setRecreateOffscreen } from '../../../lib/offscreen-client';
 import { ensureOffscreen, recreateOffscreen } from '../../../lib/pdf-parser';
-import { parseHtmlOffscreen } from '../fetch-utils';
+import { fetchText, parseHtmlOffscreen, resetS2Cooldown, s2Fetch } from '../fetch-utils';
 
 function installChromeOffscreenMock(initialHasDoc: boolean) {
   let hasDoc = initialHasDoc;
@@ -94,5 +94,111 @@ describe('parseHtmlOffscreen offscreen lifecycle (FILE-66-FILE-66-1 & XC-02-XC02
 
     env.sendMessage.mockRejectedValueOnce(new Error('Offscreen crashed'));
     await expect(parseHtmlOffscreen('<p>fail</p>', 'https://example.com/fail')).rejects.toThrow('Offscreen crashed');
+  });
+});
+
+describe('fetchText case-insensitive Content-Type check (FILE-66-FILE-66-4)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('accepts uppercase and mixed-case HTML/text/XML Content-Type headers and rejects binary types', async () => {
+    for (const ct of ['TEXT/HTML; charset=UTF-8', 'Application/XML', 'TEXT/PLAIN']) {
+      (globalThis as any).fetch = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': ct }),
+        text: async () => '<ok>body</ok>',
+      }));
+      const text = await fetchText('https://example.com/doc', 5000);
+      expect(text).toBe('<ok>body</ok>');
+    }
+
+    (globalThis as any).fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/octet-stream' }),
+      text: async () => 'binary',
+    }));
+    await expect(fetchText('https://example.com/bin', 5000)).rejects.toThrow('Unsupported content-type');
+  });
+});
+
+describe('s2Fetch abort-aware sleep, Retry-After: 0 fallback, and shared 429 cooldown (XC-05-XC-05-09)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.restoreAllMocks();
+    resetS2Cooldown();
+    (globalThis as any).chrome = {
+      storage: { local: { get: vi.fn(async () => ({})) } },
+    };
+  });
+
+  it('aborts immediately during Retry-After sleep without waiting out the delay', async () => {
+    const ac = new AbortController();
+    (globalThis as any).fetch = vi.fn(async () => ({
+      ok: false,
+      status: 429,
+      headers: new Headers({ 'retry-after': '10' }),
+    }));
+
+    const promise = s2Fetch('https://api.semanticscholar.org/graph/v1/paper/search?query=test', ac.signal);
+    const rejection = expect(promise).rejects.toThrow('User stopped');
+    await vi.advanceTimersByTimeAsync(100);
+    ac.abort(Object.assign(new Error('User stopped'), { name: 'AbortError' }));
+
+    await rejection;
+    expect((globalThis as any).fetch).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
+  it('falls back to backoff delay when Retry-After is 0 instead of zero-waiting', async () => {
+    const fetchTimes: number[] = [];
+    let calls = 0;
+    (globalThis as any).fetch = vi.fn(async () => {
+      fetchTimes.push(Date.now());
+      calls++;
+      if (calls === 1) {
+        return { ok: false, status: 429, headers: new Headers({ 'retry-after': '0' }) };
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({ data: ['ok'] }) };
+    });
+
+    const promise = s2Fetch('https://api.semanticscholar.org/graph/v1/paper/search?query=zero');
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(calls).toBe(1); // must NOT have retried immediately at 0ms
+    await vi.advanceTimersByTimeAsync(600);
+    const res = await promise;
+    expect(res).toEqual({ data: ['ok'] });
+    expect(fetchTimes[1] - fetchTimes[0]).toBeGreaterThanOrEqual(2000);
+    vi.useRealTimers();
+  });
+
+  it('shares a module-level 429 cooldown across concurrent s2Fetch callers', async () => {
+    const callTimes: Array<{ url: string; at: number }> = [];
+    let firstDone = false;
+    (globalThis as any).fetch = vi.fn(async (url: string) => {
+      callTimes.push({ url, at: Date.now() });
+      if (!firstDone) {
+        firstDone = true;
+        return { ok: false, status: 429, headers: new Headers({ 'retry-after': '4' }) };
+      }
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({ ok: true }) };
+    });
+
+    const p1 = s2Fetch('https://api.semanticscholar.org/graph/v1/paper/1');
+    await vi.advanceTimersByTimeAsync(100);
+    // Second caller arrives while 4s cooldown from p1 is active
+    const p2 = s2Fetch('https://api.semanticscholar.org/graph/v1/paper/2');
+    await vi.advanceTimersByTimeAsync(2000);
+    // Neither p1 retry nor p2 should have hit fetch during the 4s cooldown window
+    expect(callTimes).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(2500);
+    await Promise.all([p1, p2]);
+    expect(callTimes).toHaveLength(3);
+    expect(callTimes[1].at - callTimes[0].at).toBeGreaterThanOrEqual(4000);
+    expect(callTimes[2].at - callTimes[0].at).toBeGreaterThanOrEqual(4000);
+    vi.useRealTimers();
   });
 });

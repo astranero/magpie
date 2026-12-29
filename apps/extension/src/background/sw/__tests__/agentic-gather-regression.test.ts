@@ -136,3 +136,140 @@ describe('agenticGather tool content visibility and budget reporting (FILE-26-FI
     expect(toolMsgs[1].content).toBe('context budget full');
   });
 });
+
+describe('agenticGather page tool validation, clamping, and O(N) heading indexing (FILE-26-FILE-26-2..4)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.isChatWebFallbackEnabled.mockResolvedValue(false);
+  });
+
+  it('FILE-26-FILE-26-2: rejects empty or whitespace heading and search query instead of matching unconditionally', async () => {
+    const pageMarkdown = '# Intro\nHello world\n## Details\nImportant spec';
+    let round2Msgs: Array<{ role: string; tool_call_id?: string; content: string }> = [];
+
+    mocks.chatWithTools
+      .mockResolvedValueOnce({
+        assistantMessage: {
+          role: 'assistant', content: null,
+          tool_calls: [{ id: 'h1' }, { id: 'h2' }, { id: 'q1' }, { id: 'q2' }],
+        },
+        toolCalls: [
+          { id: 'h1', name: 'read_section', args: { heading: '' } },
+          { id: 'h2', name: 'read_section', args: { heading: '   ' } },
+          { id: 'q1', name: 'search_page', args: { query: '' } },
+          { id: 'q2', name: 'search_page', args: { query: '   \t  ' } },
+        ],
+        content: '',
+      })
+      .mockImplementationOnce(async (msgs) => {
+        round2Msgs = JSON.parse(JSON.stringify(msgs));
+        return { assistantMessage: { role: 'assistant', content: 'done' }, toolCalls: [], content: 'done' };
+      });
+
+    const result = await agenticGather({
+      question: 'check tools',
+      repoRef: null,
+      tree: null,
+      linkRefs: [],
+      pageMarkdown,
+      signal: new AbortController().signal,
+    });
+
+    expect(result.blocks).toHaveLength(0);
+    const toolMsgs = round2Msgs.filter(m => m.role === 'tool');
+    expect(toolMsgs[0].content).toMatch(/heading is required/i);
+    expect(toolMsgs[1].content).toMatch(/heading is required/i);
+    expect(toolMsgs[2].content).toBe('query is required');
+    expect(toolMsgs[3].content).toBe('query is required');
+  });
+
+  it('FILE-26-FILE-26-2: reports exact match count excluding truncation notice when search_page exceeds 10 matches', async () => {
+    // Space matches 10 lines apart so context windows do not overlap
+    const lines: string[] = [];
+    for (let i = 0; i < 15; i++) {
+      lines.push(`needle match #${i}`);
+      for (let j = 0; j < 8; j++) lines.push(`filler ${i}-${j}`);
+    }
+    const statuses: string[] = [];
+
+    mocks.chatWithTools
+      .mockResolvedValueOnce({
+        assistantMessage: { role: 'assistant', content: null, tool_calls: [{ id: 's1' }] },
+        toolCalls: [{ id: 's1', name: 'search_page', args: { query: 'needle' } }],
+        content: '',
+      })
+      .mockResolvedValueOnce({ assistantMessage: { role: 'assistant', content: 'done' }, toolCalls: [], content: 'done' });
+
+    const result = await agenticGather({
+      question: 'find needles',
+      repoRef: null,
+      tree: null,
+      linkRefs: [],
+      pageMarkdown: lines.join('\n'),
+      signal: new AbortController().signal,
+      onStatus: s => { statuses.push(s); },
+    });
+
+    expect(statuses[0]).toBe('10 match(es) for "needle"');
+    expect(result.blocks[0]).toContain('… (more matches, refine your search)');
+  });
+
+  it('FILE-26-FILE-26-3: clamps negative and fractional count/startLine in read_lines without inverted ranges', async () => {
+    const pageMarkdown = Array.from({ length: 20 }, (_, i) => `Line ${i + 1}`).join('\n');
+    const statuses: string[] = [];
+
+    mocks.chatWithTools
+      .mockResolvedValueOnce({
+        assistantMessage: { role: 'assistant', content: null, tool_calls: [{ id: 'r1' }, { id: 'r2' }] },
+        toolCalls: [
+          { id: 'r1', name: 'read_lines', args: { startLine: 10, count: -5 } },
+          { id: 'r2', name: 'read_lines', args: { startLine: -4, count: 2.9 } },
+        ],
+        content: '',
+      })
+      .mockResolvedValueOnce({ assistantMessage: { role: 'assistant', content: 'done' }, toolCalls: [], content: 'done' });
+
+    const result = await agenticGather({
+      question: 'read lines edge',
+      repoRef: null,
+      tree: null,
+      linkRefs: [],
+      pageMarkdown,
+      signal: new AbortController().signal,
+      onStatus: s => { statuses.push(s); },
+    });
+
+    expect(statuses[0]).toBe('read lines 10-10');
+    expect(result.blocks[0]).toContain('Line 10');
+    expect(statuses[1]).toBe('read lines 1-2');
+    expect(result.blocks[1]).toContain('Line 1');
+    expect(result.blocks[1]).toContain('Line 2');
+  });
+
+  it('FILE-26-FILE-26-4: indexes large multi-heading pages in O(N) with exact section line numbers', async () => {
+    const sections = Array.from({ length: 400 }, (_, i) => `## Section ${i + 1}\nBody for section ${i + 1}\nExtra line`);
+    const pageMarkdown = sections.join('\n');
+
+    mocks.chatWithTools
+      .mockResolvedValueOnce({
+        assistantMessage: { role: 'assistant', content: null, tool_calls: [{ id: 'sec' }] },
+        toolCalls: [{ id: 'sec', name: 'read_section', args: { heading: 'Section 400' } }],
+        content: '',
+      })
+      .mockResolvedValueOnce({ assistantMessage: { role: 'assistant', content: 'done' }, toolCalls: [], content: 'done' });
+
+    const result = await agenticGather({
+      question: 'read final section',
+      repoRef: null,
+      tree: null,
+      linkRefs: [],
+      pageMarkdown,
+      signal: new AbortController().signal,
+    });
+
+    expect(result.blocks).toHaveLength(1);
+    expect(result.blocks[0]).toContain('## Section 400');
+    expect(result.blocks[0]).toContain('Body for section 400');
+    expect(result.blocks[0]).not.toContain('Section 399');
+  });
+});

@@ -6,7 +6,9 @@
 
 import { isAllowedRuntimeMessage, isAllowedPortSender } from '../lib/sender-guard';
 import { CHAT_STREAM_PORT } from '../lib/messages';
-import { sidePanelOpen } from './sw/state';
+import { closeOffscreenIfIdle } from '../lib/offscreen-client';
+import { closeOffscreenDocument } from '../lib/pdf-parser';
+import { registerSidePanelPort, unregisterSidePanelPort } from './sw/state';
 import { initializeWorkerLifecycle, handleToggleSidepanel, handleHotkeyCapture } from './sw/lifecycle';
 import { attachChatStreamPort } from './sw/chat-stream-port';
 import { chatAndUtilityHandlers, type MessageHandler } from './sw/chat-handlers';
@@ -32,12 +34,15 @@ chrome.runtime.onConnect.addListener((port) => {
     let trackedTabId: number | null = null;
     port.onMessage.addListener((m) => {
       if (m?.type === 'OPEN' && typeof m.tabId === 'number') {
+        if (trackedTabId !== null && trackedTabId !== m.tabId) {
+          unregisterSidePanelPort(trackedTabId, port);
+        }
         trackedTabId = m.tabId;
-        sidePanelOpen.set(m.tabId, true);
+        registerSidePanelPort(m.tabId, port);
       }
     });
     port.onDisconnect.addListener(() => {
-      if (trackedTabId !== null) sidePanelOpen.set(trackedTabId, false);
+      if (trackedTabId !== null) unregisterSidePanelPort(trackedTabId, port);
     });
     return;
   }
@@ -69,8 +74,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
   if (request.action === 'CLOSE_OFFSCREEN_DOCUMENT') {
-    (chrome.offscreen as any)?.closeDocument?.().catch(() => {});
-    sendResponse?.({ success: true });
+    void closeOffscreenIfIdle(closeOffscreenDocument)
+      .then((closed) => sendResponse?.({ success: true, closed }))
+      .catch(() => sendResponse?.({ success: false, closed: false }));
     return true;
   }
   if (request.action === 'capture_current_page_via_hotkey') {

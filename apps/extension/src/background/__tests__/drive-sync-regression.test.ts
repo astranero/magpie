@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const saveDocumentMock = vi.fn();
 const updateDocumentSyncMock = vi.fn();
 const getUnsyncedDocumentsMock = vi.fn();
+const listDocumentsMock = vi.fn();
 const linkDocumentToProjectMock = vi.fn();
 const getProjectMock = vi.fn();
 const listProjectsMock = vi.fn();
@@ -16,6 +17,7 @@ vi.mock('../../lib/db', () => ({
   saveDocument: (...a: unknown[]) => saveDocumentMock(...a),
   updateDocumentSync: (...a: unknown[]) => updateDocumentSyncMock(...a),
   getUnsyncedDocuments: (...a: unknown[]) => getUnsyncedDocumentsMock(...a),
+  listDocuments: (...a: unknown[]) => listDocumentsMock(...a),
   linkDocumentToProject: (...a: unknown[]) => linkDocumentToProjectMock(...a),
   getProject: (...a: unknown[]) => getProjectMock(...a),
   listProjects: (...a: unknown[]) => listProjectsMock(...a),
@@ -136,6 +138,7 @@ describe('drive-sync handlers regressions', () => {
     getKnownDriveFileIdsMock.mockResolvedValue(new Set());
     listProjectsMock.mockResolvedValue([]);
     getUnsyncedDocumentsMock.mockResolvedValue([]);
+    listDocumentsMock.mockResolvedValue([]);
     updateDocumentSyncMock.mockResolvedValue(undefined);
     linkDocumentToProjectMock.mockResolvedValue(undefined);
     addChunksToVectorStoreMock.mockResolvedValue(undefined);
@@ -211,7 +214,11 @@ describe('drive-sync handlers regressions', () => {
     expect(missing.files).toEqual([]);
 
     const imported = await handleImportFromDrive({ projectId: 'proj-default' });
-    expect(imported).toEqual({ imported: 3, total: 3, skipped: 0 });
+    expect(imported).toEqual({ imported: 3, total: 3, skipped: 0, errors: [] });
+
+    // Missing project subfolder in import also returns empty without scanning root.
+    const missingImport = await handleImportFromDrive({ projectId: 'proj-missing' });
+    expect(missingImport).toEqual({ imported: 0, total: 0, skipped: 0, errors: [] });
   });
 
   it('FILE-03-02 / XC-08-01: reconcile paginates root subfolders, skips .obsidian, recurses vault subfolders, and restores root-level .md files', async () => {

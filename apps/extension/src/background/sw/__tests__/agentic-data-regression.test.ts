@@ -130,3 +130,153 @@ describe('agenticDataGather tool payload visibility and budget reporting (FILE-3
     expect(toolMsgs[2].content).toBe('skipped: context budget full');
   });
 });
+
+describe('agenticDataGather concurrency, budget, throttling, and abort propagation (FILE-32-FILE32-2, FILE-32-FILE32-3)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('FILE-32-FILE32-2: deduplicates identical URLs dispatched concurrently in the same round', async () => {
+    mocks.fetchJson.mockResolvedValue({ ok: true, status: 200, json: { ok: true } });
+
+    let round2Msgs: Array<{ role: string; tool_call_id?: string; content: string }> = [];
+    mocks.chatWithTools
+      .mockResolvedValueOnce({
+        assistantMessage: { role: 'assistant', content: null, tool_calls: [{ id: 'd1' }, { id: 'd2' }] },
+        toolCalls: [
+          { id: 'd1', name: 'http_get', args: { url: 'https://dup.example.com/api/items' } },
+          { id: 'd2', name: 'http_get', args: { url: 'https://dup.example.com/api/items' } },
+        ],
+        content: '',
+      })
+      .mockImplementationOnce(async (msgs) => {
+        round2Msgs = JSON.parse(JSON.stringify(msgs));
+        return { assistantMessage: { role: 'assistant', content: 'done' }, toolCalls: [], content: 'done' };
+      });
+
+    await agenticDataGather({
+      question: 'dedupe test',
+      observed: [],
+      discovered: [],
+      host: 'dup.example.com',
+      signal: new AbortController().signal,
+    });
+
+    expect(mocks.fetchJson).toHaveBeenCalledTimes(1);
+    const toolMsgs = round2Msgs.filter(m => m.role === 'tool');
+    expect(toolMsgs[1].content).toBe('already fetched that URL');
+  });
+
+  it('FILE-32-FILE32-2: caps concurrent fetches at DATA_MAX_FETCHES (30) within a single batch', async () => {
+    mocks.fetchJson.mockResolvedValue({ ok: true, status: 200, json: { v: 1 } });
+
+    const calls = Array.from({ length: 35 }, (_, i) => ({
+      id: `c${i}`,
+      name: 'http_get',
+      args: { url: `https://h${i}.example.com/api/item` },
+    }));
+
+    const statuses: string[] = [];
+    mocks.chatWithTools.mockResolvedValueOnce({
+      assistantMessage: { role: 'assistant', content: null, tool_calls: calls.map(c => ({ id: c.id })) },
+      toolCalls: calls,
+      content: '',
+    });
+
+    await agenticDataGather({
+      question: 'budget test',
+      observed: [],
+      discovered: [],
+      host: 'example.com',
+      signal: new AbortController().signal,
+      onStatus: (s) => { statuses.push(s); },
+    });
+
+    expect(mocks.fetchJson).toHaveBeenCalledTimes(30);
+    expect(statuses.filter(s => s === 'fetch budget exhausted')).toHaveLength(5);
+    expect(mocks.chatWithTools).toHaveBeenCalledTimes(1);
+  });
+
+  it('FILE-32-FILE32-2: staggers concurrent requests to the same host by at least 400ms', async () => {
+    vi.useFakeTimers();
+    const fetchTimes: number[] = [];
+    mocks.fetchJson.mockImplementation(async () => {
+      fetchTimes.push(Date.now());
+      return { ok: true, status: 200, json: { ok: true } };
+    });
+
+    mocks.chatWithTools
+      .mockResolvedValueOnce({
+        assistantMessage: { role: 'assistant', content: null, tool_calls: [{ id: 's1' }, { id: 's2' }, { id: 's3' }] },
+        toolCalls: [
+          { id: 's1', name: 'http_get', args: { url: 'https://same.example.com/a' } },
+          { id: 's2', name: 'http_get', args: { url: 'https://same.example.com/b' } },
+          { id: 's3', name: 'http_get', args: { url: 'https://same.example.com/c' } },
+        ],
+        content: '',
+      })
+      .mockResolvedValueOnce({ assistantMessage: { role: 'assistant', content: 'done' }, toolCalls: [], content: 'done' });
+
+    const promise = agenticDataGather({
+      question: 'throttle test',
+      observed: [],
+      discovered: [],
+      host: 'same.example.com',
+      signal: new AbortController().signal,
+    });
+
+    await vi.runAllTimersAsync();
+    await promise;
+
+    expect(fetchTimes).toHaveLength(3);
+    expect(fetchTimes[1] - fetchTimes[0]).toBeGreaterThanOrEqual(400);
+    expect(fetchTimes[2] - fetchTimes[1]).toBeGreaterThanOrEqual(400);
+    vi.useRealTimers();
+  });
+
+  it('FILE-32-FILE32-3: propagates AbortError when http_get aborts during the final round', async () => {
+    const controller = new AbortController();
+    mocks.fetchJson.mockImplementation(async () => {
+      controller.abort();
+      // Mirrors real fetchJson catching AbortError internally
+      return { ok: false, status: 0, error: 'timed out or aborted' };
+    });
+
+    mocks.chatWithTools.mockImplementation(async () => ({
+      assistantMessage: { role: 'assistant', content: null, tool_calls: [{ id: 'a1' }] },
+      toolCalls: [{ id: 'a1', name: 'http_get', args: { url: 'https://api.example.com/data' } }],
+      content: '',
+    }));
+
+    await expect(agenticDataGather({
+      question: 'abort http_get',
+      observed: [],
+      discovered: [],
+      host: 'api.example.com',
+      signal: controller.signal,
+    })).rejects.toThrow(/Aborted/);
+  });
+
+  it('FILE-32-FILE32-3: propagates AbortError when fetch_page aborts during scrapeUrl', async () => {
+    const controller = new AbortController();
+    mocks.scrapeUrl.mockImplementation(async () => {
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    });
+
+    mocks.chatWithTools.mockResolvedValueOnce({
+      assistantMessage: { role: 'assistant', content: null, tool_calls: [{ id: 'f1' }] },
+      toolCalls: [{ id: 'f1', name: 'fetch_page', args: { url: 'https://page.example.com/list' } }],
+      content: '',
+    });
+
+    await expect(agenticDataGather({
+      question: 'abort fetch_page',
+      observed: [],
+      discovered: [],
+      host: 'page.example.com',
+      signal: controller.signal,
+    })).rejects.toThrow(/Aborted/);
+  });
+});

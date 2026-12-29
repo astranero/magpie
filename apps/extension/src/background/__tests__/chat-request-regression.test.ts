@@ -188,4 +188,191 @@ describe('chat-request regressions', () => {
     expect(searchSessionChunksMock).not.toHaveBeenCalled();
     expect(res.branch).toBe('web');
   });
+
+  it('FILE02-02: sourceMode === "web" is not hijacked by pageContext, skips workspace RAG, and searches even with chatWebFallback=false', async () => {
+    installChromeStorage({ chatWebFallback: false });
+    isQuestionAboutPageMock.mockResolvedValue(true);
+    const statuses: string[] = [];
+
+    const res = await buildChatRequest({
+      chatId: 'c1',
+      projectId: 'proj-1',
+      prompt: 'latest pricing benchmarks for GPUs',
+      signal: new AbortController().signal,
+      sourceMode: 'web',
+      pageContext: { title: 'Some Open Page', url: 'https://example.com/p', markdown: '# Page\ncontent' },
+      onStatus: (s) => { statuses.push(s); },
+    });
+
+    expect(isQuestionAboutPageMock).not.toHaveBeenCalled();
+    expect(searchSessionChunksMock).not.toHaveBeenCalled();
+    expect(statuses).not.toContain('Searching your sources…');
+    expect(statuses).not.toContain('chat.searchingSources');
+    expect(gatherWebSnippetsMock).toHaveBeenCalledTimes(1);
+    expect(res.branch).toBe('web');
+  });
+
+  it('FILE02-02: sourceMode === "auto" with explicit web_search intent skips workspace retrieval', async () => {
+    installChromeStorage({ chatWebFallback: true });
+    const statuses: string[] = [];
+
+    const res = await buildChatRequest({
+      chatId: 'c1',
+      projectId: 'proj-1',
+      prompt: 'search the web for TypeScript 5.8 release notes',
+      signal: new AbortController().signal,
+      sourceMode: 'auto',
+      onStatus: (s) => { statuses.push(s); },
+    });
+
+    expect(searchSessionChunksMock).not.toHaveBeenCalled();
+    expect(statuses).not.toContain('Searching your sources…');
+    expect(statuses).not.toContain('chat.searchingSources');
+    expect(gatherWebSnippetsMock).toHaveBeenCalledTimes(1);
+    expect(res.branch).toBe('web');
+  });
+
+  it('FILE02-03: aborted /data turn propagates AbortError without running fallback web search', async () => {
+    installChromeStorage({ webDataAgentEnabled: true, chatWebFallback: true });
+    const controller = new AbortController();
+    agenticDataGatherMock.mockImplementation(async () => {
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    });
+
+    await expect(buildChatRequest({
+      chatId: 'c1',
+      projectId: 'proj-1',
+      prompt: '/data cheapest bikes',
+      signal: controller.signal,
+    })).rejects.toThrow(/Aborted/);
+
+    expect(gatherWebSnippetsMock).not.toHaveBeenCalled();
+  });
+
+  it('FILE02-03: aborted /data fallback gatherWebSnippets propagates AbortError instead of resolving fallback prompt', async () => {
+    installChromeStorage({ webDataAgentEnabled: true, chatWebFallback: true });
+    const controller = new AbortController();
+    agenticDataGatherMock.mockResolvedValue({ blocks: [], sources: [] });
+    gatherWebSnippetsMock.mockImplementation(async () => {
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    });
+
+    await expect(buildChatRequest({
+      chatId: 'c1',
+      projectId: 'proj-1',
+      prompt: '/data cheapest bikes',
+      signal: controller.signal,
+    })).rejects.toThrow(/Aborted/);
+  });
+
+  it('FILE02-04: aborting during expandQuery or variant retrieval propagates AbortError and stops further searches', async () => {
+    installChromeStorage({ chatWebFallback: true });
+    const controller = new AbortController();
+    listDocumentsMock.mockResolvedValue([
+      { id: 'doc-1', title: 'Doc 1', enabled: true },
+      { id: 'doc-2', title: 'Doc 2', enabled: true },
+    ]);
+    // Return < 5 chunks so expandSparseChunks triggers
+    searchSessionChunksMock.mockResolvedValueOnce([
+      { id: 'c1', docId: 'doc-1', anchorId: 'd1.s0.p0', text: 'Sparse hit', rerankScore: 3.0 },
+    ]);
+    expandQueryMock.mockImplementation(async () => {
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    });
+
+    await expect(buildChatRequest({
+      chatId: 'c1',
+      projectId: 'proj-1',
+      prompt: 'detailed architecture tradeoffs in workspace',
+      signal: controller.signal,
+      sourceMode: 'sources',
+    })).rejects.toThrow(/Aborted/);
+
+    // Only the initial search ran; coverMissingWorkspaceDocs did not run after abort
+    expect(searchSessionChunksMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('FILE02-05: coverMissingWorkspaceDocs uses a single bounded search capped at 12 uncovered docs instead of N sequential calls', async () => {
+    installChromeStorage({ chatWebFallback: false });
+    const docs = Array.from({ length: 25 }, (_, i) => ({
+      id: `doc-${i + 1}`,
+      title: `Report ${i + 1}`,
+      enabled: true,
+    }));
+    listDocumentsMock.mockResolvedValue(docs);
+    // Initial search returns >= 5 chunks all from doc-1 (skips expandSparseChunks, leaves 24 uncovered docs)
+    searchSessionChunksMock
+      .mockResolvedValueOnce(
+        Array.from({ length: 6 }, (_, i) => ({
+          id: `c-${i}`, docId: 'doc-1', anchorId: `d1.s0.p${i}`, text: `Match ${i}`, rerankScore: 4.0,
+        }))
+      )
+      .mockResolvedValueOnce([
+        { id: 'extra-1', docId: 'doc-2', anchorId: 'd2.s0.p0', text: 'Second doc fact', rerankScore: 3.8 },
+      ]);
+
+    await buildChatRequest({
+      chatId: 'c1',
+      projectId: 'proj-1',
+      prompt: 'summarize workspace reports',
+      signal: new AbortController().signal,
+      sourceMode: 'sources',
+    });
+
+    // 1 initial search + 1 bounded missing-docs search (NOT 1 + 24 = 25)
+    expect(searchSessionChunksMock).toHaveBeenCalledTimes(2);
+    const missingDocsArg = searchSessionChunksMock.mock.calls[1][3] as string[];
+    expect(missingDocsArg).toHaveLength(12);
+    expect(missingDocsArg).not.toContain('doc-1');
+  });
+
+  it('FILE02-06: aborted gatherWebSnippets in handleGeneralKnowledgeBranch propagates AbortError without calling Wikipedia', async () => {
+    installChromeStorage({ chatWebFallback: true });
+    const controller = new AbortController();
+    gatherWebSnippetsMock.mockImplementation(async () => {
+      controller.abort();
+      throw new DOMException('Aborted', 'AbortError');
+    });
+
+    await expect(buildChatRequest({
+      chatId: 'c1',
+      projectId: 'proj-1',
+      prompt: 'who is the CEO of Acme?',
+      signal: controller.signal,
+      sourceMode: 'auto',
+    })).rejects.toThrow(/Aborted/);
+
+    expect(wikipediaSearchMock).not.toHaveBeenCalled();
+  });
+
+  it('XC-12-04: emits i18n chat.* keys for source search, web search, and answer writing statuses', async () => {
+    installChromeStorage({ chatWebFallback: true });
+
+    const sourceStatuses: string[] = [];
+    await buildChatRequest({
+      chatId: 'c1',
+      projectId: 'proj-1',
+      prompt: 'Summarize the Q4 report',
+      signal: new AbortController().signal,
+      sourceMode: 'sources',
+      onStatus: (s) => sourceStatuses.push(s),
+    });
+    expect(sourceStatuses).toContain('chat.searchingSources');
+    expect(sourceStatuses).toContain('chat.writingAnswer');
+
+    const webStatuses: string[] = [];
+    await buildChatRequest({
+      chatId: 'c1',
+      projectId: 'proj-1',
+      prompt: 'latest pricing benchmarks for GPUs',
+      signal: new AbortController().signal,
+      sourceMode: 'web',
+      onStatus: (s) => webStatuses.push(s),
+    });
+    expect(webStatuses).toContain('chat.searchingWeb');
+    expect(webStatuses).toContain('chat.writingAnswer');
+  });
 });

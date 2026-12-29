@@ -126,11 +126,19 @@ export function parseSyllabus(raw: string): SyllabusStep[] {
 }
 
 function normalizeMcqQuestion(q: any, prompt: string, explanation?: string): QuizQuestion | null {
-  if (!Array.isArray(q.options)) return null;
-  const options = q.options.map((o: any) => String(o).trim()).filter(Boolean).slice(0, 6);
-  const answerIndex = Number.isInteger(q.answerIndex) ? q.answerIndex : -1;
-  if (options.length < 2 || answerIndex < 0 || answerIndex >= options.length) return null;
-  return { type: 'mcq', prompt, options, answerIndex, explanation };
+  if (!Array.isArray(q.options) || !Number.isInteger(q.answerIndex)) return null;
+  const rawOptions: unknown[] = q.options.slice(0, 6);
+  const tagged = rawOptions
+    .map((o, i) => ({
+      text: typeof o === 'string'
+        ? o.trim()
+        : (typeof o === 'number' && Number.isFinite(o) ? String(o) : ''),
+      isAnswer: i === q.answerIndex,
+    }))
+    .filter((item) => item.text.length > 0);
+  const answerIndex = tagged.findIndex((item) => item.isAnswer);
+  if (tagged.length < 2 || answerIndex === -1) return null;
+  return { type: 'mcq', prompt, options: tagged.map((item) => item.text), answerIndex, explanation };
 }
 
 function normalizeOpenQuestion(q: any, prompt: string, explanation?: string): QuizQuestion | null {
@@ -241,8 +249,10 @@ export function removeMissionBlock(rules: string | undefined): string {
 /** Read a single frontmatter field. Tolerates quoted and bare values. */
 export function frontmatterField(content: string, key: string): string {
   if (!key) return '';
+  const { yaml } = splitFrontmatter(content || '');
+  if (!yaml) return '';
   const prefix = `${key}:`;
-  for (const line of (content || '').slice(0, 1200).split(/\r?\n/)) {
+  for (const line of yaml.split(/\r?\n/)) {
     if (!line.startsWith(prefix)) continue;
     const value = line.slice(prefix.length).trim();
     if (!value) continue;
@@ -303,7 +313,7 @@ export function researchSourceText(docs: Array<{ title: string; content: string 
   for (const d of docs) {
     const type = frontmatterField(d.content, 'type');
     if (type === 'lesson' || type === 'syllabus') continue;
-    const body = (splitFrontmatter(d.content).body || d.content).trim();
+    const body = splitFrontmatter(d.content).body.trim();
     if (body.length < 40) continue;
     parts.push(`# ${d.title}\n\n${body}`);
     if (parts.join('\n\n').length > cap) break;

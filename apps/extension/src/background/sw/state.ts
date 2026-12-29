@@ -23,8 +23,69 @@ export const researchStartsPending = new Set<string>();
 // in-flight text and keep streaming, instead of missing the whole answer.
 export const liveChatStreams = new Map<string, string>();
 
-// Per-tab open state for the side panel.
+// Per-tab open state and live lifecycle ports for the side panel.
 export const sidePanelOpen = new Map<number, boolean>();
+export const sidePanelPorts = new Map<number, Set<chrome.runtime.Port>>();
+export const SIDEPANEL_SESSION_KEY = 'magpie_sidepanel_open_tabs';
+
+function persistSidePanelOpen(): void {
+  const session = typeof chrome !== 'undefined' ? chrome.storage?.session : undefined;
+  if (!session?.set) return;
+  const openTabs: number[] = [];
+  for (const [tabId, isOpen] of sidePanelOpen) {
+    if (isOpen) openTabs.push(tabId);
+  }
+  try {
+    void Promise.resolve(session.set({ [SIDEPANEL_SESSION_KEY]: openTabs })).catch(() => {});
+  } catch { /* session storage unavailable */ }
+}
+
+export function setSidePanelOpen(tabId: number, open: boolean): void {
+  sidePanelOpen.set(tabId, open);
+  persistSidePanelOpen();
+}
+
+export function deleteSidePanelOpen(tabId: number): void {
+  sidePanelOpen.delete(tabId);
+  sidePanelPorts.delete(tabId);
+  persistSidePanelOpen();
+}
+
+export function registerSidePanelPort(tabId: number, port: chrome.runtime.Port): void {
+  let ports = sidePanelPorts.get(tabId);
+  if (!ports) {
+    ports = new Set();
+    sidePanelPorts.set(tabId, ports);
+  }
+  ports.add(port);
+  setSidePanelOpen(tabId, true);
+}
+
+export function unregisterSidePanelPort(tabId: number, port: chrome.runtime.Port): void {
+  const ports = sidePanelPorts.get(tabId);
+  if (ports) {
+    ports.delete(port);
+    if (ports.size > 0) return;
+    sidePanelPorts.delete(tabId);
+  }
+  setSidePanelOpen(tabId, false);
+}
+
+/** Restore open sidepanel tabs persisted before an MV3 service worker eviction. */
+export async function hydrateSidePanelOpen(): Promise<void> {
+  const session = typeof chrome !== 'undefined' ? chrome.storage?.session : undefined;
+  if (!session?.get) return;
+  try {
+    const data = await session.get([SIDEPANEL_SESSION_KEY]);
+    const stored = data?.[SIDEPANEL_SESSION_KEY];
+    if (!Array.isArray(stored)) return;
+    for (const rawId of stored) {
+      if (typeof rawId === 'number' && !sidePanelOpen.has(rawId)) {
+        sidePanelOpen.set(rawId, true);
+      }
+    }
+  } catch { /* session storage unavailable */ }
+}
 
 // Depth counter set while an interactive chat turn is assembling context.
 // The embedder is one serialized WASM context (see offscreen-client mutex);

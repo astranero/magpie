@@ -1,18 +1,21 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { buildFrontmatter, splitFrontmatter } from '../../../lib/frontmatter';
 
-const mockListDocuments = vi.fn();
+const mockFindDocumentIds = vi.fn();
+const mockGetDocument = vi.fn();
 const mockListProjects = vi.fn();
 const mockUpdateDocumentContent = vi.fn();
 const mockAddChunks = vi.fn();
 const mockInvalidateDoc = vi.fn();
 const mockChatWithCustom = vi.fn();
+const mockHandleSyncToDrive = vi.fn();
 
 vi.mock('../../../lib/db', async () => {
   const actual = await vi.importActual<typeof import('../../../lib/db')>('../../../lib/db');
   return {
     ...actual,
-    listDocuments: (...args: unknown[]) => mockListDocuments(...args),
+    findDocumentIds: (...args: unknown[]) => mockFindDocumentIds(...args),
+    getDocument: (...args: unknown[]) => mockGetDocument(...args),
     listProjects: (...args: unknown[]) => mockListProjects(...args),
     updateDocumentContent: (...args: unknown[]) => mockUpdateDocumentContent(...args),
   };
@@ -27,11 +30,16 @@ vi.mock('../../llm-client', () => ({
   chatWithCustom: (...args: unknown[]) => mockChatWithCustom(...args),
 }));
 
+vi.mock('../drive-sync', () => ({
+  handleSyncToDrive: (...args: unknown[]) => mockHandleSyncToDrive(...args),
+}));
+
 import {
   buildSynthesizedMarkdown,
   isUnsynthesizedYouTubeDoc,
   isYouTubeVideoUrl,
   synthesizePendingYouTubeDocs,
+  synthesizeYouTubeCapture,
 } from '../youtube-synthesis';
 
 describe('isYouTubeVideoUrl', () => {
@@ -188,6 +196,7 @@ describe('isUnsynthesizedYouTubeDoc', () => {
 describe('buildSynthesizedMarkdown & synthesizePendingYouTubeDocs', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockHandleSyncToDrive.mockResolvedValue({ synced: 1, total: 1, errors: [] });
     mockListProjects.mockResolvedValue([{ id: 'proj-1', documentIds: ['yt-1'] }]);
     mockUpdateDocumentContent.mockResolvedValue([{ id: 'c1', docId: 'yt-1', text: 'chunk' }]);
     mockAddChunks.mockResolvedValue(undefined);
@@ -238,15 +247,21 @@ describe('buildSynthesizedMarkdown & synthesizePendingYouTubeDocs', () => {
       source: 'https://blog.example.com/yt',
     }) + '# Why YouTube Matters\n\n## Transcript\n\nNot a YouTube capture.';
 
-    mockListDocuments.mockResolvedValue([
+    const docs = [
       { id: 'yt-1', title: 'Real Video', url: 'https://www.youtube.com/watch?v=real', content: genuineYtContent },
       { id: 'web-1', title: 'Why YouTube Matters for Docs', url: 'https://blog.example.com/yt', content: unrelatedArticle },
-    ]);
+    ];
+    mockFindDocumentIds.mockImplementation(async (pred: (d: any) => boolean) => docs.filter(pred).map(d => d.id));
+    mockGetDocument.mockImplementation(async (id: string) => docs.find(d => d.id === id));
 
     const count = await synthesizePendingYouTubeDocs();
     expect(count).toBe(1);
+    expect(mockFindDocumentIds).toHaveBeenCalledTimes(1);
+    expect(mockGetDocument).toHaveBeenCalledTimes(1);
+    expect(mockGetDocument).toHaveBeenCalledWith('yt-1');
     expect(mockUpdateDocumentContent).toHaveBeenCalledTimes(1);
     expect(mockUpdateDocumentContent.mock.calls[0][0]).toBe('yt-1');
+    expect(mockHandleSyncToDrive).toHaveBeenCalledTimes(1);
 
     const savedMarkdown = mockUpdateDocumentContent.mock.calls[0][1] as string;
     const { yaml, body } = splitFrontmatter(savedMarkdown);
@@ -254,5 +269,70 @@ describe('buildSynthesizedMarkdown & synthesizePendingYouTubeDocs', () => {
     expect(yaml).not.toContain('author: "\\"Fireship\\""');
     expect(body).toContain('**Channel:** Fireship');
     expect(body).not.toMatch(/## Full Raw Transcript\s+---/);
+  });
+
+  it('FILE-58-4: does not count failed or short/empty syntheses as succeeded', async () => {
+    const makeYtDoc = (id: string) => ({
+      id,
+      title: `Video ${id}`,
+      url: `https://www.youtube.com/watch?v=${id}`,
+      content: buildFrontmatter({
+        title: `Video ${id}`,
+        type: 'youtube',
+        source: `https://www.youtube.com/watch?v=${id}`,
+        author: 'Channel',
+      }) + `# Video ${id}\n\n## Transcript\n\n[0:00] Content for ${id}.`,
+    });
+
+    const docs = [
+      makeYtDoc('yt-ok'),
+      makeYtDoc('yt-short'),
+      makeYtDoc('yt-err'),
+    ];
+    mockFindDocumentIds.mockImplementation(async (pred: (d: any) => boolean) => docs.filter(pred).map(d => d.id));
+    mockGetDocument.mockImplementation(async (id: string) => docs.find(d => d.id === id));
+
+    mockChatWithCustom
+      .mockResolvedValueOnce('## Executive Summary\n\nDetailed synthesis text that easily exceeds the minimum length threshold.')
+      .mockResolvedValueOnce('too short')
+      .mockRejectedValueOnce(new Error('LLM request timed out'));
+
+    const count = await synthesizePendingYouTubeDocs();
+    expect(count).toBe(1);
+    expect(mockUpdateDocumentContent).toHaveBeenCalledTimes(1);
+    expect(mockUpdateDocumentContent.mock.calls[0][0]).toBe('yt-ok');
+    expect(mockHandleSyncToDrive).toHaveBeenCalledTimes(1);
+
+    // Direct call returns false when reindexing fails and does NOT trigger Drive sync
+    mockHandleSyncToDrive.mockClear();
+    mockChatWithCustom.mockResolvedValueOnce(
+      '## Executive Summary\n\nAnother valid synthesis response exceeding fifty characters.'
+    );
+    mockUpdateDocumentContent.mockRejectedValueOnce(new Error('IDB write error'));
+    const directOk = await synthesizeYouTubeCapture({
+      docId: 'yt-reindex-fail',
+      linkTarget: null,
+      title: 'Reindex Fail',
+      author: 'Channel',
+      url: 'https://www.youtube.com/watch?v=reindex',
+      rawMarkdown: '# Reindex Fail\n\n## Transcript\n\n[0:00] Body.',
+    });
+    expect(directOk).toBe(false);
+    expect(mockHandleSyncToDrive).not.toHaveBeenCalled();
+  });
+
+  it('XC-08-XC-08-10: triggers background Drive re-sync after direct synthesizeYouTubeCapture succeeds', async () => {
+    const ok = await synthesizeYouTubeCapture({
+      docId: 'yt-direct-1',
+      linkTarget: 'proj-1',
+      title: 'Direct Video',
+      author: 'Channel',
+      url: 'https://www.youtube.com/watch?v=direct1',
+      rawMarkdown: '# Direct Video\n\n## Transcript\n\n[0:00] Detailed walkthrough.',
+    });
+
+    expect(ok).toBe(true);
+    expect(mockUpdateDocumentContent).toHaveBeenCalledTimes(1);
+    expect(mockHandleSyncToDrive).toHaveBeenCalledTimes(1);
   });
 });

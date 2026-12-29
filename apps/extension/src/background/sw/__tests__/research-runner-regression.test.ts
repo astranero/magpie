@@ -52,8 +52,9 @@ vi.mock('../drive-sync', () => ({
 
 import { JOB_KEY, getJob, startJob, markJobActive, type ResearchJob } from '../../../lib/research-store';
 import { enqueueResearch, getResearchQueue } from '../../../lib/research-queue';
-import { abortControllers, researchControllers, researchStartsPending } from '../state';
+import { abortControllers, INTENT_LLM_TIMEOUT_MS, researchControllers, researchStartsPending } from '../state';
 import {
+  drainResearchQueue,
   executeResearch,
   handleCancelTask,
   handleDeepResearch,
@@ -412,6 +413,157 @@ describe('research-runner regression guards', () => {
       expect(mocks.runDeepResearch).not.toHaveBeenCalled();
       expect(await getJob()).toBeNull();
       expect(researchStartsPending.size).toBe(0);
+      // XC-02-XC02-005: pending-start cancel must include chatId on DEEP_RESEARCH_DONE
+      const doneMsgs = runtimeMessages.filter((m) => m.action === 'DEEP_RESEARCH_DONE');
+      expect(doneMsgs).toHaveLength(1);
+      expect(doneMsgs[0]).toMatchObject({
+        action: 'DEEP_RESEARCH_DONE',
+        projectId: 'proj-a',
+        chatId: 'chat-a',
+        cancelled: true,
+      });
+    });
+  });
+
+  describe('startup topic timeout, queue drain TOCTOU, and aborted synthesis guard', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('times out stalled resolveResearchTopic in startResearchRun and falls back to raw topic (FILE-10-FILE-10-5)', async () => {
+      vi.useFakeTimers();
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      let capturedSignal: AbortSignal | undefined;
+
+      try {
+        mocks.listDocuments.mockResolvedValue([{ title: 'Workspace Doc', enabled: true }]);
+        mocks.chatWithCustom.mockImplementation((_sys, _hist, _user, signal) => {
+          capturedSignal = signal;
+          return new Promise<string>(() => {});
+        });
+        mocks.runDeepResearch.mockResolvedValue({ synthesis: 'Completed with raw topic', sources: [] });
+
+        const runPromise = handleDeepResearch({
+          projectId: 'proj-timeout',
+          chatId: 'chat-timeout',
+          topic: 'raw fallback topic',
+          mode: 'quick',
+        });
+
+        await vi.advanceTimersByTimeAsync(INTENT_LLM_TIMEOUT_MS + 50);
+        const res = await runPromise;
+
+        expect(capturedSignal?.aborted).toBe(true);
+        expect(res).toMatchObject({ success: true, synthesis: 'Completed with raw topic' });
+        expect(mocks.runDeepResearch).toHaveBeenCalledWith(
+          'proj-timeout',
+          'raw fallback topic',
+          expect.any(Function),
+          expect.any(Function),
+          expect.any(AbortSignal),
+          'quick',
+          expect.any(Function),
+          undefined,
+          'auto'
+        );
+        expect(researchStartsPending.size).toBe(0);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('prevents drainResearchQueue TOCTOU race with concurrent handleDeepResearch (FILE-10-FILE-10-4)', async () => {
+      await enqueueResearch({
+        projectId: 'proj-queued',
+        chatId: 'chat-queued',
+        topic: 'queued topic',
+        mode: 'quick',
+        preResolved: true,
+      });
+
+      const queueReadStarted = deferred<void>();
+      const releaseQueueRead = deferred<void>();
+      let pausedOnce = false;
+      const storageLocal = (g.chrome as {
+        storage: { local: { get: (keys: string | string[]) => Promise<Record<string, unknown>> } };
+      }).storage.local;
+      const origGet = storageLocal.get;
+
+      storageLocal.get = vi.fn(
+        async (keys: string | string[]) => {
+          const list = Array.isArray(keys) ? keys : [keys];
+          if (!pausedOnce && list.includes('researchQueue')) {
+            pausedOnce = true;
+            queueReadStarted.resolve();
+            await releaseQueueRead.promise;
+          }
+          return origGet(keys);
+        }
+      );
+
+      let activeRuns = 0;
+      let maxConcurrentRuns = 0;
+      const runLiveGate = deferred<void>();
+      const runLiveStarted = deferred<void>();
+      mocks.runDeepResearch.mockImplementation(async (pid: string) => {
+        activeRuns++;
+        maxConcurrentRuns = Math.max(maxConcurrentRuns, activeRuns);
+        if (pid === 'proj-live') {
+          runLiveStarted.resolve();
+          await runLiveGate.promise;
+        }
+        activeRuns--;
+        return { synthesis: `done ${pid}`, sources: [] };
+      });
+
+      const drainPromise = drainResearchQueue();
+      await queueReadStarted.promise;
+
+      // While drainResearchQueue is suspended inside dequeueResearch(), handleDeepResearch starts proj-live
+      const livePromise = handleDeepResearch({
+        projectId: 'proj-live',
+        chatId: 'chat-live',
+        topic: 'live topic',
+        mode: 'quick',
+        preResolved: true,
+      });
+      await runLiveStarted.promise;
+
+      // Release drainResearchQueue's storage read — it must NOT launch proj-queued concurrently
+      releaseQueueRead.resolve();
+      await drainPromise;
+
+      expect(maxConcurrentRuns).toBe(1);
+      // proj-queued must be re-enqueued, not dropped
+      const queueWhileRunning = await getResearchQueue();
+      expect(queueWhileRunning.map((q) => q.projectId)).toEqual(['proj-queued']);
+
+      runLiveGate.resolve();
+      await livePromise;
+      expect(maxConcurrentRuns).toBe(1);
+    });
+
+    it('rejects immediately in synthesisFn without calling chatWithCustomStream when signal is already aborted (FILE-10-FILE-10-6)', async () => {
+      mocks.runDeepResearch.mockImplementation(
+        async (_pid, _topic, _chat, _onProgress, signal: AbortSignal, _mode, synthesisFn: (s: string, u: string) => Promise<string>) => {
+          const ctl = researchControllers.get('proj-synth');
+          ctl?.abort();
+          expect(signal.aborted).toBe(true);
+          await synthesisFn('sys', 'user');
+          return { synthesis: 'should not happen', sources: [] };
+        }
+      );
+
+      const res = await executeResearch({
+        projectId: 'proj-synth',
+        chatId: 'chat-synth',
+        topic: 'synthesis abort test',
+        effectiveTopic: 'synthesis abort test',
+        mode: 'quick',
+      });
+
+      expect(mocks.chatWithCustomStream).not.toHaveBeenCalled();
+      expect(res).toEqual({ success: false, error: 'Cancelled' });
     });
   });
 });

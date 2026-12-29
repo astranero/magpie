@@ -33,8 +33,30 @@ interface PageChunkEmb {
   embedding: number[] | null;
 }
 
-export const pageContextCache = new Map<string, { ctx: PageContext; ts: number; chunks?: PageChunkEmb[] }>();
+export interface PageContextCacheEntry {
+  ctx: PageContext;
+  ts: number;
+  tabTitle?: string;
+  chunks?: PageChunkEmb[];
+}
+
+export const pageContextCache = new Map<string, PageContextCacheEntry>();
 export const PAGE_CONTEXT_TTL_MS = 2 * 60 * 1000;
+export const PAGE_CONTEXT_CACHE_MAX = 50;
+
+export function setPageContextCache(url: string, entry: PageContextCacheEntry): void {
+  const now = Date.now();
+  pageContextCache.delete(url);
+  for (const [key, cached] of pageContextCache) {
+    if (now - cached.ts >= PAGE_CONTEXT_TTL_MS) pageContextCache.delete(key);
+  }
+  while (pageContextCache.size >= PAGE_CONTEXT_CACHE_MAX) {
+    const oldestKey = pageContextCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    pageContextCache.delete(oldestKey);
+  }
+  pageContextCache.set(url, entry);
+}
 
 /** Scrape a tab via the content script (injecting it if missing). For
  *  YouTube watch pages this returns the transcript, not the page DOM. */
@@ -60,8 +82,13 @@ export async function scrapeTabViaContentScript(tab: chrome.tabs.Tab): Promise<S
 
 function getFreshCachedPageContext(url: string, tabTitle?: string): PageContext | null {
   const cached = pageContextCache.get(url);
-  if (!cached || Date.now() - cached.ts >= PAGE_CONTEXT_TTL_MS) return null;
-  if (tabTitle && tabTitle !== cached.ctx.title) return null;
+  if (!cached) return null;
+  if (Date.now() - cached.ts >= PAGE_CONTEXT_TTL_MS) {
+    pageContextCache.delete(url);
+    return null;
+  }
+  const expectedTitle = cached.tabTitle !== undefined ? cached.tabTitle : cached.ctx.title;
+  if (tabTitle && expectedTitle && tabTitle !== expectedTitle) return null;
   return cached.ctx;
 }
 
@@ -119,7 +146,7 @@ export async function getPageContext(): Promise<PageContext | null> {
 
   let ctx: PageContext | null = null;
   let triedPdfUrl: string | null = null;
-  const looksPdf = /\.pdf($|\?)/i.test(tab.url);
+  const looksPdf = /\.pdf($|[?#])/i.test(tab.url);
 
   if (!looksPdf) {
     ({ ctx, triedPdfUrl } = await resolveScrapedTabContext(tab));
@@ -129,6 +156,6 @@ export async function getPageContext(): Promise<PageContext | null> {
     ctx = await resolvePdfPageContext(tab.url, tab.title || tab.url);
   }
 
-  if (ctx) pageContextCache.set(tab.url, { ctx, ts: Date.now() });
+  if (ctx) setPageContextCache(tab.url, { ctx, ts: Date.now(), tabTitle: tab.title });
   return ctx;
 }

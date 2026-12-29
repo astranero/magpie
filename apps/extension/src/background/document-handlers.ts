@@ -9,7 +9,7 @@ import {
   listDocuments, getDocument, deleteDocument, getDocumentCount,
   updateDocumentSelection, linkDocumentToProject, unlinkDocumentFromProject
 } from '../lib/db';
-import { resetLibraryIndex } from '../lib/vector-store';
+import * as vectorStore from '../lib/vector-store';
 
 export async function handleLinkDocument(request: Record<string, unknown>): Promise<Record<string, unknown>> {
   await linkDocumentToProject(request.projectId as string, request.docId as string);
@@ -17,7 +17,11 @@ export async function handleLinkDocument(request: Record<string, unknown>): Prom
 }
 
 export async function handleUnlinkDocument(request: Record<string, unknown>): Promise<Record<string, unknown>> {
-  await unlinkDocumentFromProject(request.projectId as string, request.docId as string);
+  const projectId = request.projectId as string;
+  await unlinkDocumentFromProject(projectId, request.docId as string);
+  // Drop the project's in-memory vector index so unlinked chunks cannot linger
+  // in search results or continue consuming MAX_SESSION_CHUNKS capacity.
+  vectorStore.resetSessionIndex(projectId);
   return { success: true };
 }
 
@@ -54,9 +58,9 @@ export async function handleGetDocument(request: Record<string, unknown>): Promi
 
 export async function handleDeleteDocument(request: Record<string, unknown>): Promise<Record<string, unknown>> {
   await deleteDocument(request.docId as string);
-  // Library-wide search index only auto-picks-up ADDED docs; deletions need
-  // an explicit reset or stale hits point at ghosts.
-  resetLibraryIndex();
+  // Drop both project session indexes and the library-wide index so deleted
+  // chunks cannot linger as ghosts or consume MAX_SESSION_CHUNKS capacity.
+  vectorStore.resetAllSessionIndexes();
   return {};
 }
 

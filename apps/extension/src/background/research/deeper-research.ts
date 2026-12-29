@@ -38,19 +38,36 @@ import { GATHER_WALL_BUDGET_MS, type AgentLabel, type SourceRecord } from './typ
 
 export { planStageAgents, type DeeperResearchOptions };
 
+function shouldSkipGatherOnResume(priorJob: any): boolean {
+  const hasSubQuestions = Boolean(priorJob?.subQuestions?.length);
+  const stoppedEarly = hasSubQuestions && Array.isArray(priorJob?.webQueries) && priorJob.webQueries.length === 0;
+  const hasSynthesisEvidence =
+    (priorJob?.stageBriefs?.filter(Boolean).length ?? 0) > 0
+    || (priorJob?.gatheredDocIds?.length ?? 0) > 0
+    || Boolean(priorJob?.sectionDrafts && Object.keys(priorJob.sectionDrafts).length > 0);
+  return stoppedEarly || (priorJob?.phase === 'synthesizing' && hasSynthesisEvidence);
+}
+
 async function initializeDeepPlan(opts: DeeperResearchOptions): Promise<{
   priorJob: any;
   subQuestions: string[];
   webQueries: string[];
   researchSpec: string;
+  skipGather: boolean;
 }> {
   const priorJob = await getJob().catch(() => null);
+  const priorSubQuestions = priorJob?.subQuestions;
+  const priorWebQueries = priorJob?.webQueries;
+  const hasSubQuestions = Boolean(priorSubQuestions?.length);
+  const skipGather = shouldSkipGatherOnResume(priorJob);
   let subQuestions: string[];
   let webQueries: string[];
 
-  if (priorJob?.subQuestions?.length && priorJob?.webQueries?.length) {
-    subQuestions = priorJob.subQuestions;
-    webQueries = priorJob.webQueries;
+  if (priorSubQuestions && priorSubQuestions.length > 0) {
+    subQuestions = priorSubQuestions;
+    webQueries = Array.isArray(priorWebQueries)
+      ? priorWebQueries
+      : (skipGather ? [] : await generateSearchQueries(opts.topic, opts.llmChatFn));
     opts.onProgress(`[PLANNING] Resuming checkpointed plan (${subQuestions.length} sub-questions)`);
   } else {
     opts.onProgress(`[PLANNING] Decomposing "${opts.topic}" into research sub-questions…`);
@@ -68,12 +85,13 @@ async function initializeDeepPlan(opts: DeeperResearchOptions): Promise<{
     }
   }
 
-  if (!priorJob?.subQuestions?.length) {
+  if (!hasSubQuestions) {
     subQuestions = applySpecPriorityOrder(subQuestions, researchSpec);
   }
 
-  await updateJob({ phase: 'gathering', subQuestions, webQueries, researchSpec }).catch(() => {});
-  return { priorJob, subQuestions, webQueries, researchSpec };
+  const nextPhase = skipGather ? 'synthesizing' : 'gathering';
+  await updateJob({ phase: nextPhase, subQuestions, webQueries, researchSpec }).catch(() => {});
+  return { priorJob, subQuestions, webQueries, researchSpec, skipGather };
 }
 
 function isGatherBudgetExhausted(stage: number, state: DeepRunState): boolean {
@@ -115,36 +133,47 @@ async function runGatherStagesLoop(state: DeepRunState): Promise<boolean> {
   return false;
 }
 
+async function trySectionedSynthesis(
+  state: DeepRunState,
+  completedBriefs: string[],
+  allDocIdsForSynthesis: string[],
+  qualityBoost: (docId: string) => number
+): Promise<string | null> {
+  if (completedBriefs.length === 0 || !state.outline) return null;
+  const { projectId, topic, llmChatFn, synthesisFn, onProgress, signal } = state.opts;
+  onProgress(`[SYNTHESIZING] Writing ${state.outline.sections.length}-section report from the outline…`);
+  return synthesizeSectionedPaper({
+    projectId,
+    topic,
+    outline: state.outline,
+    stageBriefs: completedBriefs,
+    allDocIds: allDocIdsForSynthesis,
+    handoffContext: state.handoffContext,
+    qualityBoost,
+    priorDrafts: state.priorJob?.sectionDrafts ?? {},
+    llmChatFn,
+    synthesisFn,
+    onProgress,
+    signal,
+  }).catch(err => {
+    if (signal?.aborted) throwIfAborted(signal);
+    if (err?.name === 'AbortError') throw err;
+    crumb('synth', 'sectioned threw → single merge', { err: String(err?.message || err) });
+    return null;
+  });
+}
+
 async function selectAndRunFinalSynthesis(
   state: DeepRunState,
   completedBriefs: string[],
   allDocIdsForSynthesis: string[],
   allSources: ReturnType<typeof dedupeSourceRecords>
-): Promise<{ synthesis: string; revisionContext: string }> {
+): Promise<{ synthesis: string; revisionContext: string; salvaged: boolean }> {
   const { projectId, topic, llmChatFn, synthesisFn, onProgress, signal } = state.opts;
   const qualityBoost = (docId: string) => state.qualityByDoc.get(docId) ?? 0;
 
-  let sectioned: string | null = null;
-  if (completedBriefs.length > 0 && state.outline) {
-    onProgress(`[SYNTHESIZING] Writing ${state.outline.sections.length}-section report from the outline…`);
-    sectioned = await synthesizeSectionedPaper({
-      projectId,
-      topic,
-      outline: state.outline,
-      stageBriefs: completedBriefs,
-      allDocIds: allDocIdsForSynthesis,
-      handoffContext: state.handoffContext,
-      qualityBoost,
-      priorDrafts: state.priorJob?.sectionDrafts ?? {},
-      llmChatFn,
-      synthesisFn,
-      onProgress,
-      signal,
-    }).catch(err => {
-      crumb('synth', 'sectioned threw → single merge', { err: String(err?.message || err) });
-      return null;
-    });
-  }
+  const sectioned = await trySectionedSynthesis(state, completedBriefs, allDocIdsForSynthesis, qualityBoost);
+  const salvaged = Boolean(sectioned?.startsWith('> ⚠ **Incomplete report**'));
 
   let synthesis: string;
   let revisionContext = '';
@@ -155,20 +184,22 @@ async function selectAndRunFinalSynthesis(
     synthesis = await synthesizeFinalPaper({
       topic, subQuestions: state.subQuestions, stageBriefs: completedBriefs, llmChatFn, synthesisFn, onProgress,
     });
+    if (signal?.aborted) throwIfAborted(signal);
   } else {
     const direct = await synthesizeDirectFallback({
       projectId, topic, subQuestions: state.subQuestions, docIds: allDocIdsForSynthesis,
       allSources, labelByDoc: state.labelByDoc, qualityBoost, llmChatFn, synthesisFn, onProgress, signal,
     });
+    if (signal?.aborted) throwIfAborted(signal);
     synthesis = direct.synthesis;
     revisionContext = direct.revisionContext;
   }
 
   if (completedBriefs.length > 0) {
-    revisionContext = (state.outline ? `REPORT OUTLINE:\n${formatOutlineSkeleton(state.outline)}\n\n` : '')
-      + completedBriefs.map((b, i) => `## Stage ${i + 1} Research Brief\n\n${b}`).join('\n\n---\n\n');
+    const outlinePrefix = state.outline ? `REPORT OUTLINE:\n${formatOutlineSkeleton(state.outline)}\n\n` : '';
+    revisionContext = outlinePrefix + completedBriefs.map((b, i) => `## Stage ${i + 1} Research Brief\n\n${b}`).join('\n\n---\n\n');
   }
-  return { synthesis, revisionContext };
+  return { synthesis, revisionContext, salvaged };
 }
 
 function createDeepRunState(
@@ -262,7 +293,7 @@ export async function runDeeperResearch(
 ): Promise<{ synthesis: string; sources: string[] }> {
   const plan = await initializeDeepPlan(opts);
   const state = createDeepRunState(opts, plan);
-  if (await runGatherStagesLoop(state)) return { synthesis: '', sources: [] };
+  if (!plan.skipGather && await runGatherStagesLoop(state)) return { synthesis: '', sources: [] };
 
   const allDocIds = state.agents.flatMap(a => a.docIds);
   const allDocIdsForSynthesis = Array.from(new Set([...state.gatheredDocIds, ...allDocIds]));
@@ -294,8 +325,10 @@ export async function runDeeperResearch(
       evaluatorFn: opts.evaluatorFn ?? opts.llmChatFn,
       onProgress: opts.onProgress,
       corpusHint: getActiveSourceMode() === 'academic' ? ACADEMIC_CORPUS_NOTE : undefined,
+      signal: opts.signal,
     });
   }
+  if (!finalSynth.salvaged) throwIfAborted(opts.signal);
   synthesis = stripStageBriefPseudoCitations(synthesis);
 
   await saveSynthesisReport(opts.projectId, opts.topic, synthesis, allSources, 'deep');

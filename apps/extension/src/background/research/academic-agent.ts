@@ -22,7 +22,7 @@ import {
   throwIfAborted,
   yieldToEventLoop,
 } from './runtime-state';
-import { extractArxivId, isJunkUrl, isRetractedTitle, sourceTier } from './sources';
+import { canonicalSourceKey, extractArxivId, isJunkUrl, isRetractedTitle, sourceTier } from './sources';
 import type { AcademicPaper, AgentOutcome, LlmChatFn, SourceRecord } from './types';
 
 export interface RunAcademicAgentOptions {
@@ -40,51 +40,78 @@ interface RestoredCache {
   sources: SourceRecord[];
   docIds: string[];
   titles: Set<string>;
+  keys: Set<string>;
+  fullTextCount: number;
+}
+
+function paperCanonicalKey(p: Pick<AcademicPaper, 'url' | 'doi'>): string {
+  const fromUrl = canonicalSourceKey(p.url || '');
+  if (fromUrl) return fromUrl;
+  return p.doi ? `doi:${p.doi.trim().toLowerCase()}` : '';
+}
+
+async function restoreCachedPage(
+  projectId: string,
+  page: { url: string; title: string; markdown: string },
+  urlToDoc: Map<string, { id: string; content?: string }>,
+  state: RestoredCache & { restored: number; alreadyLinked: number },
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) throwIfAborted(signal);
+  const existingDoc = urlToDoc.get(page.url);
+  let cachedDocId: string;
+  if (existingDoc) {
+    cachedDocId = existingDoc.id;
+    state.alreadyLinked++;
+  } else {
+    await yieldToEventLoop();
+    cachedDocId = await indexResearchDoc(projectId, page.title, page.url, page.markdown, 'ACADEMIC');
+    state.restored++;
+  }
+  if (!state.docIds.includes(cachedDocId)) {
+    state.docIds.push(cachedDocId);
+    if ((existingDoc?.content ?? page.markdown)?.includes('## Full Paper')) state.fullTextCount++;
+    if (page.url.startsWith('http') && !isJunkUrl(page.url)) {
+      state.sources.push({ url: page.url, title: page.title, label: 'ACADEMIC', docId: cachedDocId, tier: sourceTier(page.url) });
+    }
+  }
+  state.titles.add(page.title.toLowerCase().trim());
+  const canon = canonicalSourceKey(page.url);
+  if (canon) state.keys.add(canon);
 }
 
 async function restoreAcademicCache(
   projectId: string,
   onProgress: (s: string) => void,
+  maxRestore: number,
   signal?: AbortSignal
 ): Promise<RestoredCache> {
-  const sources: SourceRecord[] = [];
-  const docIds: string[] = [];
-  const titles = new Set<string>();
+  const state: RestoredCache & { restored: number; alreadyLinked: number } = {
+    sources: [], docIds: [], titles: new Set<string>(), keys: new Set<string>(),
+    fullTextCount: 0, restored: 0, alreadyLinked: 0,
+  };
+  if (maxRestore <= 0) return state;
   try {
     const existingDocs = await listDocuments(projectId);
-    const urlToDocId = new Map(existingDocs.map(d => [d.url, d.id]));
+    const urlToDoc = new Map(existingDocs.map(d => [d.url, d]));
     const cachedPages = (await listPages()).filter(p => p.label === 'ACADEMIC').reverse();
-    const cacheRestoreCap = Math.min(cachedPages.length, Math.floor(getActiveLimits().totalSourcesCap / 2));
-    let restored = 0;
-    let alreadyLinked = 0;
+    const cacheRestoreCap = Math.min(cachedPages.length, maxRestore);
 
     for (const page of cachedPages.slice(0, cacheRestoreCap)) {
-      if (signal?.aborted) throwIfAborted(signal);
-      const existingDocId = urlToDocId.get(page.url);
-      let cachedDocId: string;
-      if (existingDocId) {
-        cachedDocId = existingDocId;
-        alreadyLinked++;
-      } else {
-        await yieldToEventLoop();
-        cachedDocId = await indexResearchDoc(projectId, page.title, page.url, page.markdown, 'ACADEMIC');
-        restored++;
-      }
-      docIds.push(cachedDocId);
-      if (page.url.startsWith('http') && !isJunkUrl(page.url)) {
-        sources.push({ url: page.url, title: page.title, label: 'ACADEMIC', docId: cachedDocId, tier: sourceTier(page.url) });
-      }
-      titles.add(page.title.toLowerCase().trim());
+      await restoreCachedPage(projectId, page, urlToDoc, state, signal);
     }
 
-    const skipped = cachedPages.length - Math.min(cachedPages.length, cacheRestoreCap);
-    if (alreadyLinked + restored > 0) {
-      const summary = '[ACADEMIC] Cache: ' + String(alreadyLinked) + ' already indexed, ' + String(restored) + ' new'
+    const skipped = cachedPages.length - cacheRestoreCap;
+    if (state.alreadyLinked + state.restored > 0) {
+      const summary = '[ACADEMIC] Cache: ' + String(state.alreadyLinked) + ' already indexed, ' + String(state.restored) + ' new'
         + (skipped > 0 ? ', ' + String(skipped) + ' older skipped' : '');
       onProgress(summary);
     }
-  } catch { /* cache is best-effort */ }
-  return { sources, docIds, titles };
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    /* cache is best-effort */
+  }
+  return state;
 }
 
 async function queryProvidersForTerm(
@@ -121,6 +148,21 @@ async function queryProvidersForTerm(
   await Promise.allSettled(tasks);
 }
 
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted || ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function queryAcademicProviders(
   searchQueries: string[],
   onProgress: (s: string) => void,
@@ -129,7 +171,8 @@ async function queryAcademicProviders(
   const papers: AcademicPaper[] = [];
   await Promise.allSettled(
     searchQueries.map(async (q, qIdx) => {
-      if (qIdx > 0) await new Promise(r => setTimeout(r, qIdx * 250));
+      if (signal?.aborted) return;
+      if (qIdx > 0) await sleepWithSignal(qIdx * 250, signal);
       if (signal?.aborted) return;
       const qLabel = searchQueries.length > 1 ? `: "${q.slice(0, 70)}"` : '…';
       onProgress(`[ACADEMIC] Querying academic indexes${qLabel}`);
@@ -140,13 +183,20 @@ async function queryAcademicProviders(
   return papers;
 }
 
-function dedupeAcademicPapers(papers: AcademicPaper[], cachedTitles: Set<string>): AcademicPaper[] {
-  const seen = new Set<string>(cachedTitles);
+function dedupeAcademicPapers(
+  papers: AcademicPaper[],
+  cachedTitles: Set<string>,
+  cachedKeys: Set<string> = new Set<string>()
+): AcademicPaper[] {
+  const seenTitles = new Set<string>(cachedTitles);
+  const seenKeys = new Set<string>(cachedKeys);
   const deduped: AcademicPaper[] = [];
   for (const p of papers) {
-    const key = p.title.toLowerCase().trim();
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const titleKey = p.title.toLowerCase().trim();
+    const sourceKey = paperCanonicalKey(p);
+    if (seenTitles.has(titleKey) || (sourceKey && seenKeys.has(sourceKey))) continue;
+    seenTitles.add(titleKey);
+    if (sourceKey) seenKeys.add(sourceKey);
     deduped.push(p);
   }
   return deduped;
@@ -248,41 +298,47 @@ function buildPaperHeader(p: AcademicPaper): string {
   return `# ${p.title}\n\n**Authors:** ${p.authors || 'Unknown'}${yearPart}${citePart}${venuePart}`;
 }
 
-async function ingestSinglePaper(
+interface IngestPaperContext {
+  projectId: string;
+  onProgress: (s: string) => void;
+  signal?: AbortSignal;
+  llmChatFn?: LlmChatFn;
+  sources: SourceRecord[];
+  docIds: string[];
+}
+
+async function tryReuseExistingPaper(
   p: AcademicPaper,
-  ctx: {
-    projectId: string;
-    onProgress: (s: string) => void;
-    signal?: AbortSignal;
-    llmChatFn?: LlmChatFn;
-    sources: SourceRecord[];
-    docIds: string[];
-  }
-): Promise<void> {
+  sourceUrl: string,
+  ctx: IngestPaperContext
+): Promise<{ reused: boolean; hasFullText: boolean }> {
+  if (!sourceUrl) return { reused: false, hasFullText: false };
+  const existingDoc = await findExistingDocumentByUrl(sourceUrl).catch(() => undefined);
+  if (!existingDoc) return { reused: false, hasFullText: false };
+  if (ctx.docIds.includes(existingDoc.id)) return { reused: true, hasFullText: false };
+
+  await linkDocumentToProject(ctx.projectId, existingDoc.id).catch(() => {});
+  ctx.docIds.push(existingDoc.id);
+  ctx.sources.push({
+    url: sourceUrl,
+    title: existingDoc.title || p.title,
+    label: 'ACADEMIC',
+    docId: existingDoc.id,
+    tier: sourceTier(sourceUrl, p.citations),
+    citations: p.citations,
+  });
+  ctx.onProgress(`[ACADEMIC] ✓ Reused indexed paper: "${p.title.slice(0, 60)}"`);
+  return { reused: true, hasFullText: Boolean(existingDoc.content?.includes('## Full Paper')) };
+}
+
+async function ingestSinglePaper(p: AcademicPaper, ctx: IngestPaperContext): Promise<boolean> {
   if (ctx.signal?.aborted) throwIfAborted(ctx.signal);
   await yieldToEventLoop();
 
   const arxivId = extractArxivId(p.url);
   const sourceUrl = arxivId ? `https://arxiv.org/abs/${arxivId}` : (p.url || '');
-
-  // Pre-PDF dedup: reuse already-indexed library doc without re-downloading PDF.
-  if (sourceUrl) {
-    const existingDoc = await findExistingDocumentByUrl(sourceUrl).catch(() => undefined);
-    if (existingDoc) {
-      await linkDocumentToProject(ctx.projectId, existingDoc.id).catch(() => {});
-      ctx.docIds.push(existingDoc.id);
-      ctx.sources.push({
-        url: sourceUrl,
-        title: existingDoc.title || p.title,
-        label: 'ACADEMIC',
-        docId: existingDoc.id,
-        tier: sourceTier(sourceUrl, p.citations),
-        citations: p.citations,
-      });
-      ctx.onProgress(`[ACADEMIC] ✓ Reused indexed paper: "${p.title.slice(0, 60)}"`);
-      return;
-    }
-  }
+  const reuse = await tryReuseExistingPaper(p, sourceUrl, ctx);
+  if (reuse.reused) return reuse.hasFullText;
 
   const headerLine = buildPaperHeader(p);
   const abstractSection = `## Abstract\n\n${p.abstract}`;
@@ -295,43 +351,50 @@ async function ingestSinglePaper(
     title: p.title, authors: p.authors, year: p.year, doi: p.doi, venue: p.venue, url: sourceUrl || undefined,
   });
   const paperDocId = await indexResearchDoc(ctx.projectId, p.title, sourceUrl, md, 'ACADEMIC', bibtex);
-  ctx.docIds.push(paperDocId);
-  if (sourceUrl) {
-    ctx.sources.push({
-      url: sourceUrl, title: p.title, label: 'ACADEMIC', docId: paperDocId,
-      tier: sourceTier(sourceUrl, p.citations), citations: p.citations,
-    });
+  if (!ctx.docIds.includes(paperDocId)) {
+    ctx.docIds.push(paperDocId);
+    if (sourceUrl) {
+      ctx.sources.push({
+        url: sourceUrl, title: p.title, label: 'ACADEMIC', docId: paperDocId,
+        tier: sourceTier(sourceUrl, p.citations), citations: p.citations,
+      });
+    }
   }
   const key = p.title.toLowerCase().trim();
   await savePage({ url: sourceUrl || `paper:${key}`, title: p.title, markdown: md, label: 'ACADEMIC' }).catch(() => {});
+  return Boolean(fullText);
 }
 
 /** Academic agent: multi-index paper search, algorithmic ranking, and serial ingestion. */
 export async function runAcademicAgent(opts: RunAcademicAgentOptions): Promise<AgentOutcome> {
-  const cached: RestoredCache = opts.restoreCache !== false
-    ? await restoreAcademicCache(opts.projectId, opts.onProgress, opts.signal)
-    : { sources: [], docIds: [], titles: new Set<string>() };
+  const limits = getActiveLimits();
+  const halfTotalCap = Math.floor(limits.totalSourcesCap / 2);
+  const totalBudget = Math.min(limits.totalSourcesCap, opts.maxSources ?? limits.totalSourcesCap);
+  if (totalBudget <= 0) return { label: 'ACADEMIC', sources: [], docIds: [] };
 
-  const searchQueries = (opts.queries?.length ? opts.queries : [opts.topic]).slice(0, 3);
-  const papers = await queryAcademicProviders(searchQueries, opts.onProgress, opts.signal);
+  const cacheRestoreLimit = Math.min(halfTotalCap, totalBudget);
+  const cached: RestoredCache = opts.restoreCache !== false && cacheRestoreLimit > 0
+    ? await restoreAcademicCache(opts.projectId, opts.onProgress, cacheRestoreLimit, opts.signal)
+    : { sources: [], docIds: [], titles: new Set<string>(), keys: new Set<string>(), fullTextCount: 0 };
 
   const sources: SourceRecord[] = [...cached.sources];
   const docIds: string[] = [...cached.docIds];
 
-  const limits = getActiveLimits();
-  const academicCap = Math.min(
-    limits.s2Limit + limits.hfLimit,
-    Math.floor(limits.totalSourcesCap / 2),
-    opts.maxSources ?? limits.totalSourcesCap
-  );
+  const remainingTotal = Math.max(0, totalBudget - cached.docIds.length);
+  const remainingHalfCap = Math.max(0, halfTotalCap - cached.docIds.length);
+  const academicCap = Math.min(limits.s2Limit + limits.hfLimit, remainingHalfCap, remainingTotal);
   if (academicCap <= 0) return { label: 'ACADEMIC', sources, docIds };
 
-  const deduped = dedupeAcademicPapers(papers, cached.titles);
+  const searchQueries = (opts.queries?.length ? opts.queries : [opts.topic]).slice(0, 3);
+  const papers = await queryAcademicProviders(searchQueries, opts.onProgress, opts.signal);
+
+  const deduped = dedupeAcademicPapers(papers, cached.titles, cached.keys);
   const filtered = filterAcademicPapers(deduped, opts.onProgress);
   const selected = rankAndOrderPapers(filtered, academicCap, opts.onProgress);
 
+  let fullTextCount = cached.fullTextCount;
   for (const p of selected) {
-    await ingestSinglePaper(p, {
+    const hasFullText = await ingestSinglePaper(p, {
       projectId: opts.projectId,
       onProgress: opts.onProgress,
       signal: opts.signal,
@@ -339,9 +402,9 @@ export async function runAcademicAgent(opts: RunAcademicAgentOptions): Promise<A
       sources,
       docIds,
     });
+    if (hasFullText) fullTextCount++;
   }
 
-  const fullTextCount = selected.filter(p => extractArxivId(p.url)).length;
   opts.onProgress(`[ACADEMIC] Indexed ${docIds.length} paper(s) (${fullTextCount} with full text)`);
   return { label: 'ACADEMIC', sources, docIds };
 }

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { generateSearchQueries, generateSubQuestions } from '../refine-queries';
+import { formatSpecPreamble, generateSearchQueries, generateSubQuestions } from '../refine-queries';
 
 describe('refine-queries JSON string array validation (FILE-68-FILE-68-1)', () => {
   it('generateSearchQueries falls back to [topic] when LLM returns an empty array', async () => {
@@ -29,5 +29,39 @@ describe('refine-queries JSON string array validation (FILE-68-FILE-68-1)', () =
 
     const invalidOnlyLlm = vi.fn(async () => '["", null, {"q": "nope"}]');
     expect(await generateSubQuestions('my fallback topic', invalidOnlyLlm)).toEqual(['my fallback topic']);
+  });
+});
+
+describe('formatSpecPreamble malformed LLM field handling (FILE-68-FILE-68-2)', () => {
+  it('retains valid fields when exclusions, successCriteria, or keyTerms are non-arrays', () => {
+    const preamble = formatSpecPreamble(JSON.stringify({
+      scope: 'Compare consensus protocols under network partitions.',
+      exclusions: 'none',
+      successCriteria: 'Must cite empirical benchmarks',
+      keyTerms: { primary: 'Raft' },
+    }));
+
+    expect(preamble).toContain('RESEARCH SPECIFICATION:');
+    expect(preamble).toContain('Scope: Compare consensus protocols under network partitions.');
+    expect(preamble).not.toContain('Exclusions:');
+    expect(preamble).not.toContain('Success criteria:');
+    expect(preamble).not.toContain('Key terms:');
+  });
+
+  it('filters non-string items inside arrays and returns empty string for non-object JSON', () => {
+    const preamble = formatSpecPreamble(JSON.stringify({
+      scope: 'Distributed storage',
+      exclusions: ['legacy systems', 42, null, '  '],
+      successCriteria: ['Measure tail latency', false],
+      keyTerms: ['LSM-tree', 'WAL', 100],
+    }));
+
+    expect(preamble).toContain('Exclusions: legacy systems');
+    expect(preamble).toContain('  - Measure tail latency');
+    expect(preamble).toContain('Key terms: LSM-tree, WAL');
+
+    expect(formatSpecPreamble('null')).toBe('');
+    expect(formatSpecPreamble('[]')).toBe('');
+    expect(formatSpecPreamble('"just a string"')).toBe('');
   });
 });

@@ -81,16 +81,26 @@ export async function classificationModel(): Promise<string | undefined> {
 
 // ── Image blob helpers (docImages store) ──
 export async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
-  const m = dataUrl.match(/^data:([^;,]+)?(;base64)?,([\s\S]*)$/);
+  const m = dataUrl.match(/^data:([^,]*),([\s\S]*)$/);
   if (!m) throw new Error('bad data URL');
-  const mime = m[1] || 'image/png';
-  if (m[2]) {
-    const bin = atob(m[3]);
+  const parts = m[1].split(';').map((s) => s.trim());
+  const first = parts[0] || '';
+  const params = parts.slice(1);
+  const isBase64 = params.some((p) => p.toLowerCase() === 'base64');
+  const mime = first && !first.includes('=') && first.toLowerCase() !== 'base64' ? first : 'image/png';
+  if (isBase64) {
+    const bin = atob(m[2]);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return new Blob([bytes], { type: mime });
   }
-  return new Blob([decodeURIComponent(m[3])], { type: mime });
+  let decoded = m[2];
+  try {
+    decoded = decodeURIComponent(m[2]);
+  } catch {
+    // Allow unencoded '%' in raw inline payloads (e.g. SVG width="100%" with ;utf8,)
+  }
+  return new Blob([decoded], { type: mime });
 }
 
 export async function blobToDataUrl(blob: Blob): Promise<string> {

@@ -41,8 +41,10 @@ async function runSingleMcpTool(opts: {
   topic: string;
   projectId: string;
   onProgress: (s: string) => void;
+  signal?: AbortSignal;
 }): Promise<{ docId: string; source: SourceRecord } | null> {
-  const { conn, server, tool, topic, projectId, onProgress } = opts;
+  const { conn, server, tool, topic, projectId, onProgress, signal } = opts;
+  if (signal?.aborted) throwIfAborted(signal);
   const args = argsForQuery(tool, topic);
   if (!args) {
     onProgress(`[MCP] ${server.name}/${tool.name}: no fillable query param — skipping`);
@@ -51,6 +53,7 @@ async function runSingleMcpTool(opts: {
   onProgress(`[MCP] ${server.name}: calling ${tool.name}…`);
   try {
     const text = await conn.callTool(tool.name, args);
+    if (signal?.aborted) throwIfAborted(signal);
     const gate = checkContentQuality(text, `${server.name}/${tool.name}`);
     if (!gate.pass) {
       onProgress(`[MCP] ${server.name}/${tool.name}: result rejected (${gate.reason})`);
@@ -65,7 +68,9 @@ async function runSingleMcpTool(opts: {
       source: { url: mcpUrl, title, label: 'MCP', docId: mcpDocId, tier: 'standard' },
     };
   } catch (e: any) {
-    onProgress(`[MCP] ✗ ${server.name}/${tool.name}: ${e.message}`);
+    if (signal?.aborted) throwIfAborted(signal);
+    if (e?.name === 'AbortError') throw e;
+    onProgress(`[MCP] ✗ ${server.name}/${tool.name}: ${e?.message ?? e}`);
     return null;
   }
 }
@@ -77,25 +82,29 @@ async function queryMcpServer(
   onProgress: (s: string) => void,
   signal?: AbortSignal
 ): Promise<{ sources: SourceRecord[]; docIds: string[] }> {
+  if (signal?.aborted) throwIfAborted(signal);
   const sources: SourceRecord[] = [];
   const docIds: string[] = [];
   try {
     const conn = new McpConnection(server);
     const tools = (await conn.listTools()).filter(isSearchLikeTool).slice(0, 2);
+    if (signal?.aborted) throwIfAborted(signal);
     if (tools.length === 0) {
       onProgress(`[MCP] ${server.name}: no search-like tools — skipping`);
       return { sources, docIds };
     }
     for (const tool of tools) {
       if (signal?.aborted) throwIfAborted(signal);
-      const hit = await runSingleMcpTool({ conn, server, tool, topic, projectId, onProgress });
+      const hit = await runSingleMcpTool({ conn, server, tool, topic, projectId, onProgress, signal });
       if (hit) {
         docIds.push(hit.docId);
         sources.push(hit.source);
       }
     }
   } catch (e: any) {
-    onProgress(`[MCP] ${server.name} unreachable (${e.message}) — continuing`);
+    if (signal?.aborted) throwIfAborted(signal);
+    if (e?.name === 'AbortError') throw e;
+    onProgress(`[MCP] ${server.name} unreachable (${e?.message ?? e}) — continuing`);
   }
   return { sources, docIds };
 }

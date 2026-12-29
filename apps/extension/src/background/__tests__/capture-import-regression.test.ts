@@ -14,6 +14,11 @@ const synthesizeYouTubeCaptureMock = vi.fn();
 const handleSyncToDriveMock = vi.fn();
 const resolveLinkTargetMock = vi.fn();
 const dataUrlToBlobMock = vi.fn();
+const pdfUrlToBodyMock = vi.fn();
+const pdfOpfsToBodyMock = vi.fn();
+const ensureOffscreenMock = vi.fn();
+const notifyImportProgressMock = vi.fn();
+const notifySidepanelSyncMock = vi.fn();
 
 vi.mock('../../lib/db', () => ({
   saveDocument: (...a: unknown[]) => saveDocumentMock(...a),
@@ -31,10 +36,10 @@ vi.mock('../../lib/vector-store', () => ({
 }));
 
 vi.mock('../../lib/pdf-parser', () => ({
-  pdfUrlToBody: vi.fn(),
-  pdfOpfsToBody: vi.fn(),
+  pdfUrlToBody: (...a: unknown[]) => pdfUrlToBodyMock(...a),
+  pdfOpfsToBody: (...a: unknown[]) => pdfOpfsToBodyMock(...a),
   pdfBase64ToBody: vi.fn(),
-  ensureOffscreen: vi.fn(),
+  ensureOffscreen: (...a: unknown[]) => ensureOffscreenMock(...a),
 }));
 
 vi.mock('../deep-researcher', () => ({
@@ -42,8 +47,8 @@ vi.mock('../deep-researcher', () => ({
 }));
 
 vi.mock('../sw/state', () => ({
-  notifyImportProgress: vi.fn(),
-  notifySidepanelSync: vi.fn(),
+  notifyImportProgress: (...a: unknown[]) => notifyImportProgressMock(...a),
+  notifySidepanelSync: (...a: unknown[]) => notifySidepanelSyncMock(...a),
   flashBadge: vi.fn(),
 }));
 
@@ -69,6 +74,8 @@ vi.mock('../sw/youtube-synthesis', () => ({
 
 import {
   handleImportLocalMd,
+  handleImportLocalPdf,
+  handleFetchUrlPreview,
   captureTab,
   captureSelectionFromContextMenu,
 } from '../sw/capture-import';
@@ -223,5 +230,115 @@ describe('capture-import regressions', () => {
     }
     expect(linkDocumentToProjectMock).toHaveBeenCalledWith('proj-1', 'sel-1');
     expect(linkDocumentToProjectMock).toHaveBeenCalledWith('proj-1', 'sel-2');
+  });
+
+  it('FILE-05-05: saveCapturedWebPage skips embed, YouTube synthesis, and Drive sync when saveDocument reports isDuplicate', async () => {
+    saveDocumentMock.mockResolvedValue({ id: 'existing-doc', chunks: [], isDuplicate: true });
+    scrapeTabViaContentScriptMock.mockResolvedValue({
+      kind: 'youtube',
+      title: 'Already Captured Video',
+      author: 'Channel',
+      url: 'https://www.youtube.com/watch?v=dup123',
+      markdown: '## Transcript\n\nExisting transcript.',
+      wordCount: 4,
+    });
+
+    const res = await captureTab({ id: 9, url: 'https://www.youtube.com/watch?v=dup123' } as chrome.tabs.Tab, 'proj-1');
+    await flushMicrotasks();
+
+    expect(res.isDuplicate).toBe(true);
+    expect(linkDocumentToProjectMock).toHaveBeenCalledWith('proj-1', 'existing-doc');
+    expect(synthesizeYouTubeCaptureMock).not.toHaveBeenCalled();
+    expect(embedChunksForDocMock).not.toHaveBeenCalled();
+    expect(handleSyncToDriveMock).not.toHaveBeenCalled();
+  });
+
+  it('FILE-05-06: malformed inline data URI in local markdown does not leave an orphaned unlinked document', async () => {
+    dataUrlToBlobMock.mockImplementation(async (du: string) => {
+      if (du.includes('BADBASE64')) throw new DOMException('Invalid character', 'InvalidCharacterError');
+      return new Blob(['ok'], { type: 'image/png' });
+    });
+
+    const md = '# Notes\n\n![bad](data:image/png;base64,BADBASE64!!!)\n\n![good](data:image/png;base64,iVBORw0KGgo=)';
+    const res = await handleImportLocalMd({
+      projectId: 'proj-1',
+      files: [{ name: 'mixed.md', content: md }],
+    });
+
+    expect(res).toEqual({ imported: 1, total: 1, errors: [] });
+    expect(linkDocumentToProjectMock).toHaveBeenCalledWith('proj-1', 'doc-1');
+    expect(addChunksToVectorStoreMock).toHaveBeenCalledWith('proj-1', expect.any(Array));
+    expect(saveDocImagesMock).toHaveBeenCalledTimes(1);
+    expect(saveDocImagesMock.mock.calls[0][1]).toHaveLength(1);
+    expect(saveDocImagesMock.mock.calls[0][1][0].imgId).toBe('md.2');
+  });
+
+  it('FILE-05-07: handles bare % characters in PDF URL query and pathname without throwing URIError', async () => {
+    pdfUrlToBodyMock.mockResolvedValue('Parsed PDF content with enough words to pass validation '.repeat(3));
+
+    const preview = await handleFetchUrlPreview({ url: 'https://example.com/100%_report.pdf?q=100%' });
+    expect(preview.title).toBe('100%_report');
+
+    const tabRes = await captureTab(
+      { id: 10, url: 'https://example.com/docs/quarterly_50%25_bad%.pdf?ref=100%', title: '' } as chrome.tabs.Tab,
+      'proj-1',
+    );
+    expect(tabRes.title).toBe('quarterly_50%25_bad%');
+  });
+
+  it('FILE-05-08 & XC-09-04: emits pdf-complete error and cleans up OPFS files when ensureOffscreen rejects', async () => {
+    const removeEntry = vi.fn(async () => undefined);
+    vi.stubGlobal('navigator', {
+      storage: { getDirectory: vi.fn(async () => ({ removeEntry })) },
+    });
+    ensureOffscreenMock.mockRejectedValue(new Error('Offscreen unavailable'));
+
+    const res = await handleImportLocalPdf({
+      projectId: 'proj-1',
+      files: [
+        { name: 'a.pdf', opfsName: 'import-a.pdf', size: 50_000 },
+        { name: 'b.pdf', opfsName: 'import-b.pdf', size: 60_000 },
+      ],
+    });
+    await flushMicrotasks();
+
+    expect(res).toEqual({ accepted: true, total: 2 });
+    expect(removeEntry).toHaveBeenCalledWith('import-a.pdf');
+    expect(removeEntry).toHaveBeenCalledWith('import-b.pdf');
+    expect(notifyImportProgressMock).toHaveBeenCalledWith({
+      type: 'pdf-complete',
+      imported: 0,
+      total: 2,
+      errors: ['Offscreen unavailable'],
+    });
+    expect(notifySidepanelSyncMock).toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('XC-09-04: cleans up OPFS temp file in capture-import when <16KB check rejects or pdfOpfsToBody throws', async () => {
+    const removeEntry = vi.fn(async () => undefined);
+    vi.stubGlobal('navigator', {
+      storage: { getDirectory: vi.fn(async () => ({ removeEntry })) },
+    });
+    ensureOffscreenMock.mockResolvedValue(undefined);
+    pdfOpfsToBodyMock.mockRejectedValue(new Error('Offscreen closed mid-parse'));
+
+    await handleImportLocalPdf({
+      projectId: 'proj-1',
+      files: [
+        { name: 'alias.pdf', opfsName: 'import-small.pdf', size: 512 },
+        { name: 'crash.pdf', opfsName: 'import-crash.pdf', size: 50_000 },
+      ],
+    });
+    await flushMicrotasks();
+
+    expect(removeEntry).toHaveBeenCalledWith('import-small.pdf');
+    expect(removeEntry).toHaveBeenCalledWith('import-crash.pdf');
+    expect(notifyImportProgressMock).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'pdf-complete',
+      imported: 0,
+      total: 2,
+    }));
+    vi.unstubAllGlobals();
   });
 });

@@ -15,9 +15,9 @@ import {
 import { wikipediaSearch, wikipediaPageSummary } from '../../lib/free-apis';
 import { gatherWebSnippets } from '../deep-researcher';
 import { MAX_HISTORY_TURNS, embedOpts } from './state';
-import { isChatWebFallbackEnabled, isWebDataAgentEnabled } from './media-utils';
+import { isChatWebFallbackEnabled } from './media-utils';
 import type { PageContext } from './page-context';
-import { getObservedApiCalls, discoverPageEndpoints, agenticDataGather } from './agentic-data';
+import { handleDataCommandBranch } from './chat-request-data';
 import {
   LANGUAGE_RULE, LANGUAGE_DIRECTIVE, RESPONSE_STYLE,
   buildLiveWebPrompt, buildGeneralFallbackPrompt, buildPageGroundedPrompt,
@@ -91,112 +91,10 @@ async function loadSessionContext(chatId: string, projectId: string): Promise<Lo
   };
 }
 
-function buildDataSiteSearchQuery(q: string): string {
-  const searchQ = q.replace(/^\/data\s+/i, '').trim();
-  if (/\bsite:\S+/i.test(searchQ)) return searchQ;
-  const hasNettimoto = /\b(nettimoto|nettimopo)\b/i.test(searchQ);
-  const hasTori = /\btori(?:\.fi)?\b/i.test(searchQ);
-  if (hasNettimoto && hasTori) return `(site:nettimoto.com OR site:tori.fi) ${searchQ}`;
-  if (hasNettimoto) return `site:nettimoto.com ${searchQ}`;
-  if (hasTori) return `site:tori.fi ${searchQ}`;
-  return searchQ;
-}
+const MAX_MISSING_DOCS_FALLBACK = 12;
 
-async function collectActiveTabEndpoints(): Promise<{ observed: string[]; discovered: string[]; host: string }> {
-  try {
-    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (!tabs[0]?.id) return { observed: [], discovered: [], host: '' };
-    const [observed, disc] = await Promise.all([
-      getObservedApiCalls(tabs[0].id),
-      discoverPageEndpoints(tabs[0].id),
-    ]);
-    return { observed, discovered: disc.candidates, host: disc.host };
-  } catch {
-    return { observed: [], discovered: [], host: '' };
-  }
-}
-
-function buildDataDisabledResult(
-  ctx: LoadedSessionContext,
-  onStatus?: (s: string) => void
-): ChatRequestResult {
-  onStatus?.('Writing the answer…');
-  return {
-    systemPrompt: LANGUAGE_DIRECTIVE + ctx.rulesBlock + ctx.localeBlock +
-      `The Web-data agent (/data) is currently disabled in Settings. ` +
-      `Tell the user plainly in 1-2 friendly sentences (in the SAME language as their request) ` +
-      `that /data is off by default and they can enable "Web-data agent (/data)" in Settings → Answering, then retry. ` +
-      `Do NOT invent prices, listings, API responses, or web data.`,
-    formattedHistory: ctx.formattedHistory,
-    grounded: false,
-    branch: 'general',
-    place: undefined,
-  };
-}
-
-function buildDataSystemPrompt(blocks: string[]): string {
-  const header =
-    `You are a data analyst. You were given data gathered from public APIs and/or web search (below). ` +
-    `Answer the user's request using ONLY that data — build the table/ranking/summary they asked for, and ` +
-    `include the LINK for each listing/item so the user can open it. Cite the sources/endpoints you used, and ` +
-    `state plainly if the data is incomplete or a call failed. Do not invent rows, prices, or links.\n\n`;
-  const body = blocks.length
-    ? `GATHERED DATA:\n${blocks.join('\n')}`
-    : `NO DATA WAS FETCHED THIS TURN. Report ONLY that, honestly. HARD RULES:\n` +
-      `- Do NOT claim whether the site has or lacks an API — you did NOT verify that.\n` +
-      `- Do NOT invent prices, listings, or any data.\n` +
-      `State that neither the site's API nor a web search returned usable data this turn, and suggest the ` +
-      `user reload the page and retry, or try a more specific query. Offer that one next step and nothing more.`;
-  return header + body;
-}
-
-async function handleDataCommandBranch(
-  q: string,
-  ctx: LoadedSessionContext,
-  signal: AbortSignal,
-  onStatus?: (s: string) => void
-): Promise<ChatRequestResult> {
-  if (!(await isWebDataAgentEnabled())) {
-    return buildDataDisabledResult(ctx, onStatus);
-  }
-  try {
-    const { observed, discovered, host } = await collectActiveTabEndpoints();
-    const gathered = await agenticDataGather({ question: q, observed, discovered, host, signal, onStatus }).catch((e) => {
-      console.warn('[DATA] gather failed:', e);
-      return { blocks: [] as string[], sources: [] as Array<{ title: string; url: string }> };
-    });
-    let { blocks, sources } = gathered;
-
-    if (blocks.length === 0) {
-      onStatus?.('Searching target site APIs & web data…');
-      const web = await gatherWebSnippets(buildDataSiteSearchQuery(q), { signal }).catch(() => null);
-      if (web?.context) {
-        blocks = [`\n\n--- WEB DATA & LISTINGS ---\n${web.context}\n--- END WEB DATA ---`];
-        sources = web.sources || [];
-      }
-    }
-
-    return {
-      systemPrompt: LANGUAGE_DIRECTIVE + ctx.rulesBlock + ctx.localeBlock + buildDataSystemPrompt(blocks) +
-        `\n\nWRITE THE ENTIRE ANSWER IN THE SAME LANGUAGE AS THE USER'S REQUEST above (the /data question). ` +
-        `The gathered sources may be in other languages — translate as needed, but the answer's language must match the request, not the data.`,
-      formattedHistory: ctx.formattedHistory,
-      grounded: false,
-      branch: (sources.length ? 'web' : 'general') as ChatBranch,
-      place: undefined,
-    };
-  } catch (dataErr) {
-    console.warn('[DATA] branch failed:', dataErr);
-    return {
-      systemPrompt: LANGUAGE_DIRECTIVE + ctx.rulesBlock + ctx.localeBlock +
-        `The /data data-gathering step hit an internal error this turn. Tell the user plainly and briefly ` +
-        `that gathering failed and to try again or rephrase — in the SAME language as their request. Do NOT invent any data.`,
-      formattedHistory: ctx.formattedHistory,
-      grounded: false,
-      branch: 'general',
-      place: undefined,
-    };
-  }
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
 }
 
 async function tryWikipediaKnowledge(
@@ -234,10 +132,11 @@ async function handleGeneralKnowledgeBranch(
 ): Promise<ChatRequestResult> {
   onStatus?.('Looking it up…');
   if (ctx.chatWebFallback) {
-    onStatus?.('Searching the web…');
+    onStatus?.('chat.searchingWeb');
     try {
       const webQuery = ctx.place && isLocationDependent(prompt) ? `${prompt} ${ctx.place}` : prompt;
-      const web = await gatherWebSnippets(webQuery, { signal, onStatus }).catch(() => null);
+      const web = await gatherWebSnippets(webQuery, { signal, onStatus });
+      throwIfAborted(signal);
       if (web?.context) {
         const systemPrompt = ctx.rulesBlock +
           `You are a helpful assistant. The excerpts below were pulled from a live web search just now — treat them as your facts. ` +
@@ -268,7 +167,7 @@ function tryFastPathBranch(
   onStatus?: (s: string) => void
 ): ChatRequestResult | null {
   if (sourceMode === 'general') {
-    onStatus?.('Writing the answer…');
+    onStatus?.('chat.writingAnswer');
     const systemPrompt = ctx.rulesBlock + ctx.localeBlock +
       `You are a helpful assistant. The user has asked you to answer from your OWN general knowledge — ` +
       `do NOT search the web and do NOT use their saved sources, even if some would be relevant. ` +
@@ -277,7 +176,7 @@ function tryFastPathBranch(
     return { systemPrompt: LANGUAGE_DIRECTIVE + systemPrompt, formattedHistory: ctx.formattedHistory, grounded: false, place: ctx.place, branch: 'general' };
   }
   if (isChitchat(prompt)) {
-    onStatus?.('Writing the answer…');
+    onStatus?.('chat.writingAnswer');
     const isFresh = ctx.formattedHistory.length < 2;
     const systemPrompt = ctx.rulesBlock +
       (isFresh
@@ -290,7 +189,7 @@ function tryFastPathBranch(
     return { systemPrompt: LANGUAGE_DIRECTIVE + systemPrompt, formattedHistory: ctx.formattedHistory, grounded: false, branch: 'chitchat' };
   }
   if (isAssistantMetaQuestion(prompt)) {
-    onStatus?.('Writing the answer…');
+    onStatus?.('chat.writingAnswer');
     const systemPrompt = ctx.rulesBlock +
       `You are Magpie, a research assistant that lives in the user's browser side panel. The user is asking about YOU — ` +
       `your capabilities, languages, or identity — NOT about the open page or their sources; do not answer from those. ` +
@@ -313,11 +212,14 @@ async function expandSparseChunks(
   if (relevantChunks.length >= 5 || effectiveQuery.length <= 10) return;
   try {
     const expandedQueries = await expandQuery(effectiveQuery, signal);
+    throwIfAborted(signal);
     if (expandedQueries.length === 0) return;
     console.log('[RAG] Expanding query variants:', expandedQueries.length, expandedQueries);
     const existingIds = new Set(relevantChunks.map(c => c.id));
     for (const variant of expandedQueries) {
+      throwIfAborted(signal);
       const variantChunks = await searchSessionChunks(projectId, variant, 10, docIds, embedOpts());
+      throwIfAborted(signal);
       for (const chunk of variantChunks) {
         if (!existingIds.has(chunk.id)) {
           relevantChunks.push(chunk);
@@ -326,6 +228,7 @@ async function expandSparseChunks(
       }
     }
   } catch (e) {
+    if (signal.aborted) throw e;
     console.warn('[RAG] Query expansion failed, using initial results:', e);
   }
 }
@@ -334,23 +237,25 @@ async function coverMissingWorkspaceDocs(
   projectId: string,
   ragQuery: string,
   docIds: string[],
-  relevantChunks: any[]
+  relevantChunks: any[],
+  signal: AbortSignal
 ): Promise<void> {
   if (docIds.length <= 1) return;
   const coveredDocIds = new Set(relevantChunks.map((c: any) => c.docId));
-  const missingDocIds = docIds.filter(id => !coveredDocIds.has(id));
+  const missingDocIds = docIds.filter(id => !coveredDocIds.has(id)).slice(0, MAX_MISSING_DOCS_FALLBACK);
   if (missingDocIds.length === 0) return;
 
+  throwIfAborted(signal);
   console.log('[RAG] Checking remaining workspace docs for query relevance:', missingDocIds.length, missingDocIds);
+  const limit = Math.min(20, missingDocIds.length * 5);
+  const extra = await searchSessionChunks(projectId, ragQuery, limit, missingDocIds, embedOpts()).catch(() => []);
+  throwIfAborted(signal);
   const existingIds = new Set(relevantChunks.map((c: any) => c.id || c.anchorId));
-  for (const missingId of missingDocIds) {
-    const extra = await searchSessionChunks(projectId, ragQuery, 15, [missingId], embedOpts()).catch(() => []);
-    for (const chunk of extra) {
-      const cid = (chunk as any).id || chunk.anchorId;
-      if (!existingIds.has(cid)) {
-        relevantChunks.push(chunk);
-        existingIds.add(cid);
-      }
+  for (const chunk of extra) {
+    const cid = (chunk as any).id || chunk.anchorId;
+    if (!existingIds.has(cid)) {
+      relevantChunks.push(chunk);
+      existingIds.add(cid);
     }
   }
   console.log('[RAG] Total relevant chunks across workspace docs:', relevantChunks.length);
@@ -362,11 +267,13 @@ async function retrieveWorkspaceChunks(
   docIds: string[],
   signal: AbortSignal
 ): Promise<any[]> {
+  throwIfAborted(signal);
   const ragQuery = stripConversationalPreamble(effectiveQuery);
   const relevantChunks: any[] = await searchSessionChunks(projectId, ragQuery, 40, docIds, embedOpts());
+  throwIfAborted(signal);
   console.log('[RAG] Initial search chunks:', ragQuery.slice(0, 50), relevantChunks.length);
   await expandSparseChunks(projectId, effectiveQuery, docIds, relevantChunks, signal);
-  await coverMissingWorkspaceDocs(projectId, ragQuery, docIds, relevantChunks);
+  await coverMissingWorkspaceDocs(projectId, ragQuery, docIds, relevantChunks, signal);
   return relevantChunks;
 }
 
@@ -376,14 +283,16 @@ async function runWebOrGeneralFallback(params: {
   signal: AbortSignal;
   onStatus?: (s: string) => void;
   warnLabel: string;
+  forceWeb?: boolean;
 }): Promise<{ systemPrompt: string; webSources: Array<{ title: string; url: string }> }> {
-  const { effectiveQuery, ctx, signal, onStatus, warnLabel } = params;
+  const { effectiveQuery, ctx, signal, onStatus, warnLabel, forceWeb } = params;
   let web: { context: string; sources: Array<{ title: string; url: string }> } = { context: '', sources: [] };
-  if (ctx.chatWebFallback) {
-    onStatus?.('Searching the web…');
+  if (forceWeb || ctx.chatWebFallback) {
+    onStatus?.('chat.searchingWeb');
     try {
       const webQuery = ctx.place && isLocationDependent(effectiveQuery) ? `${effectiveQuery} ${ctx.place}` : effectiveQuery;
       web = await gatherWebSnippets(webQuery, { signal, onStatus });
+      throwIfAborted(signal);
     } catch (e) {
       if (signal.aborted) throw e;
       console.warn(warnLabel, e);
@@ -483,7 +392,7 @@ async function determinePageRouting(params: {
     ? detectQueryIntent(effectiveQuery, { hasPage: !!pageContext, hasWorkspaceDocs })
     : null;
   const skipPageClass = detectedIntent === 'web_search' || detectedIntent === 'workspace_docs';
-  const usePage = !skipPageClass && sourceMode !== 'sources' && !!pageContext
+  const usePage = !skipPageClass && sourceMode !== 'sources' && sourceMode !== 'web' && !!pageContext
     && await isQuestionAboutPage(effectiveQuery, pageContext, signal);
   return { detectedIntent, usePage };
 }
@@ -493,7 +402,7 @@ function buildNoPageDeixisResult(
   formattedHistory: ChatTurn[],
   onStatus?: (s: string) => void
 ): ChatRequestResult {
-  onStatus?.('Writing the answer…');
+  onStatus?.('chat.writingAnswer');
   const noPageSys =
     `You are Magpie, a research assistant in the user's browser side panel. The user asked about "this page" but NO page is attached to this chat. ` +
     `Tell them, in one or two friendly sentences, to open the page in the browser and toggle 📄 ON (or paste a URL/text) so you can read it. ` +
@@ -521,7 +430,7 @@ async function resolveSubstantiveBranch(params: {
 }): Promise<ChatRequestResult> {
   const { projectId, effectiveQuery, sourceMode, detectedIntent, usePage, pageContext, ctx, relevantChunks, formattedHistory, historyLedger, signal, onStatus } = params;
 
-  if (!usePage && !pageContext && mentionsPageDeixis(effectiveQuery) && !shouldGroundOnWorkspace({ sourceMode, detectedIntent, usePage, effectiveQuery, relevantChunks })) {
+  if (sourceMode !== 'web' && !usePage && !pageContext && mentionsPageDeixis(effectiveQuery) && !shouldGroundOnWorkspace({ sourceMode, detectedIntent, usePage, effectiveQuery, relevantChunks })) {
     return buildNoPageDeixisResult(ctx, formattedHistory, onStatus);
   }
 
@@ -540,11 +449,12 @@ async function resolveSubstantiveBranch(params: {
     });
   } else {
     ({ systemPrompt, webSources } = await runWebOrGeneralFallback({
-      effectiveQuery, ctx, signal, onStatus, warnLabel: '[chat web] fallback failed'
+      effectiveQuery, ctx, signal, onStatus, warnLabel: '[chat web] fallback failed',
+      forceWeb: sourceMode === 'web',
     }));
   }
 
-  onStatus?.('Writing the answer…');
+  onStatus?.('chat.writingAnswer');
   const branch: ChatBranch = grounded ? 'citation' : usePage ? 'page' : webSources.length ? 'web' : 'general';
   return {
     systemPrompt: LANGUAGE_DIRECTIVE + ctx.rulesBlock + ctx.localeBlock + historyLedger + systemPrompt,
@@ -573,9 +483,10 @@ export async function buildChatRequest(params: BuildChatRequestParams): Promise<
   const { detectedIntent, usePage } = await determinePageRouting({
     sourceMode, effectiveQuery, pageContext, hasWorkspaceDocs: ctx.docIds.length > 0, signal
   });
-  if (!usePage) onStatus?.('Searching your sources…');
+  const skipWorkspace = usePage || sourceMode === 'web' || detectedIntent === 'web_search';
+  if (!skipWorkspace) onStatus?.('chat.searchingSources');
 
-  const relevantChunks = !usePage && ctx.docIds.length > 0
+  const relevantChunks = !skipWorkspace && ctx.docIds.length > 0
     ? await retrieveWorkspaceChunks(projectId, effectiveQuery, ctx.docIds, signal)
     : [];
 

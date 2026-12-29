@@ -6,8 +6,8 @@ import { scrapeUrl } from '../deep-researcher';
 import { selectTreePaths, type RepoRef } from '../../lib/query-intent';
 import { parseRouterSelection, selectSemantic, type RerankFn, type LinkRef, type Selection } from '../../lib/context-retrieval';
 import { sendToOffscreen } from '../../lib/offscreen-client';
-import { embedOpts } from './state';
-import { pageContextCache, PAGE_CONTEXT_TTL_MS } from './page-context';
+import { embedOpts, INTENT_LLM_TIMEOUT_MS, deadlineSignal, withTimeout } from './state';
+import { pageContextCache, PAGE_CONTEXT_TTL_MS, setPageContextCache } from './page-context';
 
 export interface RepoTree {
   paths: string[];
@@ -25,73 +25,112 @@ type LlmChatFn = (sys: string, hist: any[], user: string, signal?: AbortSignal) 
 const repoTreeCache = new Map<string, { tree: RepoTree; ts: number }>();
 const REPO_TREE_TTL_MS = 10 * 60 * 1000;
 const REPO_TREE_MAX_ENTRIES = 8_000; // give up on monorepos — a truncated random slice misleads
+const REPO_TREE_PAGE_SIZE = 100;
+const REPO_TREE_MAX_PAGES = Math.ceil(REPO_TREE_MAX_ENTRIES / REPO_TREE_PAGE_SIZE);
+const REPO_FETCH_TIMEOUT_MS = 15_000;
 const repoFileCache = new Map<string, { text: string; ts: number }>();
 const REPO_FILE_MAX_CHARS = 14_000;
 const LINKED_PAGE_BUDGET = 8_000;
 
-async function fetchGitHubTree(ref: RepoRef): Promise<RepoTree | null> {
+function createRepoFetchDeadline(parentSignal?: AbortSignal): { signal: AbortSignal; done: () => void } {
+  if (parentSignal) return deadlineSignal(parentSignal, REPO_FETCH_TIMEOUT_MS);
+  return { signal: AbortSignal.timeout(REPO_FETCH_TIMEOUT_MS), done: () => {} };
+}
+
+async function fetchRepoJson(
+  url: string,
+  init: Omit<RequestInit, 'signal'> = {},
+  parentSignal?: AbortSignal,
+  requireJsonContentType = false
+): Promise<any | null> {
+  if (parentSignal?.aborted) {
+    throw (parentSignal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  const { signal, done } = createRepoFetchDeadline(parentSignal);
+  try {
+    const res = await fetch(url, { ...init, signal });
+    if (!res.ok) return null;
+    if (requireJsonContentType && !(res.headers.get('content-type') || '').includes('json')) return null;
+    return await res.json();
+  } finally {
+    done();
+  }
+}
+
+async function fetchGitHubTree(ref: RepoRef, signal?: AbortSignal): Promise<RepoTree | null> {
   let branch = ref.branch;
   const apiBase = ref.enterpriseHost
     ? `https://${ref.enterpriseHost}/api/v3`
     : 'https://api.github.com';
   const headers = { 'Accept': 'application/vnd.github+json' };
   if (!branch) {
-    const repoRes = await fetch(`${apiBase}/repos/${ref.owner}/${ref.repo}`, { headers });
-    if (!repoRes.ok) return null;
-    branch = (await repoRes.json()).default_branch as string;
+    const repoData = await fetchRepoJson(`${apiBase}/repos/${ref.owner}/${ref.repo}`, { headers }, signal);
+    if (!repoData) return null;
+    branch = repoData.default_branch as string;
   }
-  const treeRes = await fetch(
+  const tree = await fetchRepoJson(
     `${apiBase}/repos/${ref.owner}/${ref.repo}/git/trees/${encodeURIComponent(branch!)}?recursive=1`,
-    { headers }
+    { headers },
+    signal
   );
-  if (!treeRes.ok) return null;
-  const tree = await treeRes.json();
+  if (!tree) return null;
   const paths = (tree.tree || []).map((t: any) => t.type === 'tree' ? `${t.path}/` : t.path).filter(Boolean);
   return { paths, branch: branch! };
 }
 
-async function resolveGitLabBranch(projectId: string, branch?: string): Promise<string | null> {
+async function resolveGitLabBranch(projectId: string, branch?: string, signal?: AbortSignal): Promise<string | null> {
   if (branch) return branch;
-  const projRes = await fetch(`https://gitlab.com/api/v4/projects/${projectId}`, {
-    headers: { 'Accept': 'application/json' }
-  });
-  if (!projRes.ok) return null;
-  return ((await projRes.json()).default_branch as string) || null;
+  const data = await fetchRepoJson(
+    `https://gitlab.com/api/v4/projects/${projectId}`,
+    { headers: { 'Accept': 'application/json' } },
+    signal
+  );
+  return (data?.default_branch as string) || null;
 }
 
-async function fetchGitLabTreePage(projectId: string, branch: string, page: number): Promise<string[] | null> {
+async function fetchGitLabTreePage(
+  projectId: string,
+  branch: string,
+  page: number,
+  signal?: AbortSignal
+): Promise<string[] | null> {
   const url =
     `https://gitlab.com/api/v4/projects/${projectId}/repository/tree` +
-    `?recursive=true&per_page=100&page=${page}&ref=${encodeURIComponent(branch)}`;
-  const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
-  if (!res.ok) return null;
-  const items: any[] = await res.json();
-  return items.map(t => t.type === 'tree' ? `${t.path}/` : t.path);
+    `?recursive=true&per_page=${REPO_TREE_PAGE_SIZE}&page=${page}&ref=${encodeURIComponent(branch)}`;
+  const items = await fetchRepoJson(url, { headers: { 'Accept': 'application/json' } }, signal);
+  if (!Array.isArray(items)) return null;
+  return items.map((t: any) => t.type === 'tree' ? `${t.path}/` : t.path);
 }
 
-async function fetchGitLabTree(ref: RepoRef): Promise<RepoTree | null> {
+async function fetchGitLabTree(ref: RepoRef, signal?: AbortSignal): Promise<RepoTree | null> {
   const projectId = encodeURIComponent(`${ref.owner}/${ref.repo}`);
-  const branch = await resolveGitLabBranch(projectId, ref.branch);
+  const branch = await resolveGitLabBranch(projectId, ref.branch, signal);
   if (!branch) return null;
 
   const paths: string[] = [];
-  for (let page = 1; page <= 30; page++) {
-    const pagePaths = await fetchGitLabTreePage(projectId, branch, page);
-    if (!pagePaths) return page === 1 ? null : { paths, branch };
+  let complete = false;
+  for (let page = 1; page <= REPO_TREE_MAX_PAGES + 1; page++) {
+    const pagePaths = await fetchGitLabTreePage(projectId, branch, page, signal);
+    if (!pagePaths) return null;
     paths.push(...pagePaths);
-    if (pagePaths.length < 100 || paths.length > REPO_TREE_MAX_ENTRIES) break;
+    if (paths.length > REPO_TREE_MAX_ENTRIES) return null;
+    if (pagePaths.length < REPO_TREE_PAGE_SIZE) {
+      complete = true;
+      break;
+    }
   }
-  return { paths, branch };
+  return complete ? { paths, branch } : null;
 }
 
-async function fetchAzureTree(ref: RepoRef): Promise<RepoTree | null> {
-  const res = await fetch(
+async function fetchAzureTree(ref: RepoRef, signal?: AbortSignal): Promise<RepoTree | null> {
+  const data = await fetchRepoJson(
     `https://dev.azure.com/${ref.owner}/${encodeURIComponent(ref.project!)}/_apis/git/repositories/${encodeURIComponent(ref.repo)}/items?recursionLevel=Full&api-version=7.1-preview.1` +
     (ref.branch ? `&versionDescriptor.version=${encodeURIComponent(ref.branch)}&versionDescriptor.versionType=branch` : ''),
-    { headers: { 'Accept': 'application/json' } }
+    { headers: { 'Accept': 'application/json' } },
+    signal,
+    true
   );
-  if (!res.ok || !(res.headers.get('content-type') || '').includes('json')) return null;
-  const data = await res.json();
+  if (!data) return null;
   const paths = (data.value || [])
     .map((t: any) => {
       const p = String(t.path || '').replace(/^\//, '');
@@ -101,52 +140,58 @@ async function fetchAzureTree(ref: RepoRef): Promise<RepoTree | null> {
   return { paths, branch: ref.branch ?? '' };
 }
 
-async function resolveBitbucketBranch(ref: RepoRef): Promise<string | null> {
+async function resolveBitbucketBranch(ref: RepoRef, signal?: AbortSignal): Promise<string | null> {
   if (ref.branch) return ref.branch;
-  const repoRes = await fetch(`https://api.bitbucket.org/2.0/repositories/${ref.owner}/${ref.repo}`);
-  if (!repoRes.ok) return null;
-  return ((await repoRes.json()).mainbranch?.name as string) || null;
+  const data = await fetchRepoJson(
+    `https://api.bitbucket.org/2.0/repositories/${ref.owner}/${ref.repo}`,
+    {},
+    signal
+  );
+  return (data?.mainbranch?.name as string) || null;
 }
 
-async function fetchBitbucketTreePage(url: string): Promise<{ paths: string[]; next: string | null } | null> {
-  const res: Response = await fetch(url);
-  if (!res.ok) return null;
-  const data: any = await res.json();
+async function fetchBitbucketTreePage(
+  url: string,
+  signal?: AbortSignal
+): Promise<{ paths: string[]; next: string | null } | null> {
+  const data = await fetchRepoJson(url, {}, signal);
+  if (!data) return null;
   const paths = (data.values || []).map((v: any) => v.type === 'commit_directory' ? `${v.path}/` : v.path);
   return { paths, next: data.next || null };
 }
 
-async function fetchBitbucketTree(ref: RepoRef): Promise<RepoTree | null> {
-  const branch = await resolveBitbucketBranch(ref);
+async function fetchBitbucketTree(ref: RepoRef, signal?: AbortSignal): Promise<RepoTree | null> {
+  const branch = await resolveBitbucketBranch(ref, signal);
   if (!branch) return null;
 
   const paths: string[] = [];
   let next: string | null =
     `https://api.bitbucket.org/2.0/repositories/${ref.owner}/${ref.repo}/src/${encodeURIComponent(branch)}/` +
-    `?max_depth=8&pagelen=100&fields=values.path,values.type,next`;
+    `?max_depth=8&pagelen=${REPO_TREE_PAGE_SIZE}&fields=values.path,values.type,next`;
 
-  for (let page = 0; next && page < 20; page++) {
-    const pageData = await fetchBitbucketTreePage(next);
-    if (!pageData) return paths.length > 0 ? { paths, branch } : null;
+  for (let page = 0; next && page < REPO_TREE_MAX_PAGES; page++) {
+    const pageData = await fetchBitbucketTreePage(next, signal);
+    if (!pageData) return null;
     paths.push(...pageData.paths);
     next = pageData.next;
-    if (paths.length > REPO_TREE_MAX_ENTRIES) break;
+    if (paths.length > REPO_TREE_MAX_ENTRIES) return null;
   }
+  if (next !== null) return null;
   return { paths, branch };
 }
 
-const TREE_FETCHERS: Record<RepoRef['provider'], (ref: RepoRef) => Promise<RepoTree | null>> = {
+const TREE_FETCHERS: Record<RepoRef['provider'], (ref: RepoRef, signal?: AbortSignal) => Promise<RepoTree | null>> = {
   github: fetchGitHubTree,
   gitlab: fetchGitLabTree,
   azure: fetchAzureTree,
   bitbucket: fetchBitbucketTree
 };
 
-export async function getRepoTree(ref: RepoRef): Promise<RepoTree | null> {
+export async function getRepoTree(ref: RepoRef, signal?: AbortSignal): Promise<RepoTree | null> {
   const cacheKey = `${ref.provider}:${ref.label}@${ref.branch ?? ''}`;
   const entry = repoTreeCache.get(cacheKey);
   if (entry && Date.now() - entry.ts < REPO_TREE_TTL_MS) return entry.tree;
-  const tree = await TREE_FETCHERS[ref.provider](ref);
+  const tree = await TREE_FETCHERS[ref.provider](ref, signal);
   if (!tree || tree.paths.length === 0 || tree.paths.length > REPO_TREE_MAX_ENTRIES) return null;
   repoTreeCache.set(cacheKey, { tree, ts: Date.now() });
   return tree;
@@ -169,11 +214,24 @@ function buildRepoRawFileUrl(ref: RepoRef, branch: string, path: string): string
   }
 }
 
-async function fetchRepoFileRaw(ref: RepoRef, branch: string, path: string): Promise<string | null> {
+async function fetchRepoFileRaw(
+  ref: RepoRef,
+  branch: string,
+  path: string,
+  parentSignal?: AbortSignal
+): Promise<string | null> {
+  if (parentSignal?.aborted) {
+    throw (parentSignal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
   const url = buildRepoRawFileUrl(ref, branch, path);
-  const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
-  if (!res.ok) return null;
-  return res.text();
+  const { signal, done } = createRepoFetchDeadline(parentSignal);
+  try {
+    const res = await fetch(url, { signal });
+    if (!res.ok) return null;
+    return await res.text();
+  } finally {
+    done();
+  }
 }
 
 export async function getPageContextStrategy(): Promise<PageCtxStrategy> {
@@ -205,6 +263,7 @@ async function selectRouter(
   llmChat: LlmChatFn,
   signal: AbortSignal,
 ): Promise<Selection | null> {
+  if (signal.aborted) throw (signal.reason ?? new DOMException('Aborted', 'AbortError'));
   const catalogFiles = filePaths.length
     ? selectTreePaths(filePaths.filter(p => !p.endsWith('/')), question, 6_000).selected
     : [];
@@ -219,12 +278,16 @@ async function selectRouter(
     `Question: ${question}\n\n` +
     (catalogFiles.length ? `Repository files:\n${catalogFiles.join('\n')}\n\n` : '') +
     (catalogLinks.length ? `Page links (title — url):\n${catalogLinks.map(l => `${l.anchorText || l.url} — ${l.url}`).join('\n')}\n` : '');
+  const d = deadlineSignal(signal, INTENT_LLM_TIMEOUT_MS);
   try {
-    const raw = await llmChat(sys, [], user, signal);
+    const raw = await withTimeout(llmChat(sys, [], user, d.signal), INTENT_LLM_TIMEOUT_MS, 'router selection');
     return parseRouterSelection(raw, catalogFiles, catalogLinks);
   } catch (e) {
+    if (signal.aborted) throw e;
     console.warn('[CTX] router LLM selection failed:', e);
     return null;
+  } finally {
+    d.done();
   }
 }
 
@@ -245,6 +308,7 @@ export async function selectPageContext(params: SelectPageContextParams): Promis
     const routed = await selectRouter(question, filePaths, links, llmChat, signal);
     if (routed) return routed;
   }
+  if (signal.aborted) return { files: [], links: [] };
   return selectSemantic(question, files, links, offscreenRerank);
 }
 
@@ -252,12 +316,16 @@ export async function selectPageContext(params: SelectPageContextParams): Promis
 export async function fetchRepoFileBlock(
   ref: RepoRef,
   branch: string,
-  path: string
+  path: string,
+  signal?: AbortSignal
 ): Promise<{ block: string; chars: number } | null> {
   const cacheKey = `${ref.provider}:${ref.label}@${branch}:${path}`;
   let entry = repoFileCache.get(cacheKey);
   if (!entry || Date.now() - entry.ts > REPO_TREE_TTL_MS) {
-    const text = await fetchRepoFileRaw(ref, branch, path).catch(() => null);
+    const text = await fetchRepoFileRaw(ref, branch, path, signal).catch((e) => {
+      if (signal?.aborted) throw e;
+      return null;
+    });
     if (!text) return null;
     entry = { text, ts: Date.now() };
     repoFileCache.set(cacheKey, entry);
@@ -277,6 +345,7 @@ export async function fetchLinkBlock(
   title: string,
   signal: AbortSignal
 ): Promise<{ block: string; chars: number; source: { title: string; url: string } } | null> {
+  if (signal.aborted) return null;
   let md: string;
   let t: string;
   const cached = pageContextCache.get(url);
@@ -284,11 +353,12 @@ export async function fetchLinkBlock(
     md = cached.ctx.markdown;
     t = cached.ctx.title;
   } else {
+    if (cached) pageContextCache.delete(url);
     const scraped = await scrapeUrl(url, signal).catch(() => null);
     if (!scraped?.markdown) return null;
     md = scraped.markdown;
     t = scraped.title || title;
-    pageContextCache.set(url, { ctx: { title: t, url, markdown: md }, ts: Date.now() });
+    setPageContextCache(url, { ctx: { title: t, url, markdown: md }, ts: Date.now() });
   }
   const body = md.slice(0, LINKED_PAGE_BUDGET);
   const block =

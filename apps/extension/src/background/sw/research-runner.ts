@@ -14,8 +14,13 @@ import {
 } from '../../lib/research-store';
 import { enqueueResearch, dequeueResearch } from '../../lib/research-queue';
 import {
+  buildRefinePlanPrompts,
+  formatResearchReportText,
+  formatResearchRules,
   parseDeepResearchRequest,
+  parseRefinedResearchPlan,
   removeQueuedResearchForProject,
+  requeueResearchItem,
   resolveResearchErrorMessage,
   type DeepResearchRequest
 } from './research-runner-helpers';
@@ -25,8 +30,8 @@ import { runDeepResearch, generateSubQuestions } from '../deep-researcher';
 import { getProviderSettings, chatWithCustom, chatWithCustomStream } from '../llm-client';
 import {
   SW_BOOT_AT, abortControllers, researchControllers, researchStartsPending,
-  LLM_CALL_TIMEOUT_MS, LLM_STREAM_IDLE_MS, RESEARCH_STALL_MS, RESEARCH_MAX_WALL_MS,
-  deadlineSignal, notifySidepanelSync
+  INTENT_LLM_TIMEOUT_MS, LLM_CALL_TIMEOUT_MS, LLM_STREAM_IDLE_MS, RESEARCH_STALL_MS, RESEARCH_MAX_WALL_MS,
+  deadlineSignal, withTimeout, notifySidepanelSync
 } from './state';
 import { handleSyncToDrive } from './drive-sync';
 
@@ -97,25 +102,9 @@ export async function handleRefineResearchPlan(request: Record<string, unknown>)
   const feedback = request.feedback as string;
   if (!effectiveTopic || !feedback) throw new Error('effectiveTopic and feedback are required');
 
-  const sys = `You are revising a research plan based on user feedback. Apply the feedback faithfully: reword/add/remove sub-questions, narrow or broaden the topic — whatever the user asked. Keep 3-7 sub-questions.
-Return STRICT JSON only: {"topic": "<revised research topic, one sentence>", "subQuestions": ["...", ...]}`;
-  const user = `CURRENT PLAN
-Topic: ${effectiveTopic}
-Sub-questions:
-${subQuestions.map((q, i) => `${i + 1}. ${q}`).join('\n') || '(none)'}
-
-USER FEEDBACK: ${feedback}`;
-
+  const { sys, user } = buildRefinePlanPrompts(effectiveTopic, subQuestions, feedback);
   const res = await chatWithCustom(sys, [], user);
-  const start = res.indexOf('{');
-  const end = res.lastIndexOf('}');
-  if (start === -1 || end === -1) throw new Error('Could not parse revised plan');
-  const json = JSON.parse(res.slice(start, end + 1));
-  const revisedTopic = typeof json.topic === 'string' && json.topic.length > 3 ? json.topic : effectiveTopic;
-  const revisedQuestions = Array.isArray(json.subQuestions)
-    ? json.subQuestions.filter((q: unknown) => typeof q === 'string' && (q as string).length > 3).slice(0, 7)
-    : subQuestions;
-  return { effectiveTopic: revisedTopic, subQuestions: revisedQuestions };
+  return parseRefinedResearchPlan(res, effectiveTopic, subQuestions);
 }
 
 async function isResearchActive(): Promise<boolean> {
@@ -129,6 +118,11 @@ async function isResearchActive(): Promise<boolean> {
 }
 
 const pendingStartControllers = new Map<string, AbortController>();
+const pendingStartChatIds = new Map<string, string>();
+
+function isResearchBusyInMemory(): boolean {
+  return researchControllers.size > 0 || researchStartsPending.size > 0;
+}
 
 async function startResearchRun(params: {
   projectId: string;
@@ -140,10 +134,18 @@ async function startResearchRun(params: {
 }): Promise<Record<string, unknown>> {
   const { projectId, chatId, topic, mode, sourceMode = 'auto', preResolved } = params;
   researchStartsPending.add(projectId);
+  if (chatId) pendingStartChatIds.set(projectId, chatId);
   const startCtl = new AbortController();
   pendingStartControllers.set(projectId, startCtl);
   try {
-    const chatFn = (s: string, u: string) => chatWithCustom(s, [], u, startCtl.signal);
+    const chatFn = async (s: string, u: string) => {
+      const d = deadlineSignal(startCtl.signal, INTENT_LLM_TIMEOUT_MS);
+      try {
+        return await withTimeout(chatWithCustom(s, [], u, d.signal), INTENT_LLM_TIMEOUT_MS, 'research topic resolution');
+      } finally {
+        d.done();
+      }
+    };
     let effectiveTopic = topic;
     if (!preResolved) {
       try {
@@ -163,20 +165,30 @@ async function startResearchRun(params: {
     }
     return await executeResearch({ projectId, chatId, topic, effectiveTopic, mode, sourceMode });
   } finally {
-    if (pendingStartControllers.get(projectId) === startCtl) pendingStartControllers.delete(projectId);
+    if (pendingStartControllers.get(projectId) === startCtl) {
+      pendingStartControllers.delete(projectId);
+      pendingStartChatIds.delete(projectId);
+    }
     researchStartsPending.delete(projectId);
   }
 }
 
 let queueDraining = false;
 
-async function drainResearchQueue(): Promise<void> {
+export async function drainResearchQueue(): Promise<void> {
   if (queueDraining) return;
   queueDraining = true;
   try {
-    if (researchControllers.size > 0 || researchStartsPending.size > 0 || await isResearchActive()) return;
+    if (isResearchBusyInMemory() || await isResearchActive() || isResearchBusyInMemory()) return;
     const next = await dequeueResearch();
     if (!next) return;
+    if (isResearchBusyInMemory()) {
+      await requeueResearchItem(next);
+      if (!isResearchBusyInMemory()) scheduleQueueDrain();
+      return;
+    }
+    researchStartsPending.add(next.projectId);
+    if (next.chatId) pendingStartChatIds.set(next.projectId, next.chatId);
     chrome.runtime.sendMessage({
       action: 'DEEP_RESEARCH_LOG', projectId: next.projectId, status: '[QUEUE] Starting next queued research…'
     }).catch(() => {});
@@ -228,31 +240,37 @@ async function queueBusyResearch(params: {
     }).catch(() => {});
   }
   chrome.runtime.sendMessage({ action: 'DEEP_RESEARCH_QUEUED', projectId: params.projectId, position }).catch(() => {});
+  if (!isResearchBusyInMemory() && !queueDraining) scheduleQueueDrain();
   return { success: true, queued: true, position };
 }
 
 async function tryClaimAndRunResearch(params: DeepResearchRequest): Promise<Record<string, unknown>> {
   const { projectId } = params;
   researchStartsPending.add(projectId);
+  if (params.chatId) pendingStartChatIds.set(projectId, params.chatId);
   let handedOff = false;
   try {
     await persistResearchCommand(params.chatId, params.topic, params.mode, params.sourceMode);
     if (!researchStartsPending.has(projectId)) return { success: false, error: 'Cancelled' };
     if (researchControllers.size > 0 || await isResearchActive()) {
       researchStartsPending.delete(projectId);
+      pendingStartChatIds.delete(projectId);
       return await queueBusyResearch(params);
     }
     if (!researchStartsPending.has(projectId)) return { success: false, error: 'Cancelled' };
     handedOff = true;
     return await startResearchRun(params);
   } finally {
-    if (!handedOff) researchStartsPending.delete(projectId);
+    if (!handedOff) {
+      researchStartsPending.delete(projectId);
+      pendingStartChatIds.delete(projectId);
+    }
   }
 }
 
 export async function handleDeepResearch(request: Record<string, unknown>): Promise<Record<string, unknown>> {
   const params = parseDeepResearchRequest(request);
-  if (researchStartsPending.size > 0 || researchControllers.size > 0) {
+  if (isResearchBusyInMemory()) {
     await persistResearchCommand(params.chatId, params.topic, params.mode, params.sourceMode);
     return await queueBusyResearch(params);
   }
@@ -261,16 +279,7 @@ export async function handleDeepResearch(request: Record<string, unknown>): Prom
 
 async function buildResearchRules(projectId: string, effectiveTopic: string): Promise<string> {
   const rp = await getProject(projectId).catch(() => null);
-  const languageBlock =
-    `--- REPORT LANGUAGE ---\n` +
-    `The research topic is: "${effectiveTopic.slice(0, 300)}".\n` +
-    `Write the ENTIRE report — headings, body, tables, and verdict — in the SAME language as that topic.\n` +
-    `If the topic is clearly in English, output strictly in English. Never switch language mid-report.\n` +
-    `--- END REPORT LANGUAGE ---\n\n`;
-  const workspaceBlock = rp?.rules?.trim()
-    ? `--- WORKSPACE INSTRUCTIONS (always follow these) ---\n${rp.rules.trim()}\n--- END WORKSPACE INSTRUCTIONS ---\n\n`
-    : '';
-  return languageBlock + workspaceBlock;
+  return formatResearchRules(effectiveTopic, rp?.rules);
 }
 
 function createResearchChatFn(
@@ -294,9 +303,12 @@ function createResearchSynthesisFn(
   chatFn: (s: string, u: string) => Promise<string>
 ): (sys: string, user: string) => Promise<string> {
   return async (sys: string, user: string): Promise<string> => {
+    if (signal.aborted) {
+      throw (signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    }
     let full = '';
     const ctl = new AbortController();
-    const onAbort = () => ctl.abort();
+    const onAbort = () => ctl.abort(signal.reason);
     signal.addEventListener('abort', onAbort, { once: true });
     let idleTimer = setTimeout(() => ctl.abort(new Error('stream idle timeout')), LLM_STREAM_IDLE_MS);
     try {
@@ -341,13 +353,10 @@ function startResearchWatchdog(
 
 async function persistResearchResult(params: ResearchParams, synthesis: string, researchModel: string): Promise<void> {
   if (!params.chatId) return;
-  const interpretedNote = params.effectiveTopic !== params.topic ? `*Interpreted as: "${params.effectiveTopic}"*\n\n` : '';
-  const headingTopic = params.topic.length > 120 ? params.topic.slice(0, 117) + '…' : params.topic;
-  const headingPrefix = params.sourceMode === 'academic' ? 'Academic Research' : 'Deep Research';
   await saveChatMessage({
     chatId: params.chatId,
     role: 'assistant',
-    text: `## ${headingPrefix}: ${headingTopic}\n\n${interpretedNote}${synthesis}`,
+    text: formatResearchReportText(params, synthesis),
     timestamp: new Date().toISOString(),
     provider: researchModel
   });
@@ -499,6 +508,7 @@ export async function resumePendingResearch(): Promise<void> {
     if (!await shouldResumeJob(job)) return;
 
     researchStartsPending.add(job.projectId);
+    if (job.chatId) pendingStartChatIds.set(job.projectId, job.chatId);
     try {
       const attemptCount = await incrementResumeAttempts();
       if (attemptCount > 12) {
@@ -518,6 +528,7 @@ export async function resumePendingResearch(): Promise<void> {
       });
     } finally {
       researchStartsPending.delete(job.projectId);
+      pendingStartChatIds.delete(job.projectId);
     }
   } catch (e) {
     console.warn('Research resume failed', e);
@@ -526,9 +537,11 @@ export async function resumePendingResearch(): Promise<void> {
   }
 }
 
-async function cancelProjectResearch(projectId: string): Promise<void> {
+async function cancelProjectResearch(projectId: string, fallbackChatId?: string): Promise<void> {
   const activeController = researchControllers.get(projectId);
+  const pendingChatId = pendingStartChatIds.get(projectId);
   const wasPending = researchStartsPending.delete(projectId);
+  pendingStartChatIds.delete(projectId);
   pendingStartControllers.get(projectId)?.abort();
 
   const removedCount = await removeQueuedResearchForProject(projectId);
@@ -553,7 +566,7 @@ async function cancelProjectResearch(projectId: string): Promise<void> {
     chrome.runtime.sendMessage({
       action: 'DEEP_RESEARCH_DONE',
       projectId,
-      chatId: ownsStoredJob ? storedJob?.chatId : undefined,
+      chatId: (ownsStoredJob ? storedJob?.chatId : undefined) ?? pendingChatId ?? fallbackChatId,
       cancelled: true
     }).catch(() => {});
     scheduleQueueDrain();
@@ -569,7 +582,7 @@ export async function handleCancelTask(request: Record<string, unknown>): Promis
     abortControllers.delete(chatId);
   }
   if (projectId) {
-    await cancelProjectResearch(projectId);
+    await cancelProjectResearch(projectId, chatId);
   }
   return {};
 }

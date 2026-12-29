@@ -97,21 +97,54 @@ async function resolvePageRepoRef(
   return linkedRef;
 }
 
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw (signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+}
+
+function linkAbortSignals(a: AbortSignal, b: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+  const ctl = new AbortController();
+  if (a.aborted) { ctl.abort(a.reason); return { signal: ctl.signal, cleanup: () => {} }; }
+  if (b.aborted) { ctl.abort(b.reason); return { signal: ctl.signal, cleanup: () => {} }; }
+  const onA = () => ctl.abort(a.reason);
+  const onB = () => ctl.abort(b.reason);
+  a.addEventListener('abort', onA, { once: true });
+  b.addEventListener('abort', onB, { once: true });
+  return {
+    signal: ctl.signal,
+    cleanup: () => {
+      a.removeEventListener('abort', onA);
+      b.removeEventListener('abort', onB);
+    },
+  };
+}
+
 async function fetchSelectedItems(
   selection: Selection,
   repoRef: RepoRef | null,
-  tree: RepoTree | null
+  tree: RepoTree | null,
+  signal: AbortSignal
 ): Promise<GatheredContext> {
+  throwIfAborted(signal);
   if (!selection.files.length && !selection.links.length) return { blocks: [], sources: [] };
   const items: EnrichItem[] = [
     ...(tree && repoRef ? selection.files.map(path => ({ kind: 'file' as const, path })) : []),
     ...selection.links.map(l => ({ kind: 'link' as const, url: l.url, title: l.title })),
   ];
-  return fetchWithinBudget(items, async (item, sig) => {
-    if (item.kind === 'file' && repoRef && tree) return fetchRepoFileBlock(repoRef, tree.branch, item.path);
-    if (item.kind === 'link') return fetchLinkBlock(item.url, item.title, sig);
-    return null;
+  const gathered = await fetchWithinBudget(items, async (item, budgetSig) => {
+    if (signal.aborted) return null;
+    const linked = linkAbortSignals(signal, budgetSig);
+    try {
+      if (item.kind === 'file' && repoRef && tree) return await fetchRepoFileBlock(repoRef, tree.branch, item.path, linked.signal);
+      if (item.kind === 'link') return await fetchLinkBlock(item.url, item.title, linked.signal);
+      return null;
+    } finally {
+      linked.cleanup();
+    }
   });
+  throwIfAborted(signal);
+  return gathered;
 }
 
 async function runEnrichmentStrategy(params: {
@@ -125,7 +158,9 @@ async function runEnrichmentStrategy(params: {
   onStatus?: (s: string) => void;
 }): Promise<GatheredContext> {
   const { strategy, effectiveQuery, repoRef, tree, linkRefs, pageMarkdown, signal, onStatus } = params;
+  throwIfAborted(signal);
   const runSemantic = async (): Promise<GatheredContext> => {
+    throwIfAborted(signal);
     const selection = await selectPageContext({
       strategy: 'semantic',
       question: effectiveQuery,
@@ -134,10 +169,11 @@ async function runEnrichmentStrategy(params: {
       llmChat: chatWithCustom,
       signal,
     }).catch(e => {
+      if (signal.aborted) throw e;
       console.warn('[CTX] selection failed:', e);
       return { files: [], links: [] } as Selection;
     });
-    return fetchSelectedItems(selection, repoRef, tree);
+    return fetchSelectedItems(selection, repoRef, tree, signal);
   };
 
   if (strategy === 'router') {
@@ -149,14 +185,18 @@ async function runEnrichmentStrategy(params: {
       links: linkRefs,
       llmChat: chatWithCustom,
       signal,
-    }).catch(() => ({ files: [], links: [] } as Selection));
-    return fetchSelectedItems(routed, repoRef, tree);
+    }).catch(e => {
+      if (signal.aborted) throw e;
+      return { files: [], links: [] } as Selection;
+    });
+    return fetchSelectedItems(routed, repoRef, tree, signal);
   }
   if (strategy === 'agentic') {
     onStatus?.('Exploring the page…');
     return agenticGather({
       question: effectiveQuery, repoRef, tree, linkRefs, signal, pageMarkdown, onStatus
     }).catch(async e => {
+      if (signal.aborted) throw e;
       console.warn('[CTX] agentic failed, falling back to semantic:', e);
       return runSemantic();
     });
@@ -193,6 +233,14 @@ async function maybeForwardCheckSameSite(
   }
 }
 
+function shouldCheckSameSite(
+  enrich: GatheredContext,
+  repoRef: RepoRef | null,
+  chatWebFallback: boolean
+): boolean {
+  return !enrich.blocks.length && !enrich.sources.length && !repoRef && chatWebFallback;
+}
+
 export async function appendPageContextAndEnrichment(params: {
   pageContext: PageContext;
   effectiveQuery: string;
@@ -201,12 +249,21 @@ export async function appendPageContextAndEnrichment(params: {
   onStatus?: (s: string) => void;
 }): Promise<string> {
   const { pageContext, effectiveQuery, signal, chatWebFallback, onStatus } = params;
-  onStatus?.('Reading the page…');
+  throwIfAborted(signal);
+  onStatus?.('chat.readingPage');
   let extra = buildPageBaseBlock(pageContext);
 
   const strategy = await getPageContextStrategy();
+  throwIfAborted(signal);
   const repoRef = await resolvePageRepoRef(pageContext, effectiveQuery, onStatus);
-  const tree = repoRef ? await getRepoTree(repoRef).catch(() => null) : null;
+  throwIfAborted(signal);
+  const tree = repoRef
+    ? await getRepoTree(repoRef, signal).catch(e => {
+      if (signal.aborted) throw e;
+      return null;
+    })
+    : null;
+  throwIfAborted(signal);
 
   if (tree && repoRef && isStructureQuestion(effectiveQuery)) {
     const { selected, truncated } = selectTreePaths(tree.paths, effectiveQuery);
@@ -227,7 +284,8 @@ export async function appendPageContextAndEnrichment(params: {
     console.log('[CTX] followed sources:', enrich.sources.map(s => s.url).join(', '));
   }
 
-  if (!enrich.sources.length && !repoRef && chatWebFallback) {
+  throwIfAborted(signal);
+  if (shouldCheckSameSite(enrich, repoRef, chatWebFallback)) {
     extra += await maybeForwardCheckSameSite(pageContext.url, effectiveQuery, signal, onStatus);
   }
   return extra;

@@ -6,7 +6,14 @@ import { resumePendingEmbeds } from '../../lib/db';
 import { ensureOffscreen as ensureOffscreenDoc, recreateOffscreen } from '../../lib/pdf-parser';
 import { setEnsureOffscreen, setRecreateOffscreen, sendToOffscreen } from '../../lib/offscreen-client';
 import { crumb, dumpCrashLog, installCrashHandlers, installCrumbReceiver } from '../../lib/crash-log';
-import { sidePanelOpen, notifySidepanelSync, flashBadge } from './state';
+import {
+  sidePanelOpen,
+  setSidePanelOpen,
+  deleteSidePanelOpen,
+  hydrateSidePanelOpen,
+  notifySidepanelSync,
+  flashBadge,
+} from './state';
 import { synthesizePendingYouTubeDocs } from './youtube-synthesis';
 import { handleSyncToDrive } from './drive-sync';
 import { scheduleEmbeddingModelMigration } from './reindex';
@@ -36,17 +43,75 @@ function startOffscreenHealthCheck(): void {
   }, 60000);
 }
 
-function startSidepanelHealthCheck(): void {
-  self.setInterval(async () => {
-    for (const [tabId, open] of sidePanelOpen) {
-      if (!open) continue;
-      try {
-        await chrome.runtime.sendMessage({ action: 'SIDEPANEL_HEALTH_CHECK' });
-      } catch {
-        sidePanelOpen.set(tabId, false);
+export async function runSidepanelHealthCheck(): Promise<void> {
+  for (const [tabId, open] of Array.from(sidePanelOpen.entries())) {
+    if (!open) continue;
+    try {
+      const res = await chrome.runtime.sendMessage({
+        action: 'SIDEPANEL_HEALTH_CHECK',
+        tabId,
+      }) as { ok?: boolean; tabId?: number } | undefined;
+      if (!res?.ok || (typeof res.tabId === 'number' && res.tabId !== tabId)) {
+        setSidePanelOpen(tabId, false);
       }
+    } catch {
+      setSidePanelOpen(tabId, false);
     }
+  }
+}
+
+function startSidepanelHealthCheck(): void {
+  self.setInterval(() => {
+    void runSidepanelHealthCheck();
   }, 120_000);
+}
+
+const OPFS_IMPORT_PREFIX = 'import-';
+const OPFS_IMPORT_SUFFIX = '.pdf';
+const STALE_OPFS_IMPORT_AGE_MS = 5 * 60 * 1000;
+
+interface OpfsDirWithEntries {
+  entries?: () => AsyncIterable<[string, FileSystemHandle]>;
+  removeEntry: (name: string) => Promise<void>;
+}
+
+async function isStaleOpfsImportEntry(
+  name: string,
+  handle: FileSystemHandle,
+  maxAgeMs: number,
+  now: number
+): Promise<boolean> {
+  if (handle.kind !== 'file') return false;
+  if (!name.startsWith(OPFS_IMPORT_PREFIX) || !name.endsWith(OPFS_IMPORT_SUFFIX)) return false;
+  try {
+    const file = await (handle as FileSystemFileHandle).getFile();
+    if (typeof file.lastModified === 'number' && file.lastModified > 0 && now - file.lastModified < maxAgeMs) {
+      return false;
+    }
+  } catch { /* unreadable stale handle — still attempt cleanup */ }
+  return true;
+}
+
+/** Sweep orphaned `import-*.pdf` OPFS temp files left behind by crashes or restarts. */
+export async function sweepStaleOpfsImports(
+  maxAgeMs = STALE_OPFS_IMPORT_AGE_MS,
+  now = Date.now()
+): Promise<number> {
+  try {
+    const root = await navigator.storage?.getDirectory?.() as unknown as OpfsDirWithEntries | undefined;
+    if (!root || typeof root.entries !== 'function') return 0;
+    let removed = 0;
+    for await (const [name, handle] of root.entries()) {
+      if (!(await isStaleOpfsImportEntry(name, handle, maxAgeMs, now))) continue;
+      try {
+        await root.removeEntry(name);
+        removed++;
+      } catch { /* locked by active import or already gone */ }
+    }
+    return removed;
+  } catch {
+    return 0;
+  }
 }
 
 async function installDnrRules(): Promise<void> {
@@ -129,6 +194,8 @@ export async function syncNetObserverRegistration(explicitEnabled?: boolean): Pr
 function registerStartupTasks(): void {
   setEnsureOffscreen(ensureOffscreenDoc);
   setRecreateOffscreen(recreateOffscreen);
+  void hydrateSidePanelOpen();
+  void sweepStaleOpfsImports();
   startOffscreenHealthCheck();
   startSidepanelHealthCheck();
   void syncNetObserverRegistration();
@@ -163,23 +230,22 @@ function registerStartupTasks(): void {
 }
 
 function registerSidepanelActionHandlers(): void {
-  chrome.sidePanel?.setOptions({ enabled: false }).catch(() => {});
-  chrome.tabs?.onRemoved?.addListener((tabId) => { sidePanelOpen.delete(tabId); });
+  chrome.tabs?.onRemoved?.addListener((tabId) => { deleteSidePanelOpen(tabId); });
 
   chrome.action.onClicked.addListener((tab) => {
     // sidePanel.open() MUST be called synchronously while the user gesture is live.
     if (!chrome.sidePanel || typeof tab.id !== 'number') return;
     const tabId = tab.id;
     if (sidePanelOpen.get(tabId) ?? false) {
-      sidePanelOpen.set(tabId, false);
+      setSidePanelOpen(tabId, false);
       chrome.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
     } else {
       chrome.sidePanel.setOptions({ tabId, path: 'sidepanel.html', enabled: true })?.catch?.(() => {});
       chrome.sidePanel.open({ tabId })
-        .then(() => { sidePanelOpen.set(tabId, true); })
+        .then(() => { setSidePanelOpen(tabId, true); })
         .catch((e) => {
           console.warn('sidePanel.open failed:', e);
-          sidePanelOpen.set(tabId, false);
+          setSidePanelOpen(tabId, false);
         });
     }
   });
@@ -187,6 +253,7 @@ function registerSidepanelActionHandlers(): void {
 
 function registerInstallAndAlarmHandlers(): void {
   chrome.runtime.onInstalled.addListener(async () => {
+    await chrome.sidePanel?.setOptions({ enabled: false }).catch(() => {});
     await installDnrRules();
     await installContextMenus();
     await syncNetObserverRegistration();
@@ -235,18 +302,24 @@ export function initializeWorkerLifecycle(): void {
 }
 
 function toggleSidepanelForTab(tabId: number, sendResponse: (res: unknown) => void): void {
+  if (!chrome.sidePanel?.setOptions || !chrome.sidePanel?.open) {
+    sendResponse({ success: false, error: 'sidePanel API unavailable' });
+    return;
+  }
   const isOpen = sidePanelOpen.get(tabId) ?? false;
   if (isOpen) {
-    sidePanelOpen.set(tabId, false);
-    chrome.sidePanel?.setOptions({ tabId, enabled: false }).catch(() => {});
-    chrome.runtime.sendMessage({ action: 'close_sidepanel' }).catch(() => {});
+    setSidePanelOpen(tabId, false);
+    chrome.sidePanel.setOptions({ tabId, enabled: false })?.catch?.(() => {});
     sendResponse({ success: true });
     return;
   }
-  chrome.sidePanel?.setOptions({ tabId, path: 'sidepanel.html', enabled: true });
+  chrome.sidePanel.setOptions({ tabId, path: 'sidepanel.html', enabled: true })?.catch?.(() => {});
   chrome.sidePanel.open({ tabId })
-    .then(() => { sidePanelOpen.set(tabId, true); sendResponse({ success: true }); })
-    .catch((err) => sendResponse({ success: false, error: String(err) }));
+    .then(() => { setSidePanelOpen(tabId, true); sendResponse({ success: true }); })
+    .catch((err) => {
+      setSidePanelOpen(tabId, false);
+      sendResponse({ success: false, error: String(err) });
+    });
 }
 
 export function handleToggleSidepanel(sender: chrome.runtime.MessageSender, sendResponse: (res: unknown) => void): void {

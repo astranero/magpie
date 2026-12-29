@@ -17,7 +17,7 @@ vi.mock('../media-utils', () => ({
   urlIsPdf: mocks.urlIsPdf,
 }));
 
-import { getPageContext, pageContextCache, type ScrapedPage } from '../page-context';
+import { getPageContext, PAGE_CONTEXT_CACHE_MAX, PAGE_CONTEXT_TTL_MS, pageContextCache, type ScrapedPage } from '../page-context';
 
 describe('getPageContext PDF viewer pdfUrl handling (FILE-36-FILE-36-06)', () => {
   const g = globalThis as Record<string, unknown>;
@@ -163,5 +163,100 @@ describe('getPageContext PDF viewer pdfUrl handling (FILE-36-FILE-36-06)', () =>
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it('caches by tab.title separately from scraped.title so Readability/YouTube title suffixes do not cause misses (FILE-36-FILE-36-05)', async () => {
+    const url = 'https://www.youtube.com/watch?v=abc123';
+    mockActiveTab(
+      { id: 20, url, title: 'Linear Attention Explained - YouTube' },
+      {
+        title: 'Linear Attention Explained',
+        url,
+        favicon: '',
+        markdown: 'Transcript text of the video.',
+        wordCount: 5,
+      }
+    );
+
+    const first = await getPageContext();
+    const second = await getPageContext();
+
+    expect(first).toEqual({
+      title: 'Linear Attention Explained',
+      url,
+      markdown: 'Transcript text of the video.',
+    });
+    expect(second).toEqual(first);
+    expect((g.chrome as { tabs: { sendMessage: ReturnType<typeof vi.fn> } }).tabs.sendMessage).toHaveBeenCalledTimes(1);
+
+    // Changing tab.title (SPA navigation on same URL) invalidates the cache
+    mockActiveTab(
+      { id: 20, url, title: 'Different Video Title - YouTube' },
+      {
+        title: 'Different Video Title',
+        url,
+        favicon: '',
+        markdown: 'Updated transcript.',
+        wordCount: 2,
+      }
+    );
+    const third = await getPageContext();
+    expect(third?.title).toBe('Different Video Title');
+  });
+
+  it('treats .pdf#fragment URLs as PDFs without scraping or HEAD fallback (FILE-36-FILE-36-07)', async () => {
+    const pdfFragmentUrl = 'https://example.com/paper.pdf#page=4';
+    const parsedPdf = '## Page 4\n\nDetailed experimental results demonstrating 2x throughput speedup across benchmarks.';
+    mockActiveTab({ id: 21, url: pdfFragmentUrl, title: 'paper.pdf' }, null);
+    mocks.pdfUrlToBody.mockResolvedValue(parsedPdf);
+
+    const ctx = await getPageContext();
+
+    expect(mocks.pdfUrlToBody).toHaveBeenCalledWith(pdfFragmentUrl, mocks.imageToText);
+    expect((g.chrome as { tabs: { sendMessage: ReturnType<typeof vi.fn> } }).tabs.sendMessage).not.toHaveBeenCalled();
+    expect(mocks.urlIsPdf).not.toHaveBeenCalled();
+    expect(ctx).toEqual({
+      title: 'paper.pdf',
+      url: pdfFragmentUrl,
+      markdown: parsedPdf,
+    });
+  });
+
+  it('deletes expired cache entries on lookup and caps pageContextCache size on insert (FILE-36-FILE-36-08)', async () => {
+    const now = Date.now();
+    const expiredUrl = 'https://example.com/expired';
+    pageContextCache.set(expiredUrl, {
+      ctx: { title: 'Expired', url: expiredUrl, markdown: 'stale' },
+      ts: now - PAGE_CONTEXT_TTL_MS - 1000,
+      tabTitle: 'Expired',
+    });
+
+    // Lookup of expired entry removes it and re-scrapes
+    mockActiveTab(
+      { id: 22, url: expiredUrl, title: 'Expired' },
+      null
+    );
+    const expiredResult = await getPageContext();
+    expect(expiredResult).toBeNull();
+    expect(pageContextCache.has(expiredUrl)).toBe(false);
+
+    // Fill cache to max capacity then add one more via getPageContext
+    for (let i = 0; i < PAGE_CONTEXT_CACHE_MAX; i++) {
+      pageContextCache.set(`https://example.com/page-${i}`, {
+        ctx: { title: `Page ${i}`, url: `https://example.com/page-${i}`, markdown: 'body' },
+        ts: now,
+        tabTitle: `Page ${i}`,
+      });
+    }
+    const freshUrl = 'https://example.com/page-new';
+    mockActiveTab(
+      { id: 23, url: freshUrl, title: 'New Page' },
+      { title: 'New Page', url: freshUrl, favicon: '', markdown: 'fresh body', wordCount: 2 }
+    );
+    await getPageContext();
+
+    expect(pageContextCache.size).toBe(PAGE_CONTEXT_CACHE_MAX);
+    expect(pageContextCache.has('https://example.com/page-0')).toBe(false);
+    expect(pageContextCache.has(freshUrl)).toBe(true);
   });
 });

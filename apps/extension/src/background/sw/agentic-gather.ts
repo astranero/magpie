@@ -158,14 +158,14 @@ function buildAgenticSystemPrompt(
   );
 }
 
-function indexPageHeadings(pageMarkdown?: string): PageHeading[] {
-  if (!pageMarkdown) return [];
+function indexPageHeadings(pageLines: string[]): PageHeading[] {
   const headings: PageHeading[] = [];
-  const hRe = /^(#{1,4})\s+(.+)$/gm;
-  let hm: RegExpExecArray | null;
-  while ((hm = hRe.exec(pageMarkdown)) !== null) {
-    const line = pageMarkdown.slice(0, hm.index).split('\n').length;
-    headings.push({ heading: hm[2].trim(), line });
+  const hRe = /^(#{1,4})\s+(.+)$/;
+  for (let i = 0; i < pageLines.length; i++) {
+    const hm = hRe.exec(pageLines[i]);
+    if (!hm) continue;
+    const heading = hm[2].trim();
+    if (heading) headings.push({ heading, line: i + 1 });
   }
   return headings;
 }
@@ -197,9 +197,18 @@ async function runReadLinkTool(ctx: GatherToolContext, call: ToolCallItem): Prom
 
 function runReadSectionTool(ctx: GatherToolContext, call: ToolCallItem): ToolCallOutcome {
   const heading = String(call.args?.heading || '').toLowerCase().trim();
-  const match = ctx.pageHeadings.find(h =>
-    h.heading.toLowerCase().includes(heading) || heading.includes(h.heading.toLowerCase())
-  );
+  if (!heading) {
+    const available = ctx.pageHeadings.map(h => `"${h.heading}"`).join(', ');
+    return {
+      call,
+      result: `Heading is required.${available ? ` Available sections: ${available}` : ''}`,
+      block: null, src: null, charCount: 0,
+    };
+  }
+  const match = ctx.pageHeadings.find(h => h.heading.toLowerCase() === heading)
+    || ctx.pageHeadings.find(h =>
+      h.heading.toLowerCase().includes(heading) || heading.includes(h.heading.toLowerCase())
+    );
   if (!match) {
     const available = ctx.pageHeadings.map(h => `"${h.heading}"`).join(', ');
     return { call, result: `Section "${heading}" not found. Available sections: ${available}`, block: null, src: null, charCount: 0 };
@@ -218,9 +227,13 @@ function runReadSectionTool(ctx: GatherToolContext, call: ToolCallItem): ToolCal
 
 function runSearchPageTool(ctx: GatherToolContext, call: ToolCallItem): ToolCallOutcome {
   const query = String(call.args?.query || '').toLowerCase();
+  if (!query.trim()) {
+    return { call, result: 'query is required', block: null, src: null, charCount: 0 };
+  }
   const CONTEXT = 3;
   const matches: string[] = [];
   const seen = new Set<string>();
+  let truncated = false;
 
   for (let i = 0; i < ctx.pageLines.length; i++) {
     if (!ctx.pageLines[i].toLowerCase().includes(query)) continue;
@@ -229,20 +242,23 @@ function runSearchPageTool(ctx: GatherToolContext, call: ToolCallItem): ToolCall
     const key = `${start}-${end}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    matches.push([`--- line ${start + 1} ---`, ...ctx.pageLines.slice(start, end)].join('\n'));
-    if (matches.length > 10) {
-      matches.push('… (more matches, refine your search)');
+    if (matches.length >= 10) {
+      truncated = true;
       break;
     }
+    matches.push([`--- line ${start + 1} ---`, ...ctx.pageLines.slice(start, end)].join('\n'));
   }
   if (matches.length === 0) return { call, result: 'no matches found', block: null, src: null, charCount: 0 };
-  const block = `\n\n--- SEARCH: "${query}" ---\n${matches.join('\n\n')}\n--- END SEARCH ---\n`;
+  const body = truncated
+    ? `${matches.join('\n\n')}\n\n… (more matches, refine your search)`
+    : matches.join('\n\n');
+  const block = `\n\n--- SEARCH: "${query}" ---\n${body}\n--- END SEARCH ---\n`;
   return { call, result: `${matches.length} match(es) for "${query}"`, block, src: null, charCount: block.length };
 }
 
 function runReadLinesTool(ctx: GatherToolContext, call: ToolCallItem): ToolCallOutcome {
-  const start = Math.max(0, (Number(call.args?.startLine) || 1) - 1);
-  const count = Math.min(Number(call.args?.count) || 50, 200);
+  const start = Math.max(0, Math.floor((Number(call.args?.startLine) || 1) - 1));
+  const count = Math.max(1, Math.min(Math.floor(Number(call.args?.count) || 50), 200));
   const end = Math.min(ctx.pageLines.length, start + count);
   if (start >= ctx.pageLines.length) {
     return { call, result: 'start line beyond page length', block: null, src: null, charCount: 0 };
@@ -353,12 +369,13 @@ export async function agenticGather(params: AgenticGatherParams): Promise<Gather
     { role: 'user', content: question }
   ];
   const state: GatherBudgetState = { used: 0, blocks: [], sources: [] };
+  const pageLines = pageMarkdown ? pageMarkdown.split('\n') : [];
   const ctx: GatherToolContext = {
     question, repoRef, tree, signal, pageMarkdown, webAllowed,
     validPaths: new Set(catalogFiles),
     linkByUrl: new Map(linkRefs.map(l => [l.url, l])),
-    pageLines: pageMarkdown ? pageMarkdown.split('\n') : [],
-    pageHeadings: indexPageHeadings(pageMarkdown),
+    pageLines,
+    pageHeadings: indexPageHeadings(pageLines),
     getUsed: () => state.used,
   };
 

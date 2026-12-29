@@ -250,7 +250,7 @@ async function retrieveSectionEvidence(
 
 function buildSectionSkeleton(sections: OutlineSection[], written: string[], currentIdx: number): string {
   return sections.map((x, xi) => {
-    const done = written.find(w => w.startsWith(`## ${x.heading}`));
+    const done = written.find(w => w === `## ${x.heading}` || w.startsWith(`## ${x.heading}\n`));
     const opening = done?.split('\n').filter(l => l && !l.startsWith('#'))[0]?.slice(0, 120) ?? '';
     const first = done ? ` — opened: "${opening}"` : '';
     const marker = done ? ' ✓' : xi === currentIdx ? '  ← YOU ARE WRITING THIS' : '';
@@ -295,6 +295,20 @@ ${RESEARCH_LANGUAGE_RULE}
 ${RESEARCH_CITATION_RULES}`;
 }
 
+async function tryDraftSectionCall(
+  label: string,
+  callPromise: Promise<string>,
+  heading: string,
+  ctx: SectionWriteContext
+): Promise<string | null> {
+  try {
+    const raw = await withKeepAlive(label, callPromise, ctx.opts.onProgress, 30_000);
+    return ctx.opts.signal?.aborted ? null : normalizeSection(raw, heading);
+  } catch {
+    return null;
+  }
+}
+
 async function draftSectionWithRetry(
   section: OutlineSection,
   index: number,
@@ -302,27 +316,19 @@ async function draftSectionWithRetry(
   ctx: SectionWriteContext
 ): Promise<string | null> {
   const { evidence, briefExcerpts } = await retrieveSectionEvidence(section, ctx);
-  if (!evidence && !briefExcerpts) return null;
+  if (ctx.opts.signal?.aborted || (!evidence && !briefExcerpts)) return null;
 
   const skeleton = buildSectionSkeleton(ctx.opts.outline.sections, ctx.written, index);
   const sys = buildSectionSystemPrompt(section, skeleton, ctx.written, ctx.opts.topic, ctx.sectionWords);
   const user = `SECTION EVIDENCE (retrieved excerpts):\n\n${evidence || '(none — use the brief excerpts)'}\n\nRELEVANT BRIEF EXCERPTS:\n\n${briefExcerpts || '(none)'}${DATA_TRAILER}`;
   const label = `[SYNTHESIZING] Section ${index + 1}/${total}: "${section.heading}"`;
 
-  let text: string | null = null;
-  try {
-    const primary = await withKeepAlive(label, (ctx.opts.synthesisFn ?? ctx.opts.llmChatFn)(sys, user), ctx.opts.onProgress, 30_000);
-    text = normalizeSection(primary, section.heading);
-  } catch { /* fall through to retry */ }
+  const primaryFn = ctx.opts.synthesisFn ?? ctx.opts.llmChatFn;
+  const text = await tryDraftSectionCall(label, primaryFn(sys, user), section.heading, ctx);
+  if (text || ctx.opts.signal?.aborted || ctx.retryBudget <= 0) return text;
 
-  if (!text && ctx.retryBudget > 0) {
-    ctx.retryBudget--;
-    try {
-      const retried = await withKeepAlive(`${label} (retry)`, ctx.opts.llmChatFn(sys, user), ctx.opts.onProgress, 30_000);
-      text = normalizeSection(retried, section.heading);
-    } catch { /* skip */ }
-  }
-  return text;
+  ctx.retryBudget--;
+  return tryDraftSectionCall(`${label} (retry)`, ctx.opts.llmChatFn(sys, user), section.heading, ctx);
 }
 
 function buildSalvagedSectionedReport(
@@ -407,6 +413,7 @@ async function runSectionDraftLoop(
 
     ctx.opts.onProgress(`[SYNTHESIZING] Section ${i + 1}/${sections.length}: "${s.heading}"…`);
     const text = await draftSectionWithRetry(s, i, sections.length, ctx);
+    if (ctx.opts.signal?.aborted) { salvaged = 'stopped'; break; }
     if (text) {
       ctx.written.push(text);
       sectionDrafts[s.id] = text;
@@ -436,6 +443,9 @@ export async function synthesizeSectionedPaper(opts: SectionedPaperOptions): Pro
   };
 
   const { failed, salvaged } = await runSectionDraftLoop(sections, sectionDrafts, ctx);
+  if (salvaged === 'stopped' && ctx.written.length === 0) {
+    throwIfAborted(opts.signal);
+  }
   if (salvaged) return buildSalvagedSectionedReport(salvaged, ctx.written, sections.length);
 
   const body = ctx.written.join('\n\n');

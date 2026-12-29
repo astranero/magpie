@@ -1,5 +1,5 @@
 import { makeDocShortId } from '../../lib/chunker';
-import { compressText } from '../../lib/citations';
+import { compressText, normalizeCitations, transformOutsideCode } from '../../lib/citations';
 import { extractDoi } from '../../lib/quality-gate';
 import { webDomainAuthority } from '../../lib/paper-rank';
 import {
@@ -16,7 +16,7 @@ import { AGENT_LABEL_NAMES, type AgentLabel, type SourceRecord, type SourceTier 
 export const BLOCKED_DOMAINS = /^(?:(?:https?:)?\/\/)?(?:[a-z0-9-]+\.)*(?:(?:duckduckgo|youtube|google|pinterest|quora|facebook|instagram|tiktok|twitter|x)\.com(?:[/:?#]|$)|reddit\.com\/r\/)/i;
 
 /** High-quality domains prioritized in search result ordering and tiering. */
-export const HIGH_QUALITY_DOMAINS = /arxiv\.org|nature\.com|science\.org|acm\.org|ieee\.org|springer\.com|wiley\.com|nih\.gov|gov\.\w+|edu$|\.ac\.|nytimes\.com|wired\.com|arstechnica\.com|hbr\.org|mckinsey\.com|mit\.edu|stanford\.edu|anthropic\.com|openai\.com|deepmind\.com|blog\.google|huggingface\.co|openalex\.org|pubmed\.ncbi\.nlm\.nih\.gov|github\.com|readthedocs\.io|docs\./;
+export const HIGH_QUALITY_DOMAINS = /arxiv\.org|nature\.com|science\.org|acm\.org|ieee\.org|springer\.com|wiley\.com|(?:^|\/\/|\.)gov(?:\.\w+)?(?:[/:?#]|$)|\.edu(?:[/:?#]|$)|\.ac\.|nytimes\.com|wired\.com|arstechnica\.com|hbr\.org|mckinsey\.com|anthropic\.com|openai\.com|deepmind\.com|blog\.google|huggingface\.co|openalex\.org|github\.com|readthedocs\.io|docs\./i;
 
 /** Publisher pages behind Cloudflare / paywalls that carry recoverable DOIs. */
 export const CLOUDFLARE_GATED = /\/\/([^/]*\.)?(dl\.acm\.org|ieeexplore\.ieee\.org|link\.springer\.com|onlinelibrary\.wiley\.com|journals\.sagepub\.com|(www\.)?sciencedirect\.com)\//i;
@@ -108,12 +108,20 @@ function extractCanonicalArxivId(u: string): string | null {
   return u.match(/(\d{4}\.\d{4,5})(?:v\d+)?/)?.[1] ?? null;
 }
 
+const TRACKING_PARAM_RE = /^(?:utm(?:_.*)?|fbclid|gclid|gbraid|wbraid|msclkid|mc_cid|mc_eid|igshid|ref|ref_src|ref_url|spm|_hsenc|_hsmi|hsctatracking|yclid|twclid|s_kwcid|mkt_tok|vero_id|oly_anon_id|oly_enc_id)$/i;
+
 function normalizeFallbackUrl(u: string): string {
   try {
     const p = new URL(u.includes('://') ? u : `https://${u}`);
     const host = p.host.replace(/^www\./i, '').toLowerCase();
-    const path = p.pathname.replace(/\/+$/, '').replace(/\.(html?|pdf)$/i, '');
-    return `${host}${path}`.toLowerCase();
+    const path = p.pathname.replace(/\/+$/, '').replace(/\.(html?|pdf)$/i, '').toLowerCase();
+    const kept: [string, string][] = [];
+    p.searchParams.forEach((val, key) => {
+      if (!TRACKING_PARAM_RE.test(key)) kept.push([key.toLowerCase(), val]);
+    });
+    kept.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+    const query = kept.length ? `?${new URLSearchParams(kept).toString()}` : '';
+    return `${host}${path}${query}`;
   } catch {
     return u.toLowerCase();
   }
@@ -164,9 +172,9 @@ export function dedupeSourceRecords(records: SourceRecord[]): SourceRecord[] {
   return out;
 }
 
-/** Escape parens so a URL doesn't terminate a markdown link early. */
+/** Escape parens and pipes so a URL doesn't break markdown links or table cells. */
 function escLinkUrl(url: string): string {
-  return url.replace(/\(/g, '%28').replace(/\)/g, '%29');
+  return url.replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/\|/g, '%7C');
 }
 
 /** Markdown link for source lists: title when known, bare URL otherwise. */
@@ -237,13 +245,16 @@ export function linkifyReportCitations(
   const numByShort = new Map<string, number>();
   const numByCanon = new Map<string, number>();
   const cited: SourceRecord[] = [];
+  const normalized = normalizeCitations(synthesis);
   const re = /\[(([a-z]\w{1,8})\.s\d+\.p\d+(?:\.\d+)?)\]/gi;
-  const text = synthesis.replace(re, (full, anchor: string, short: string) => {
-    const rec = byShort.get(short);
-    if (!rec) return full;
-    const n = assignCitationNumber(short, rec, numByShort, numByCanon, cited);
-    return formatCitationLink(n, anchor, rec);
-  });
+  const text = transformOutsideCode(normalized, (seg) =>
+    seg.replace(re, (full, anchor: string, short: string) => {
+      const rec = byShort.get(short);
+      if (!rec) return full;
+      const n = assignCitationNumber(short, rec, numByShort, numByCanon, cited);
+      return formatCitationLink(n, anchor, rec);
+    })
+  );
   return { text, cited };
 }
 
@@ -264,7 +275,7 @@ export function buildSourcesDocMarkdown(topic: string, records: SourceRecord[]):
     body += `\n## ${AGENT_LABEL_NAMES[label]} (${group.length})\n\n`;
     body += `| Source | Tier | Citations |\n|---|---|---|\n`;
     for (const r of group) {
-      const link = renderSourceEntry(r);
+      const link = renderSourceEntry(r).replace(/\|/g, '\\|');
       const tier = r.tier === 'high' ? '★ high' : 'standard';
       const cites = typeof r.citations === 'number' ? String(r.citations) : '—';
       body += `| ${link} | ${tier} | ${cites} |\n`;

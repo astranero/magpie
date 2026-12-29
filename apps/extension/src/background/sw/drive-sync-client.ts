@@ -5,7 +5,26 @@
 import {
   type DriveAuthSession,
   buildDriveChildrenQuery,
+  createMultipartBoundary,
 } from './drive-sync-helpers';
+
+export class DriveApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, statusText: string, body: string) {
+    super(`Drive API ${status}: ${statusText}. ${body}`);
+    this.name = 'DriveApiError';
+    this.status = status;
+  }
+}
+
+export function isDriveNotFoundError(err: unknown): boolean {
+  if (err instanceof DriveApiError) return err.status === 404;
+  if (typeof err === 'object' && err !== null && 'status' in err && (err as { status?: unknown }).status === 404) {
+    return true;
+  }
+  return err instanceof Error && /\bDrive API 404\b/.test(err.message);
+}
 
 export interface DriveFileEntry {
   id: string;
@@ -88,7 +107,7 @@ export async function driveRequest(
   }
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new Error(`Drive API ${res.status}: ${res.statusText}. ${body}`);
+    throw new DriveApiError(res.status, res.statusText, body);
   }
   return res;
 }
@@ -158,6 +177,32 @@ export async function listDriveTree(
   return out;
 }
 
+async function ensureFileParentMatches(
+  auth: DriveAuthSession,
+  fileId: string,
+  targetFolderId: string,
+  currentParents: unknown
+): Promise<void> {
+  if (!Array.isArray(currentParents)) return;
+  const parents = currentParents.filter((p): p is string => typeof p === 'string' && p.length > 0);
+  if (parents.length === 1 && parents[0] === targetFolderId) return;
+
+  const params = new URLSearchParams({ fields: 'id' });
+  if (!parents.includes(targetFolderId)) {
+    params.set('addParents', targetFolderId);
+  }
+  const toRemove = parents.filter((p) => p !== targetFolderId);
+  if (toRemove.length > 0) {
+    params.set('removeParents', toRemove.join(','));
+  }
+
+  await driveRequest(`/drive/v3/files/${fileId}?${params.toString()}`, auth, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+}
+
 export async function uploadMarkdown(
   auth: DriveAuthSession,
   folderId: string,
@@ -165,22 +210,23 @@ export async function uploadMarkdown(
   content: string,
   existingFileId?: string
 ): Promise<string> {
-  const boundary = '----MAGPIE_BOUNDARY';
   const metadata: Record<string, unknown> = existingFileId
     ? { name: fileName, mimeType: 'text/markdown' }
     : { name: fileName, mimeType: 'text/markdown', parents: [folderId] };
+  const metadataJson = JSON.stringify(metadata);
+  const boundary = createMultipartBoundary(content, metadataJson);
 
   const body =
     `--${boundary}\r\n` +
     `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-    JSON.stringify(metadata) +
+    metadataJson +
     `\r\n--${boundary}\r\n` +
     `Content-Type: text/markdown; charset=UTF-8\r\n\r\n` +
     content +
     `\r\n--${boundary}--`;
 
   const path = existingFileId
-    ? `/upload/drive/v3/files/${existingFileId}?uploadType=multipart`
+    ? `/upload/drive/v3/files/${existingFileId}?uploadType=multipart&fields=id,parents`
     : '/upload/drive/v3/files?uploadType=multipart';
 
   const res = await driveRequest(path, auth, {
@@ -189,7 +235,11 @@ export async function uploadMarkdown(
     body
   });
   const data = await res.json();
-  return data.id;
+  const fileId = (data.id as string) || existingFileId || '';
+  if (existingFileId && fileId) {
+    await ensureFileParentMatches(auth, fileId, folderId, data.parents);
+  }
+  return fileId;
 }
 
 export async function runBoundedQueue<T>(

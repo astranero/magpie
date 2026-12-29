@@ -3,6 +3,7 @@
 // ─────────────────────────────────────────────
 
 import { PROJECT_FOLDERS } from '../../lib/vault-layout';
+import { splitFrontmatter } from '../../lib/frontmatter';
 
 export interface DriveAuthSession {
   token: string;
@@ -22,13 +23,96 @@ export function escapeDriveQueryLiteral(value: string): string {
 }
 
 /** Keep one path segment (folder or filename stem) safe across OSes and Drive. */
-export function sanitizeSegment(name: string): string {
-  return (name || '')
+export function sanitizeSegment(name?: string | null): string {
+  const cleaned = String(name ?? '')
     .replace(/[/\\?%*:|"<>]+/g, '-')
-    .replace(/^\.+/, '')
-    .replace(/\.+$/, '')
+    .replace(/^[.\s]+/, '')
+    .replace(/[.\s]+$/, '')
     .substring(0, 120)
-    .trim() || 'untitled';
+    .replace(/^[.\s]+/, '')
+    .replace(/[.\s]+$/, '');
+  return cleaned || 'untitled';
+}
+
+function shortStableDocHash(docId: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < docId.length; i++) {
+    hash ^= docId.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Build a sanitized `.md` filename that never collides with another document
+ * in the same Drive folder (case-insensitive for macOS/Windows vaults).
+ * `usedNames` maps lowercase filename -> owning docId.
+ */
+export function resolveUniqueMarkdownFileName(
+  title: string | null | undefined,
+  docId: string,
+  usedNames: Map<string, string>
+): string {
+  const baseStem = sanitizeSegment(title);
+  const baseFile = `${baseStem}.md`;
+  const baseKey = baseFile.toLowerCase();
+  const existingOwner = usedNames.get(baseKey);
+  if (!existingOwner || existingOwner === docId) {
+    usedNames.set(baseKey, docId);
+    return baseFile;
+  }
+
+  const suffix = shortStableDocHash(docId || 'doc');
+  const maxPrefixLen = Math.max(1, 120 - suffix.length - 1);
+  const basePrefix = baseStem.substring(0, maxPrefixLen).replace(/[.\s-]+$/, '') || 'untitled';
+  let candidate = `${basePrefix}-${suffix}.md`;
+  let attempt = 2;
+  while (usedNames.has(candidate.toLowerCase()) && usedNames.get(candidate.toLowerCase()) !== docId) {
+    const extra = `-${suffix}-${attempt++}`;
+    const prefix = baseStem.substring(0, Math.max(1, 120 - extra.length)).replace(/[.\s-]+$/, '') || 'untitled';
+    candidate = `${prefix}${extra}.md`;
+  }
+  usedNames.set(candidate.toLowerCase(), docId);
+  return candidate;
+}
+
+/** Generate a per-request multipart boundary guaranteed not to collide with payload content. */
+export function createMultipartBoundary(content: string, metadataJson = ''): string {
+  let boundary = '';
+  do {
+    const rand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+    boundary = `----MAGPIE_${rand}`;
+  } while (content.includes(boundary) || metadataJson.includes(boundary));
+  return boundary;
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replace(/\\(["\\])/g, '$1').trim();
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'").trim();
+  }
+  return trimmed;
+}
+
+/** Extract an `http:` or `https:` `source:` URL from YAML frontmatter, or `''` when absent/invalid. */
+export function extractFrontmatterSourceUrl(content: string): string {
+  const { yaml } = splitFrontmatter(content || '');
+  if (!yaml) return '';
+  const match = yaml.match(/^source:\s*(.+)$/m);
+  if (!match) return '';
+  const candidate = unquoteYamlScalar(match[1]);
+  if (!candidate) return '';
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? candidate : '';
+  } catch {
+    return '';
+  }
 }
 
 /** True for visible non-dot Drive folders (always includes vault PROJECT_FOLDERS, skips .obsidian/.trash/.git). */

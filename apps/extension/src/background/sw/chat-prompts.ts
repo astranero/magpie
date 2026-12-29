@@ -7,7 +7,7 @@ import {
   needsIntentResolution, formatHistoryForIntent, isLocationDependent,
   isAssistantMetaQuestion, mentionsPageDeixis, isPageMetaQuestion
 } from '../../lib/query-intent';
-import { INTENT_LLM_TIMEOUT_MS, withTimeout } from './state';
+import { INTENT_LLM_TIMEOUT_MS, deadlineSignal, withTimeout } from './state';
 import { classificationModel } from './media-utils';
 import { wrapUntrustedContent } from '../../lib/prompt-guard';
 import type { PageContext } from './page-context';
@@ -110,6 +110,7 @@ export async function resolveQuestionIntent(
       return rewritten;
     }
   } catch (e) {
+    if (signal.aborted) throw e;
     console.warn('[INTENT] rewrite failed — using raw question', e);
   }
   return prompt;
@@ -165,15 +166,17 @@ export async function expandQuery(userQuery: string, signal: AbortSignal): Promi
   if (!endpoint || !model) return [];
 
   const headers = buildProviderHeaders(apiKey, !!isCopilot);
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    signal,
-    body: JSON.stringify({
-      model,
-      messages: [{
-        role: 'user',
-        content: `Generate exactly 3 alternative search queries for finding relevant information about: "${userQuery}"
+  const { signal: timedSignal, done } = deadlineSignal(signal, INTENT_LLM_TIMEOUT_MS);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      signal: timedSignal,
+      body: JSON.stringify({
+        model,
+        messages: [{
+          role: 'user',
+          content: `Generate exactly 3 alternative search queries for finding relevant information about: "${userQuery}"
 
 Rules:
 - Fix any spelling mistakes in the original query
@@ -182,18 +185,21 @@ Rules:
 - Keep each query short (under 10 words)
 - Keep the SAME language as the original query (do not translate to English)
 - Output ONLY the 3 queries, one per line, no numbering, no explanation`
-      }],
-      temperature: 0.3,
-      max_tokens: 150
-    })
-  });
+        }],
+        temperature: 0.3,
+        max_tokens: 150
+      })
+    });
 
-  if (!res.ok) return [];
-  const data = await res.json();
-  const content = data.choices?.[0]?.message?.content || '';
-  return content
-    .split('\n')
-    .map((line: string) => line.replace(/^\d+[.)]\s*/, '').trim())
-    .filter((line: string) => line.length > 3 && line.length < 100)
-    .slice(0, 3);
+    if (!res.ok) return [];
+    const data = await res.json();
+    const content = data.choices?.[0]?.message?.content || '';
+    return content
+      .split('\n')
+      .map((line: string) => line.replace(/^\d+[.)]\s*/, '').trim())
+      .filter((line: string) => line.length > 3 && line.length < 100)
+      .slice(0, 3);
+  } finally {
+    done();
+  }
 }

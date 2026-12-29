@@ -41,11 +41,16 @@ vi.mock('../academic-api', () => ({
 vi.mock('../indexing', () => ({
   indexResearchDoc: (...a: unknown[]) => indexResearchDoc(...a),
 }));
+const getActiveAcademicDepthMock = vi.fn((): 'abstract' | 'full' => 'full');
+const getActiveLimitsMock = vi.fn(() => ({ s2Limit: 10, hfLimit: 10, totalSourcesCap: 20, crossrefRows: 0 }));
+
 vi.mock('../runtime-state', () => ({
-  getActiveAcademicDepth: () => 'full',
-  getActiveLimits: () => ({ s2Limit: 10, hfLimit: 10, totalSourcesCap: 20, crossrefRows: 0 }),
+  getActiveAcademicDepth: () => getActiveAcademicDepthMock(),
+  getActiveLimits: () => getActiveLimitsMock(),
   getActiveQuality: () => 'standard',
-  throwIfAborted: vi.fn(),
+  throwIfAborted: (signal?: AbortSignal) => {
+    if (signal?.aborted) throw ((signal as any).reason || new Error('AbortError'));
+  },
   yieldToEventLoop: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -69,14 +74,20 @@ function makeLongGarbledPdf(tailSentinel: string): string {
 describe('academic-agent.ts open-access PDF cleaning regressions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    getActiveAcademicDepthMock.mockReturnValue('full');
+    getActiveLimitsMock.mockReturnValue({ s2Limit: 10, hfLimit: 10, totalSourcesCap: 20, crossrefRows: 0 });
     listDocuments.mockResolvedValue([]);
     findExistingDocumentByUrl.mockResolvedValue(undefined);
+    linkDocumentToProject.mockResolvedValue(undefined);
     listPages.mockResolvedValue([]);
     savePage.mockResolvedValue(undefined);
     searchCrossRef.mockResolvedValue([]);
     searchHuggingFacePapers.mockResolvedValue([]);
     searchOpenAlex.mockResolvedValue([]);
     searchPubMed.mockResolvedValue([]);
+    searchSemanticScholar.mockResolvedValue([]);
+    fetchArxivFullText.mockResolvedValue(null);
+    resolveOpenAccessPdfUrl.mockResolvedValue(null);
     indexResearchDoc.mockResolvedValue('indexed-doc-1');
   });
 
@@ -139,5 +150,226 @@ describe('academic-agent.ts open-access PDF cleaning regressions', () => {
     });
 
     expect(progress.some(line => line.includes('Full text captured (cleaned)'))).toBe(true);
+  });
+
+  it('FILE-27-2: propagates AbortSignal cancellation during restoreAcademicCache without querying providers', async () => {
+    const ac = new AbortController();
+    const err = Object.assign(new Error('Run cancelled'), { name: 'AbortError' });
+    listPages.mockResolvedValue([
+      { url: 'https://arxiv.org/abs/2601.00001', title: 'Cached 1', markdown: '# Cached 1', label: 'ACADEMIC' },
+      { url: 'https://arxiv.org/abs/2601.00002', title: 'Cached 2', markdown: '# Cached 2', label: 'ACADEMIC' },
+    ]);
+    indexResearchDoc.mockImplementationOnce(async () => {
+      ac.abort(err);
+      return 'doc-c1';
+    });
+
+    await expect(
+      runAcademicAgent({
+        projectId: 'proj-1',
+        topic: 'abort test',
+        onProgress: vi.fn(),
+        signal: ac.signal,
+        queries: ['q1', 'q2', 'q3'],
+      })
+    ).rejects.toThrow('Run cancelled');
+
+    expect(searchSemanticScholar).not.toHaveBeenCalled();
+  });
+
+  it('FILE-27-3: enforces maxSources across cache restore + API queries and skips API when budget is met', async () => {
+    getActiveLimitsMock.mockReturnValue({ s2Limit: 20, hfLimit: 15, totalSourcesCap: 40, crossrefRows: 0 });
+    listPages.mockResolvedValue(
+      Array.from({ length: 12 }, (_, i) => ({
+        url: `https://arxiv.org/abs/2601.000${String(i).padStart(2, '0')}`,
+        title: `Cached Paper ${i}`,
+        markdown: `# Cached Paper ${i}`,
+        label: 'ACADEMIC',
+      }))
+    );
+    let seq = 0;
+    indexResearchDoc.mockImplementation(async () => `cached-doc-${++seq}`);
+
+    const outcome = await runAcademicAgent({
+      projectId: 'proj-1',
+      topic: 'budget cap test',
+      onProgress: vi.fn(),
+      maxSources: 5,
+    });
+
+    expect(outcome.docIds).toHaveLength(5);
+    expect(searchSemanticScholar).not.toHaveBeenCalled();
+
+    // When cache has 3 items and maxSources is 5, at most 2 new papers are indexed.
+    vi.clearAllMocks();
+    getActiveLimitsMock.mockReturnValue({ s2Limit: 20, hfLimit: 15, totalSourcesCap: 40, crossrefRows: 0 });
+    listDocuments.mockResolvedValue([]);
+    listPages.mockResolvedValue(
+      Array.from({ length: 3 }, (_, i) => ({
+        url: `https://arxiv.org/abs/2602.0000${i}`,
+        title: `Partial Cache ${i}`,
+        markdown: `# Partial Cache ${i}`,
+        label: 'ACADEMIC',
+      }))
+    );
+    searchSemanticScholar.mockResolvedValue(
+      Array.from({ length: 8 }, (_, i) => ({
+        title: `Fresh Paper ${i}`,
+        abstract: 'Abstract.',
+        year: '2026',
+        authors: 'Author',
+        url: `https://arxiv.org/abs/2603.0000${i}`,
+        citations: 10 + i,
+      }))
+    );
+    searchHuggingFacePapers.mockResolvedValue([]);
+    searchOpenAlex.mockResolvedValue([]);
+    searchPubMed.mockResolvedValue([]);
+    searchCrossRef.mockResolvedValue([]);
+    fetchArxivFullText.mockResolvedValue(null);
+    indexResearchDoc.mockImplementation(async () => `doc-${++seq}`);
+
+    const partial = await runAcademicAgent({
+      projectId: 'proj-1',
+      topic: 'partial cache cap',
+      onProgress: vi.fn(),
+      maxSources: 5,
+    });
+    expect(partial.docIds).toHaveLength(5);
+  });
+
+  it('FILE-27-4: avoids pushing duplicate docIds and SourceRecords when distinct titles resolve to the same paper', async () => {
+    searchSemanticScholar.mockResolvedValue([
+      {
+        title: 'Attention Is All You Need',
+        abstract: 'A1',
+        year: '2017',
+        authors: 'Vaswani',
+        url: 'https://arxiv.org/abs/1706.03762',
+        citations: 100,
+      },
+      {
+        title: 'Attention Is All You Need: A Subtitle Variant',
+        abstract: 'A2',
+        year: '2017',
+        authors: 'Vaswani',
+        url: 'https://arxiv.org/pdf/1706.03762',
+        citations: 95,
+      },
+    ]);
+    findExistingDocumentByUrl.mockResolvedValue({
+      id: 'existing-attn-doc',
+      title: 'Attention Is All You Need',
+      content: '## Abstract\n\nA1\n\n## Full Paper\n\nFull text',
+    });
+
+    const outcome = await runAcademicAgent({
+      projectId: 'proj-1',
+      topic: 'transformers',
+      onProgress: vi.fn(),
+      restoreCache: false,
+    });
+
+    expect(outcome.docIds).toEqual(['existing-attn-doc']);
+    expect(outcome.sources).toHaveLength(1);
+
+    // Also cover the ingestSinglePaper guard when two distinct URLs resolve to the same existingDoc.id
+    vi.clearAllMocks();
+    getActiveAcademicDepthMock.mockReturnValue('full');
+    getActiveLimitsMock.mockReturnValue({ s2Limit: 10, hfLimit: 10, totalSourcesCap: 20, crossrefRows: 0 });
+    listDocuments.mockResolvedValue([]);
+    listPages.mockResolvedValue([]);
+    linkDocumentToProject.mockResolvedValue(undefined);
+    searchHuggingFacePapers.mockResolvedValue([]);
+    searchOpenAlex.mockResolvedValue([]);
+    searchPubMed.mockResolvedValue([]);
+    searchCrossRef.mockResolvedValue([]);
+    searchSemanticScholar.mockResolvedValue([
+      { title: 'Mirror Copy A', abstract: 'A', year: '2025', authors: 'X', url: 'https://mirror-a.example.org/p1', citations: 20 },
+      { title: 'Mirror Copy B', abstract: 'B', year: '2025', authors: 'X', url: 'https://mirror-b.example.org/p1', citations: 18 },
+    ]);
+    findExistingDocumentByUrl.mockResolvedValue({
+      id: 'shared-doc-id',
+      title: 'Canonical Paper',
+      content: '## Abstract\n\nA\n\n## Full Paper\n\nBody',
+    });
+
+    const mirrorOutcome = await runAcademicAgent({
+      projectId: 'proj-1',
+      topic: 'mirror dedup',
+      onProgress: vi.fn(),
+      restoreCache: false,
+    });
+    expect(mirrorOutcome.docIds).toEqual(['shared-doc-id']);
+    expect(mirrorOutcome.sources).toHaveLength(1);
+  });
+
+  it('FILE-27-5: reports actual full-text capture count instead of counting arXiv URLs', async () => {
+    getActiveAcademicDepthMock.mockReturnValue('abstract');
+    searchSemanticScholar.mockResolvedValue([
+      {
+        title: 'ArXiv Abstract Only 1',
+        abstract: 'A1',
+        year: '2026',
+        authors: 'A',
+        url: 'https://arxiv.org/abs/2604.00001',
+        citations: 10,
+      },
+      {
+        title: 'ArXiv Abstract Only 2',
+        abstract: 'A2',
+        year: '2026',
+        authors: 'B',
+        url: 'https://arxiv.org/abs/2604.00002',
+        citations: 12,
+      },
+    ]);
+    let seq = 0;
+    indexResearchDoc.mockImplementation(async () => `abs-doc-${++seq}`);
+
+    const abstractProgress: string[] = [];
+    await runAcademicAgent({
+      projectId: 'proj-1',
+      topic: 'abstract mode test',
+      onProgress: (s) => abstractProgress.push(s),
+      restoreCache: false,
+    });
+
+    expect(abstractProgress).toContain('[ACADEMIC] Indexed 2 paper(s) (0 with full text)');
+
+    // Full mode: arXiv full-text fails (0), non-arXiv OA PDF succeeds (1) -> reports 1 with full text.
+    getActiveAcademicDepthMock.mockReturnValue('full');
+    searchSemanticScholar.mockResolvedValue([
+      {
+        title: 'ArXiv Failed PDF',
+        abstract: 'A1',
+        year: '2026',
+        authors: 'A',
+        url: 'https://arxiv.org/abs/2604.00003',
+        citations: 10,
+      },
+      {
+        title: 'Non-ArXiv OA Paper',
+        abstract: 'A2',
+        year: '2026',
+        authors: 'B',
+        url: 'https://doi.org/10.1000/oa.2026.99',
+        doi: '10.1000/oa.2026.99',
+        citations: 15,
+      },
+    ]);
+    fetchArxivFullText.mockResolvedValueOnce(null);
+    resolveOpenAccessPdfUrl.mockResolvedValueOnce({ pdfUrl: 'https://oa.example.org/full.pdf' });
+    pdfUrlToBody.mockResolvedValueOnce('Full paper body text. '.repeat(25));
+
+    const mixedProgress: string[] = [];
+    await runAcademicAgent({
+      projectId: 'proj-1',
+      topic: 'mixed full text test',
+      onProgress: (s) => mixedProgress.push(s),
+      restoreCache: false,
+    });
+
+    expect(mixedProgress).toContain('[ACADEMIC] Indexed 2 paper(s) (1 with full text)');
   });
 });

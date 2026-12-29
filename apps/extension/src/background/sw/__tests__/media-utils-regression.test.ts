@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fetchViaJina, isPrivateOrLocalHostname, validateJinaUrl } from '../media-utils';
+import { dataUrlToBlob, fetchViaJina, isPrivateOrLocalHostname, validateJinaUrl } from '../media-utils';
 
 describe('fetchViaJina SSRF and credential leak guard (FILE-63-FILE-63-6)', () => {
   const g = globalThis as Record<string, unknown>;
@@ -115,5 +115,37 @@ describe('fetchViaJina SSRF and credential leak guard (FILE-63-FILE-63-6)', () =
     expect(isPrivateOrLocalHostname('[::1::2]')).toBe(true);
     expect(isPrivateOrLocalHostname('')).toBe(true);
     expect(() => validateJinaUrl('https://user:pw@example.com/x')).toThrow(/credentials/i);
+  });
+});
+
+describe('dataUrlToBlob media-type parameters (FILE-63-FILE-63-3)', () => {
+  it('parses data URLs with ;charset=utf-8;base64 parameters', async () => {
+    const blob = await dataUrlToBlob('data:image/svg+xml;charset=utf-8;base64,PHN2Zz48L3N2Zz4=');
+    expect(blob.type).toBe('image/svg+xml');
+    expect(await blob.text()).toBe('<svg></svg>');
+  });
+
+  it('parses non-base64 data URLs with ;utf8 or ;charset=utf-8 parameters', async () => {
+    const rawSvg = await dataUrlToBlob('data:image/svg+xml;utf8,<svg width="100%"></svg>');
+    expect(rawSvg.type).toBe('image/svg+xml');
+    expect(await rawSvg.text()).toBe('<svg width="100%"></svg>');
+
+    const encodedSvg = await dataUrlToBlob('data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E');
+    expect(encodedSvg.type).toBe('image/svg+xml');
+    expect(await encodedSvg.text()).toBe('<svg></svg>');
+  });
+
+  it('defaults MIME type to image/png when omitted or parameter-only', async () => {
+    const b1 = await dataUrlToBlob('data:;charset=utf-8;base64,SGVsbG8=');
+    expect(b1.type).toBe('image/png');
+    expect(await b1.text()).toBe('Hello');
+
+    const b2 = await dataUrlToBlob('data:,hello%20world');
+    expect(b2.type).toBe('image/png');
+    expect(await b2.text()).toBe('hello world');
+  });
+
+  it('rejects non-data URLs with bad data URL error', async () => {
+    await expect(dataUrlToBlob('https://example.com/img.png')).rejects.toThrow('bad data URL');
   });
 });

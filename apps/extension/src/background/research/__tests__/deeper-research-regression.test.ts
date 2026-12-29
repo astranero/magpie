@@ -16,6 +16,12 @@ const saveSynthesisReport = vi.fn();
 const synthesizeSectionedPaper = vi.fn();
 const synthesizeFinalPaper = vi.fn();
 const synthesizeDirectFallback = vi.fn();
+const generateResearchSpec = vi.fn();
+const generateSearchQueries = vi.fn();
+const generateSubQuestions = vi.fn();
+const realThrowIfAborted = vi.fn((signal?: AbortSignal) => {
+  if (signal?.aborted) throw ((signal as any).reason || new Error('AbortError'));
+});
 
 vi.mock('../../../lib/db', () => ({
   getDocument: (...a: unknown[]) => getDocument(...a),
@@ -43,15 +49,15 @@ vi.mock('../indexing', () => ({
 vi.mock('../refine-queries', () => ({
   applySpecPriorityOrder: (qs: string[]) => qs,
   formatSpecPreamble: () => '',
-  generateResearchSpec: vi.fn().mockResolvedValue('spec'),
-  generateSearchQueries: vi.fn().mockResolvedValue(['q1']),
-  generateSubQuestions: vi.fn().mockResolvedValue(['sq1']),
+  generateResearchSpec: (...a: unknown[]) => generateResearchSpec(...a),
+  generateSearchQueries: (...a: unknown[]) => generateSearchQueries(...a),
+  generateSubQuestions: (...a: unknown[]) => generateSubQuestions(...a),
 }));
 vi.mock('../runtime-state', () => ({
-  getActiveLimits: () => ({ rounds: 2, webQueries: 2 }),
+  getActiveLimits: () => ({ rounds: 3, webQueries: 2 }),
   getActiveSourceMode: () => 'auto',
   guardHeapOrReload: vi.fn().mockResolvedValue(false),
-  throwIfAborted: vi.fn(),
+  throwIfAborted: (...a: unknown[]) => realThrowIfAborted(...(a as [AbortSignal | undefined])),
 }));
 vi.mock('../section-synthesis', () => ({
   synthesizeDirectFallback: (...a: unknown[]) => synthesizeDirectFallback(...a),
@@ -68,6 +74,9 @@ describe('deeper-research.ts resume checkpoint regressions', () => {
     vi.clearAllMocks();
     storedDocs.clear();
     updateJob.mockResolvedValue(undefined);
+    generateResearchSpec.mockResolvedValue('spec');
+    generateSearchQueries.mockResolvedValue(['q1']);
+    generateSubQuestions.mockResolvedValue(['sq1']);
     harvestAndFollowStageRefs.mockResolvedValue(undefined);
     reclaimStageMemory.mockResolvedValue(undefined);
     saveSynthesisReport.mockResolvedValue(undefined);
@@ -178,7 +187,7 @@ describe('deeper-research.ts resume checkpoint regressions', () => {
       subQuestions: ['Q1'],
       webQueries: ['q1'],
       researchSpec: 'spec',
-      currentStage: 2, // equals rounds=2 -> all gather stages skipped, state.agents === []
+      currentStage: 3, // equals rounds=3 -> all gather stages skipped, state.agents === []
       stageBriefs: ['Brief 1', 'Brief 2'],
       gatheredDocIds: ['prev01-id'],
       outline: null,
@@ -201,5 +210,102 @@ describe('deeper-research.ts resume checkpoint regressions', () => {
     expect(savedSources[0].docId).toBe('prev01-id');
     expect(savedSources[0].url).toBe('https://arxiv.org/abs/2401.11111');
     expect(result.sources).toEqual(['[Prior Academic Paper](https://arxiv.org/abs/2401.11111)']);
+  });
+
+  it('restores checkpointed subQuestions and skips gather loop when resuming after early dynamic stop (FILE-53-FILE-53-04)', async () => {
+    getJob.mockResolvedValue({
+      phase: 'gathering',
+      subQuestions: ['Checkpointed Q1', 'Checkpointed Q2'],
+      webQueries: [], // dynamic stop persisted empty webQueries at stage 1 of 3
+      researchSpec: 'spec',
+      currentStage: 1,
+      stageBriefs: ['Stage 1 brief [dprev01.s1.p1]'],
+      gatheredDocIds: ['prev01-id'],
+      outline: null,
+      handoffContext: 'stage 1 handoff',
+    });
+
+    synthesizeFinalPaper.mockResolvedValue('Final synthesis from stage 1 [dprev01.s1.p1].');
+
+    const result = await runDeeperResearch({
+      projectId: 'proj-1',
+      topic: 'dynamic stop resume',
+      llmChatFn: vi.fn().mockResolvedValue('ok'),
+      onProgress: vi.fn(),
+    });
+
+    expect(generateSubQuestions).not.toHaveBeenCalled();
+    expect(generateSearchQueries).not.toHaveBeenCalled();
+    expect(runStageGather).not.toHaveBeenCalled();
+    expect(updateJob).toHaveBeenCalledWith(expect.objectContaining({
+      phase: 'synthesizing',
+      subQuestions: ['Checkpointed Q1', 'Checkpointed Q2'],
+      webQueries: [],
+    }));
+    expect(synthesizeFinalPaper).toHaveBeenCalledWith(expect.objectContaining({
+      subQuestions: ['Checkpointed Q1', 'Checkpointed Q2'],
+    }));
+    expect(result.synthesis).toContain('Final synthesis from stage 1');
+  });
+
+  it('skips gather stages when resuming a job already in phase=synthesizing with checkpointed briefs (FILE-53-FILE-53-04)', async () => {
+    getJob.mockResolvedValue({
+      phase: 'synthesizing',
+      subQuestions: ['Q1'],
+      webQueries: ['stale-query'],
+      researchSpec: 'spec',
+      currentStage: 1,
+      stageBriefs: ['Stage 1 brief [dprev01.s1.p1]'],
+      gatheredDocIds: ['prev01-id'],
+      outline: null,
+      handoffContext: 'handoff',
+    });
+
+    synthesizeFinalPaper.mockResolvedValue('Synthesized report.');
+
+    await runDeeperResearch({
+      projectId: 'proj-1',
+      topic: 'synthesizing resume',
+      llmChatFn: vi.fn().mockResolvedValue('ok'),
+      onProgress: vi.fn(),
+    });
+
+    expect(generateSubQuestions).not.toHaveBeenCalled();
+    expect(generateSearchQueries).not.toHaveBeenCalled();
+    expect(runStageGather).not.toHaveBeenCalled();
+  });
+
+  it('passes signal to evaluateAndRefine and skips saveSynthesisReport when aborted during evaluation (XC-05-XC-05-10)', async () => {
+    const ac = new AbortController();
+    const abortErr = Object.assign(new Error('Cancelled during eval'), { name: 'AbortError' });
+
+    getJob.mockResolvedValue({
+      phase: 'synthesizing',
+      subQuestions: ['Q1'],
+      webQueries: [],
+      researchSpec: 'spec',
+      currentStage: 1,
+      stageBriefs: ['Stage 1 brief'],
+      gatheredDocIds: ['prev01-id'],
+      outline: null,
+      handoffContext: '',
+    });
+
+    synthesizeFinalPaper.mockResolvedValue('Draft report.');
+    evaluateAndRefine.mockImplementation(async ({ signal }: { signal?: AbortSignal }) => {
+      expect(signal).toBe(ac.signal);
+      ac.abort(abortErr);
+      throw abortErr;
+    });
+
+    await expect(runDeeperResearch({
+      projectId: 'proj-1',
+      topic: 'cancel during eval',
+      llmChatFn: vi.fn().mockResolvedValue('ok'),
+      onProgress: vi.fn(),
+      signal: ac.signal,
+    })).rejects.toThrow('Cancelled during eval');
+
+    expect(saveSynthesisReport).not.toHaveBeenCalled();
   });
 });

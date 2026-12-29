@@ -119,32 +119,54 @@ function extractCachedArxivBody(cachedMarkdown: string): string | null {
   return null;
 }
 
+const EMPTY_PDF_PAGE_RE = /## Page \d+\n\n\*\(no extractable text\)\*/g;
+
+function stripEmptyPdfPages(body: string): string {
+  return body.replace(EMPTY_PDF_PAGE_RE, '').trim();
+}
+
+function propagateAbort(err: unknown, signal?: AbortSignal): void {
+  if (signal?.aborted) throwIfAborted(signal);
+  if (err instanceof Error && err.name === 'AbortError') throw err;
+}
+
+async function cleanArxivBodyIfGarbled(
+  body: string,
+  signal?: AbortSignal,
+  llmChatFn?: LlmChatFn
+): Promise<string> {
+  if (!llmChatFn || !isGarbledPdf(body)) return body;
+  try {
+    const cleaned = await cleanPdfText(body, llmChatFn);
+    throwIfAborted(signal);
+    return buildCleanedPdfDoc(cleaned, body);
+  } catch (err: unknown) {
+    propagateAbort(err, signal);
+    return body;
+  }
+}
+
 /** Fetch the full text of an arXiv paper by parsing its PDF (with cache header stripping). */
 export async function fetchArxivFullText(
   arxivId: string,
   signal?: AbortSignal,
   llmChatFn?: LlmChatFn
 ): Promise<string | null> {
+  throwIfAborted(signal);
   const absUrl = `https://arxiv.org/abs/${arxivId}`;
   const cached = await getPage(absUrl).catch(() => null);
-  if (cached?.markdown) {
-    const cachedBody = extractCachedArxivBody(cached.markdown);
-    if (cachedBody) return cachedBody;
-  }
+  throwIfAborted(signal);
+  const cachedBody = cached?.markdown ? extractCachedArxivBody(cached.markdown) : null;
+  if (cachedBody) return cachedBody;
+
   const pdfUrl = `https://arxiv.org/pdf/${arxivId}`;
   try {
-    if (signal?.aborted) throwIfAborted(signal);
     const body = await pdfUrlToBody(pdfUrl, undefined, true);
-    const textOnly = body.replace(/## Page \d+\n\n\*\(no extractable text\)\*/g, '').trim();
-    if (textOnly.length < 100) return null;
-    if (llmChatFn && isGarbledPdf(body)) {
-      try {
-        const cleaned = await cleanPdfText(body, llmChatFn);
-        return buildCleanedPdfDoc(cleaned, body);
-      } catch { /* fall through to raw body */ }
-    }
-    return body;
-  } catch {
+    throwIfAborted(signal);
+    if (stripEmptyPdfPages(body).length < 100) return null;
+    return await cleanArxivBodyIfGarbled(body, signal, llmChatFn);
+  } catch (err: unknown) {
+    propagateAbort(err, signal);
     return null;
   }
 }
@@ -155,23 +177,32 @@ export function paperToParsedPage(p: AcademicPaper): ParsedPage {
   return { title: p.title, markdown: md, wordCount: md.split(/\s+/).filter(Boolean).length };
 }
 
+async function fetchOpenAccessPdfBody(pdfUrl: string, signal?: AbortSignal): Promise<string | null> {
+  const arxivId = extractArxivId(pdfUrl);
+  const body = arxivId
+    ? await fetchArxivFullText(arxivId, signal)
+    : await pdfUrlToBody(pdfUrl, undefined, true);
+  throwIfAborted(signal);
+  return body && stripEmptyPdfPages(body).length > 400 ? body : null;
+}
+
 async function recoverFromOpenAccessPdf(
   doi: string,
   url: string,
   signal?: AbortSignal
 ): Promise<ParsedPage | null> {
+  throwIfAborted(signal);
   const oa = await resolveOpenAccessPdfUrl(doi, signal);
+  throwIfAborted(signal);
   if (!oa || CLOUDFLARE_GATED.test(oa.pdfUrl)) return null;
   try {
-    const arxivId = extractArxivId(oa.pdfUrl);
-    const body = arxivId
-      ? await fetchArxivFullText(arxivId, signal)
-      : await pdfUrlToBody(oa.pdfUrl, undefined, true);
-    if (!body || body.trim().length <= 400) return null;
+    const body = await fetchOpenAccessPdfBody(oa.pdfUrl, signal);
+    if (!body) return null;
     crumb('scrape', 'oa recovered', { doi, host: oa.pdfUrl.slice(0, 60) });
     const title = oa.title || body.match(/^#\s*(.+)$/m)?.[1]?.trim() || url;
     return { title, markdown: body, wordCount: body.split(/\s+/).filter(Boolean).length };
-  } catch {
+  } catch (err: unknown) {
+    propagateAbort(err, signal);
     crumb('scrape', 'oa recover failed', { doi });
     return null;
   }

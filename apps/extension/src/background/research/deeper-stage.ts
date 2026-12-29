@@ -241,7 +241,7 @@ async function checkpointStageState(
   state.stageBriefs[stage - 1] = brief;
   uniqueStageDocIds.forEach(d => state.gatheredDocIds.add(d));
   await updateJob({
-    phase: 'gathering',
+    phase: webQueries.length === 0 ? 'synthesizing' : 'gathering',
     stageBriefs: state.stageBriefs,
     currentStage: stage,
     outline: state.outline ?? undefined,
@@ -368,7 +368,14 @@ export async function runStageSynthesisAndReflect(
   const brief = await runStageBriefSynthesis(stage, uniqueStageDocIds, state);
   if (!brief) {
     onProgress(`[STAGE ${stage}/${state.rounds}] ⚠ No brief generated — moving on`);
+    uniqueStageDocIds.forEach(d => state.gatheredDocIds.add(d));
     if (stage < state.rounds) state.stageQueries = state.subQuestions.slice(0, getActiveLimits().webQueries);
+    await updateJob({
+      phase: 'gathering',
+      currentStage: stage,
+      gatheredDocIds: Array.from(state.gatheredDocIds),
+      webQueries: state.stageQueries,
+    }).catch(() => {});
     return false;
   }
 

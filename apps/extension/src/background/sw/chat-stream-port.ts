@@ -2,11 +2,13 @@
 // Streaming Chat Port Handler
 // ─────────────────────────────────────────────
 
+import enLocale from '../../i18n/locales/en.json';
+import fiLocale from '../../i18n/locales/fi.json';
 import { getChatHistory, saveChatMessage } from '../../lib/db';
 import { RUNTIME_ACTION, type ChatStreamPortMessage } from '../../lib/messages';
 import { shouldSuggestFollowUps, parseFollowUps, FOLLOW_UP_PROMPT } from '../../lib/follow-ups';
 import { isRefusalAnswer, isLocationDependent } from '../../lib/query-intent';
-import { stripAnySourcesFooter } from '../../lib/format';
+import { stripAnySourcesFooter, stripSourcesFooter } from '../../lib/format';
 import { DEFAULT_COMPANION_MCP_URL, CLI_TEMPLATE_AUTO } from '../../lib/settings';
 import { isAllowedMcpUrl } from '../../lib/mcp-client';
 import { getProviderSettings, chatWithCustom, chatWithCustomStream, chatWithImages } from '../llm-client';
@@ -22,6 +24,73 @@ import { buildChatRequest } from './chat-request';
 import { runCliChat } from './cli-chat';
 
 const NO_SOURCES_SENTINEL = 'NO_SOURCES_IN_WORKSPACE';
+const NO_SOURCES_REPLACEMENT = 'This information was not found in your sources.';
+const UI_LANGUAGE_STORAGE_KEY = 'magpie-ui-language';
+const SW_LOCALES = { en: enLocale, fi: fiLocale } as const;
+
+type SwLang = keyof typeof SW_LOCALES;
+
+const activeChatTurns = new Map<string, AbortController>();
+
+function normalizeSwLang(raw: unknown): SwLang | null {
+  if (typeof raw !== 'string') return null;
+  const short = raw.trim().toLowerCase().split(/[-_]/)[0];
+  return short === 'en' || short === 'fi' ? short : null;
+}
+
+async function resolveWorkerLanguage(): Promise<SwLang> {
+  try {
+    const stored = await chrome?.storage?.local?.get?.([UI_LANGUAGE_STORAGE_KEY]);
+    const pref = normalizeSwLang((stored as Record<string, unknown> | undefined)?.[UI_LANGUAGE_STORAGE_KEY]);
+    if (pref) return pref;
+  } catch { /* ignore */ }
+  try {
+    const ui = normalizeSwLang(chrome?.i18n?.getUILanguage?.());
+    if (ui) return ui;
+  } catch { /* ignore */ }
+  return 'en';
+}
+
+async function resolveNoSourcesNotice(initiallyDisclosed: boolean): Promise<string> {
+  if (initiallyDisclosed) return '';
+  const lang = await resolveWorkerLanguage();
+  return SW_LOCALES[lang].chat.noSources;
+}
+
+function sanitizeNoSourcesSentinel(text: string): string {
+  return text.replace(/NO_SOURCES_IN_WORKSPACE/g, NO_SOURCES_REPLACEMENT);
+}
+
+function abortError(): DOMException {
+  return new DOMException('Aborted', 'AbortError');
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => { signal.removeEventListener('abort', onAbort); resolve(val); },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+    );
+  });
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 interface StreamEmitter {
   safePost: (m: ChatStreamPortMessage) => void;
@@ -30,6 +99,7 @@ interface StreamEmitter {
   replaceDisplay: (text: string) => void;
   emitDelta: (text: string) => void;
   emitReasoning: (text: string) => void;
+  setLiveStream: (text: string) => void;
   getFull: () => string;
   setFull: (text: string) => void;
   hasDisplayed: () => boolean;
@@ -37,7 +107,8 @@ interface StreamEmitter {
 
 function createStreamEmitter(
   chatId: string,
-  safePost: (m: ChatStreamPortMessage) => void
+  safePost: (m: ChatStreamPortMessage) => void,
+  isOwner: () => boolean
 ): StreamEmitter {
   let full = '';
   let displayedAny = false;
@@ -56,20 +127,23 @@ function createStreamEmitter(
   };
   const replaceDisplay = (text: string) => {
     displayedAny = true;
-    liveChatStreams.set(chatId, text);
+    if (isOwner()) liveChatStreams.set(chatId, text);
     forward({ type: 'REPLACE', text }, RUNTIME_ACTION.CHAT_REPLACE, { text });
   };
   const emitDelta = (text: string) => {
     full += text;
-    liveChatStreams.set(chatId, full);
+    if (isOwner()) liveChatStreams.set(chatId, full);
     display(text);
   };
   const emitReasoning = (text: string) => {
     forward({ type: 'REASONING', text }, RUNTIME_ACTION.CHAT_REASONING, { text });
   };
+  const setLiveStream = (text: string) => {
+    if (isOwner()) liveChatStreams.set(chatId, text);
+  };
 
   return {
-    safePost, display, resetDisplay, replaceDisplay, emitDelta, emitReasoning,
+    safePost, display, resetDisplay, replaceDisplay, emitDelta, emitReasoning, setLiveStream,
     getFull: () => full,
     setFull: (text: string) => { full = text; },
     hasDisplayed: () => displayedAny,
@@ -77,10 +151,10 @@ function createStreamEmitter(
 }
 
 function createAnswerDeltaEmitter(
-  chatId: string,
   emitter: StreamEmitter,
   grounded: boolean,
-  initiallyDisclosed: boolean
+  initiallyDisclosed: boolean,
+  noSourcesNotice: string
 ): (text: string) => void {
   let disclosed = initiallyDisclosed;
   let guardHolding = grounded;
@@ -92,15 +166,17 @@ function createAnswerDeltaEmitter(
       const trimmed = next.replace(/^\s+/, '');
       if (trimmed.length === 0 || NO_SOURCES_SENTINEL.startsWith(trimmed)) return;
       guardHolding = false;
-      liveChatStreams.set(chatId, next);
-      emitter.display(next);
+      const safeNext = sanitizeNoSourcesSentinel(next);
+      emitter.setFull(safeNext);
+      emitter.setLiveStream(safeNext);
+      emitter.display(safeNext);
       return;
     }
     if (!disclosed) {
       disclosed = true;
-      emitter.emitDelta(`*No matching sources in this workspace — answering from general knowledge.*\n\n`);
+      emitter.emitDelta(`*${noSourcesNotice}*\n\n`);
     }
-    emitter.emitDelta(text);
+    emitter.emitDelta(sanitizeNoSourcesSentinel(text));
   };
 }
 
@@ -117,8 +193,9 @@ async function buildTurnRequest(
   if (imageDataUrl) {
     safePost({ type: 'STATUS', text: 'Looking at your image…' });
     const recent = (await getChatHistory(chatId).catch(() => []))
+      .filter(m => m.role === 'user' || m.role === 'assistant')
       .slice(-6)
-      .map(m => ({ role: m.role, content: m.text }));
+      .map(m => ({ role: m.role, content: stripSourcesFooter(m.text) }));
     return {
       systemPrompt: LANGUAGE_DIRECTIVE +
         `You are answering the user's question about an IMAGE they attached. Look at the image and answer DIRECTLY from what you see in it — the image is your source. Do NOT search the web, do NOT talk about anything not visible in the image. If the question can't be answered from the image, describe what you do see.` +
@@ -179,19 +256,24 @@ async function tryRunCliTurn(params: {
   const { companionUrl, cmdTemplate, systemPrompt, formattedHistory, prompt, signal, safePost, emitAnswerDelta } = params;
   safePost({ type: 'STATUS', text: 'Asking your local CLI…' });
   try {
-    const outputText = await runCliChat({
-      companionUrl, cmdTemplate, systemPrompt, history: formattedHistory, prompt,
-      onStatus: (text) => safePost({ type: 'STATUS', text }),
-    });
+    const outputText = await raceWithAbort(
+      runCliChat({
+        companionUrl, cmdTemplate, systemPrompt, history: formattedHistory, prompt,
+        onStatus: (text) => safePost({ type: 'STATUS', text }),
+      }),
+      signal
+    );
     for (const word of outputText.split(/(\s+)/)) {
-      if (signal.aborted) break;
+      if (signal.aborted) throw abortError();
       emitAnswerDelta(word);
-      await new Promise(r => setTimeout(r, 6));
+      await abortableDelay(6, signal);
     }
+    if (signal.aborted) throw abortError();
     return true;
   } catch (e: any) {
+    if (signal.aborted) throw e;
     safePost({ type: 'STATUS', text: `CLI failed: ${e.message || String(e)}. Falling back to standard LLM…` });
-    await new Promise(r => setTimeout(r, 1200));
+    await abortableDelay(1200, signal);
     return false;
   }
 }
@@ -245,7 +327,11 @@ async function maybeEscalateRefusalToWeb(params: {
   const web = await gatherWebSnippets(netQuery, {
     signal,
     onStatus: (text) => emitter.safePost({ type: 'STATUS', text }),
-  }).catch(() => ({ context: '', sources: [] as Array<{ title: string; url: string }> }));
+  }).catch((e) => {
+    if (signal.aborted) throw e;
+    return { context: '', sources: [] as Array<{ title: string; url: string }> };
+  });
+  if (signal.aborted) throw abortError();
 
   if (!web.context) return;
   emitter.resetDisplay();
@@ -262,17 +348,19 @@ async function maybeEscalateRefusalToWeb(params: {
 
 function finalizeAnswerText(emitter: StreamEmitter): string {
   let full = emitter.getFull();
+  let needsReplace = false;
   if (full.includes(NO_SOURCES_SENTINEL)) {
-    full = full.replace(/NO_SOURCES_IN_WORKSPACE/g, 'This information was not found in your sources.').trim();
+    full = sanitizeNoSourcesSentinel(full).trim();
     emitter.setFull(full);
-  }
-  if (full.trim() && !emitter.hasDisplayed()) {
-    emitter.replaceDisplay(full);
+    needsReplace = true;
   }
   const cleaned = stripAnySourcesFooter(full);
   if (cleaned !== full && full.trim()) {
     full = cleaned;
     emitter.setFull(full);
+    needsReplace = true;
+  }
+  if (full.trim() && (!emitter.hasDisplayed() || needsReplace)) {
     emitter.replaceDisplay(full);
   }
   return full;
@@ -379,6 +467,20 @@ async function persistAndFinishAssistantTurn(params: {
   });
 }
 
+function releaseTurnState(
+  chatId: string,
+  projectId: string,
+  localController: AbortController,
+  isOwner: () => boolean
+): void {
+  if (abortControllers.get(chatId) === localController) abortControllers.delete(chatId);
+  if (isOwner()) {
+    activeChatTurns.delete(chatId);
+    liveChatStreams.delete(chatId);
+    chrome.runtime.sendMessage({ action: 'CHAT_STATE', chatId, projectId, generating: false }).catch(() => {});
+  }
+}
+
 async function runChatStreamTurn(
   req: Record<string, unknown>,
   localController: AbortController,
@@ -392,7 +494,8 @@ async function runChatStreamTurn(
   const imageDataUrl = typeof req.imageDataUrl === 'string' ? req.imageDataUrl : undefined;
   const allowImageOutput = !!req.allowImageOutput;
 
-  const emitter = createStreamEmitter(chatId, safePost);
+  const isOwner = () => activeChatTurns.get(chatId) === localController;
+  const emitter = createStreamEmitter(chatId, safePost, isOwner);
   const keepAlive = setInterval(() => { chrome.runtime.getPlatformInfo?.().catch(() => {}); }, 20000);
   beginInteractiveTurn();
 
@@ -407,9 +510,9 @@ async function runChatStreamTurn(
     });
     chrome.runtime.sendMessage({ action: 'CHAT_STATE', chatId, projectId, generating: true, prompt }).catch(() => {});
 
-    const emitAnswerDelta = createAnswerDeltaEmitter(
-      chatId, emitter, built.grounded, built.branch !== 'general' || !!systemPromptOverride
-    );
+    const initiallyDisclosed = built.branch !== 'general' || !!systemPromptOverride;
+    const noSourcesNotice = await resolveNoSourcesNotice(initiallyDisclosed);
+    const emitAnswerDelta = createAnswerDeltaEmitter(emitter, built.grounded, initiallyDisclosed, noSourcesNotice);
     const generatedImages = await executeModelGeneration({
       systemPrompt, formattedHistory: built.formattedHistory, prompt, imageDataUrl,
       allowImageOutput, signal: localController.signal, safePost, emitAnswerDelta,
@@ -429,36 +532,58 @@ async function runChatStreamTurn(
   } finally {
     endInteractiveTurn();
     clearInterval(keepAlive);
-    if (abortControllers.get(chatId) === localController) abortControllers.delete(chatId);
-    liveChatStreams.delete(chatId);
-    chrome.runtime.sendMessage({ action: 'CHAT_STATE', chatId, projectId, generating: false }).catch(() => {});
+    releaseTurnState(chatId, projectId, localController, isOwner);
   }
 }
 
-export function attachChatStreamPort(port: chrome.runtime.Port): void {
-  let controller: AbortController | null = null;
-  let disconnected = false;
-  let turnFinished = false;
+interface PortSessionState {
+  controller: AbortController | null;
+  disconnected: boolean;
+  turnFinished: boolean;
+  safePost: (m: ChatStreamPortMessage) => void;
+}
 
-  const safePost = (m: ChatStreamPortMessage) => {
-    if (disconnected) return;
-    try { port.postMessage(m); } catch { disconnected = true; }
+async function handlePortStartMessage(
+  state: PortSessionState,
+  req: Record<string, unknown>
+): Promise<void> {
+  if (!req.prompt || !req.chatId || !req.projectId) {
+    state.safePost({ type: 'ERROR', error: 'prompt, chatId and projectId are required' });
+    return;
+  }
+  const chatId = req.chatId as string;
+  if (!state.turnFinished) state.controller?.abort();
+  const localController = new AbortController();
+  state.turnFinished = false;
+  state.controller = localController;
+  abortControllers.set(chatId, localController);
+  activeChatTurns.set(chatId, localController);
+  const turnSafePost = (m: ChatStreamPortMessage) => {
+    if (state.controller === localController) state.safePost(m);
+  };
+  await runChatStreamTurn(req, localController, turnSafePost, () => {
+    if (state.controller === localController) state.turnFinished = true;
+  });
+}
+
+export function attachChatStreamPort(port: chrome.runtime.Port): void {
+  const state: PortSessionState = {
+    controller: null,
+    disconnected: false,
+    turnFinished: false,
+    safePost: (m: ChatStreamPortMessage) => {
+      if (state.disconnected) return;
+      try { port.postMessage(m); } catch { state.disconnected = true; }
+    },
   };
 
   port.onDisconnect.addListener(() => {
-    disconnected = true;
-    if (!turnFinished) controller?.abort();
+    state.disconnected = true;
+    if (!state.turnFinished) state.controller?.abort();
   });
 
-  port.onMessage.addListener(async (req) => {
+  port.onMessage.addListener((req) => {
     if (req?.type !== 'START') return;
-    if (!req.prompt || !req.chatId || !req.projectId) {
-      safePost({ type: 'ERROR', error: 'prompt, chatId and projectId are required' });
-      return;
-    }
-    turnFinished = false;
-    controller = new AbortController();
-    abortControllers.set(req.chatId as string, controller);
-    await runChatStreamTurn(req, controller, safePost, () => { turnFinished = true; });
+    return handlePortStartMessage(state, req);
   });
 }

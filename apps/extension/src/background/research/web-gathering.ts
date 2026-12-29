@@ -25,8 +25,15 @@ import {
 import { CLOUDFLARE_GATED, HIGH_QUALITY_DOMAINS, isJunkUrl, sourceTier } from './sources';
 import type { AgentLabel, AgentOutcome, ParsedPage, SourceRecord } from './types';
 
+function isHighQualityUrl(url: string): boolean {
+  return HIGH_QUALITY_DOMAINS.test(url) || Boolean(extractDoi(url)) || /arxiv\.org/i.test(url);
+}
+
 function sortHitsByQuality(hits: SearchHit[], limit: number): SearchHit[] {
-  return [...hits]
+  const pool = getActiveQuality() === 'high'
+    ? hits.filter(h => isHighQualityUrl(h.url))
+    : [...hits];
+  return pool
     .sort((a, b) => (HIGH_QUALITY_DOMAINS.test(a.url) ? 0 : 1) - (HIGH_QUALITY_DOMAINS.test(b.url) ? 0 : 1))
     .slice(0, limit);
 }
@@ -36,7 +43,8 @@ async function trySearchProviders(query: string, signal?: AbortSignal): Promise<
   try {
     const hits = await searchWithProviders(query, limits.urlsPerQuery * 2, signal);
     throwIfAborted(signal);
-    return hits.length > 0 ? sortHitsByQuality(hits, limits.urlsPerQuery) : null;
+    const sorted = sortHitsByQuality(hits, limits.urlsPerQuery);
+    return sorted.length > 0 ? sorted : null;
   } catch (e) {
     if (signal?.aborted) throw e;
     console.warn('Search providers failed, falling back to Jina search', e);
@@ -52,7 +60,8 @@ async function tryJinaSearch(query: string, signal?: AbortSignal): Promise<Searc
     if (!keys.jina || !(await isJinaEnabled())) return null;
     const hits = await jinaWebSearch(query, limits.urlsPerQuery * 2, signal, keys.jina);
     throwIfAborted(signal);
-    return hits.length > 0 ? sortHitsByQuality(hits, limits.urlsPerQuery) : null;
+    const sorted = sortHitsByQuality(hits, limits.urlsPerQuery);
+    return sorted.length > 0 ? sorted : null;
   } catch (e) {
     if (signal?.aborted) throw e;
     console.warn('Jina search failed, falling back to free APIs + DDG chain', e);
@@ -63,9 +72,11 @@ async function tryJinaSearch(query: string, signal?: AbortSignal): Promise<Searc
 async function tryFreeApiSearch(query: string, signal?: AbortSignal): Promise<SearchHit[] | null> {
   const limits = getActiveLimits();
   try {
-    const hits = await searchFreeAPIs(query, signal, 'medium');
+    const minTier = getActiveQuality() === 'high' ? 'high' : 'medium';
+    const hits = await searchFreeAPIs(query, signal, minTier);
     throwIfAborted(signal);
-    return hits.length > 0 ? sortHitsByQuality(hits, limits.urlsPerQuery) : null;
+    const sorted = sortHitsByQuality(hits, limits.urlsPerQuery);
+    return sorted.length > 0 ? sorted : null;
   } catch (e) {
     if (signal?.aborted) throw e;
     console.warn('Free API search failed, falling back to DDG scrape chain', e);
@@ -109,7 +120,7 @@ function rankDdgUrls(urls: Set<string>, query: string): SearchHit[] {
   const limits = getActiveLimits();
   let pool = [...urls];
   if (getActiveQuality() === 'high') {
-    const kept = pool.filter(u => HIGH_QUALITY_DOMAINS.test(u) || extractDoi(u) || /arxiv\.org/i.test(u));
+    const kept = pool.filter(isHighQualityUrl);
     if (kept.length !== pool.length) {
       console.log('[QUALITY] high-only: kept', kept.length, '/', pool.length, 'URLs for query:', query);
     }
@@ -179,8 +190,12 @@ async function searchGoogleNewsRss(query: string, signal?: AbortSignal): Promise
 async function resolveGoogleNewsRedirect(url: string, signal?: AbortSignal): Promise<string> {
   if (!/news\.google\.com\/rss\//i.test(url)) return url;
   try {
-    const res = await fetch(url, { redirect: 'follow', signal, headers: FETCH_HEADERS });
-    if (res.ok && res.url && !/news\.google\.com/i.test(res.url)) return res.url;
+    const timeout = AbortSignal.timeout(8000);
+    const reqSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const res = await fetch(url, { redirect: 'follow', signal: reqSignal, headers: FETCH_HEADERS });
+    const finalUrl = res.ok && res.url && !/news\.google\.com/i.test(res.url) ? res.url : url;
+    res.body?.cancel?.().catch(() => {});
+    return finalUrl;
   } catch (e) {
     if (signal?.aborted) throw e;
   }
@@ -242,22 +257,23 @@ async function applyQualityGateOrRecover(
 
 /** Fetch a page (or recover Cloudflare-gated DOI) and convert it to Markdown. */
 export async function scrapeUrl(url: string, signal?: AbortSignal): Promise<ParsedPage | null> {
-  if (CLOUDFLARE_GATED.test(url)) {
-    const doi = extractDoi(url);
-    return doi ? recoverViaDoi(doi, url, signal) : null;
-  }
   const resolvedUrl = await resolveGoogleNewsRedirect(url, signal);
+  if (CLOUDFLARE_GATED.test(resolvedUrl)) {
+    const doi = extractDoi(resolvedUrl);
+    return doi ? recoverViaDoi(doi, resolvedUrl, signal) : null;
+  }
   let parsed = await tryJinaReader(resolvedUrl, signal);
   if (!parsed) parsed = await tryLocalHtmlScrape(resolvedUrl, signal);
   return applyQualityGateOrRecover(parsed, resolvedUrl, signal);
 }
 
 function makeHostMatcher(restrictToHost?: string): (u: string) => boolean {
-  if (!restrictToHost) return () => true;
-  const base = restrictToHost.replace(/^www\./, '');
+  const cleaned = restrictToHost?.trim().toLowerCase();
+  if (!cleaned) return () => true;
+  const base = cleaned.replace(/^www\./, '');
   return (u: string): boolean => {
     try {
-      const h = new URL(u).hostname.replace(/^www\./, '');
+      const h = new URL(u).hostname.toLowerCase().replace(/^www\./, '');
       return h === base || h.endsWith('.' + base);
     } catch {
       return false;
@@ -389,9 +405,14 @@ async function fetchOrLoadCachedPage(
 interface ScrapePoolState {
   heapTripped: boolean;
   indexedCount: number;
+  inFlight: number;
   stageCap: number;
   sources: SourceRecord[];
   docIds: string[];
+}
+
+function hasScrapeCapacity(state: ScrapePoolState): boolean {
+  return !state.heapTripped && state.indexedCount + state.inFlight < state.stageCap;
 }
 
 async function checkOffscreenHeapLimit(
@@ -418,8 +439,16 @@ async function indexScrapedPage(
     opts.onProgress(`[${opts.label}] ✗ Failed: ${url}`);
     return;
   }
+  if (!hasScrapeCapacity(state)) return;
+  state.inFlight++;
   const title = page.title || url;
-  const docId = await indexResearchDoc(opts.projectId, title, url, page.markdown, opts.label);
+  let docId: string;
+  try {
+    docId = await indexResearchDoc(opts.projectId, title, url, page.markdown, opts.label);
+  } finally {
+    state.inFlight--;
+  }
+  if (opts.signal?.aborted) throwIfAborted(opts.signal);
   state.docIds.push(docId);
   state.sources.push({ url, title, label: opts.label, docId, tier: sourceTier(url) });
   state.indexedCount++;
@@ -436,11 +465,11 @@ async function processScrapedUrl(
   state: ScrapePoolState
 ): Promise<void> {
   if (opts.signal?.aborted) throwIfAborted(opts.signal);
-  if (state.heapTripped || state.indexedCount >= state.stageCap) return;
+  if (!hasScrapeCapacity(state)) return;
   try {
     const page = await fetchOrLoadCachedPage(url, opts.label, idx + 1, total, opts.onProgress, opts.signal);
     if (opts.signal?.aborted) throwIfAborted(opts.signal);
-    if (state.heapTripped || state.indexedCount >= state.stageCap) return;
+    if (!hasScrapeCapacity(state)) return;
     await indexScrapedPage(url, page, total, opts, state);
   } catch (err: any) {
     if (opts.signal?.aborted || err?.name === 'AbortError') throw err;
@@ -455,19 +484,20 @@ export async function scrapeUrlList(opts: ScrapeUrlListOptions): Promise<AgentOu
   if (stageCap <= 0) return { label: opts.label, sources: [], docIds: [] };
 
   const urlList = [...new Set(opts.urls)].filter(u => !isJunkUrl(u)).slice(0, Math.max(stageCap * 2, 20));
-  const state = {
+  const state: ScrapePoolState = {
     heapTripped: false,
     indexedCount: 0,
+    inFlight: 0,
     stageCap,
-    sources: [] as SourceRecord[],
-    docIds: [] as string[],
+    sources: [],
+    docIds: [],
   };
 
   await runSlidingWindow(
     urlList,
-    5,
+    Math.min(5, stageCap),
     (url, idx) => processScrapedUrl(url, idx, urlList.length, opts, state),
-    { signal: opts.signal, shouldStop: () => state.heapTripped || state.indexedCount >= stageCap }
+    { signal: opts.signal, shouldStop: () => !hasScrapeCapacity(state) }
   );
 
   return { label: opts.label, sources: state.sources, docIds: state.docIds };

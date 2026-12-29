@@ -14,9 +14,13 @@
 // gone the moment the transcript scrolls, which defeats the point — the learner
 // returns to these to review.
 
-import { getProject, updateProjectRules, listDocuments, linkDocumentToProject, saveDocument, deleteDocument, getChatHistory } from '../lib/db';
+import {
+  getProject, updateProjectRules, listDocuments, linkDocumentToProject,
+  unlinkDocumentFromProject, saveDocument, deleteDocument, getChatHistory,
+} from '../lib/db';
 import { buildFrontmatter } from '../lib/frontmatter';
 import { chatWithCustom } from './llm-client';
+import { LLM_CALL_TIMEOUT_MS } from './sw/state';
 import {
   MISSION_OPEN,
   MISSION_CLOSE,
@@ -97,7 +101,7 @@ async function generateFlashcards(topic: string, sourceText: string): Promise<Fl
     '- Optionally add a short "hint" that nudges without giving the answer away.\n\n' +
     'Return ONLY a fenced ```json block: an array of 8-20 objects {"front","back","hint"?}. No prose outside the JSON.';
   const user = `TOPIC: ${topic}\n\nMATERIAL:\n${sourceText.slice(0, 16000)}`;
-  const raw = await chatWithCustom(sys, [], user).catch(() => '');
+  const raw = await chatWithCustom(sys, [], user, AbortSignal.timeout(LLM_CALL_TIMEOUT_MS));
   return parseFlashcards(raw);
 }
 
@@ -191,7 +195,7 @@ async function draftMission(topic: string, workspaceTitle: string, pageContext?:
   if (pageContext) {
     user += `\n\nCURRENT PAGE CONTEXT (the learner asked about this page):\nTitle: ${pageContext.title}\nURL: ${pageContext.url}\nContent:\n${pageContext.markdown.slice(0, 4000)}`;
   }
-  const out = await chatWithCustom(sys, [], user);
+  const out = await chatWithCustom(sys, [], user, AbortSignal.timeout(LLM_CALL_TIMEOUT_MS));
   return out.trim().slice(0, 1200);
 }
 
@@ -209,7 +213,7 @@ async function draftMissionFromResearch(researchText: string, topicHint: string,
     'hint, if given) — do NOT introduce tools, products, or topics that are not in the material. Return ' +
     'ONLY the mission text, no preamble or heading.';
   const user = `Workspace: ${workspaceTitle}\n${topicHint ? `Hint about their focus: ${topicHint}\n` : ''}\nRESEARCH THEY COLLECTED:\n${researchText.slice(0, 10000)}`;
-  const out = await chatWithCustom(sys, [], user).catch(() => '');
+  const out = await chatWithCustom(sys, [], user, AbortSignal.timeout(LLM_CALL_TIMEOUT_MS)).catch(() => '');
   return out.trim().slice(0, 1200) || `Learn and apply the key ideas from the research collected in ${workspaceTitle}.`;
 }
 
@@ -226,7 +230,7 @@ async function buildSyllabus(mission: string, sourceText: string): Promise<Sylla
     'concrete thing the learner can DO after it. Order matters: earlier steps must not depend on later ' +
     'ones. No prose outside the JSON.';
   const user = `MATERIAL TO TEACH (their own research — this is what the course covers):\n${sourceText.slice(0, 14000)}\n\nMISSION (context only):\n${mission}`;
-  const raw = await chatWithCustom(sys, [], user).catch(() => '');
+  const raw = await chatWithCustom(sys, [], user, AbortSignal.timeout(LLM_CALL_TIMEOUT_MS)).catch(() => '');
   return parseSyllabus(raw);
 }
 
@@ -242,7 +246,7 @@ async function generateQuiz(topic: string, lessonTitle: string, lessonBody: stri
     'answer must contain"}\n' +
     'Mix both shapes. Base every question ONLY on the lesson. No prose outside the JSON.';
   const user = `TOPIC: ${topic}\nLESSON: ${lessonTitle}\n\n${lessonBody.slice(0, 6000)}`;
-  const raw = await chatWithCustom(sys, [], user).catch(() => '');
+  const raw = await chatWithCustom(sys, [], user, AbortSignal.timeout(LLM_CALL_TIMEOUT_MS)).catch(() => '');
   return parseQuizBlock(raw);
 }
 
@@ -255,7 +259,7 @@ export async function gradeAnswer(prompt: string, modelAnswer: string, userAnswe
     '<one or two sentences: what was right, and the single most important thing to fix or add. Encouraging ' +
     'and specific; do not restate the whole answer.>';
   const user = `QUESTION: ${prompt}\n\nREFERENCE ANSWER: ${modelAnswer}\n\nLEARNER'S ANSWER: ${userAnswer}`;
-  const raw = await chatWithCustom(sys, [], user);
+  const raw = await chatWithCustom(sys, [], user, AbortSignal.timeout(LLM_CALL_TIMEOUT_MS));
   return parseGrade(raw);
 }
 
@@ -313,24 +317,34 @@ async function writeLesson(input: WriteLessonInput): Promise<{ title: string; co
     pageBlock +
     materialBlock;
 
-  const raw = await chatWithCustom(sys, [], user);
+  const raw = await chatWithCustom(sys, [], user, AbortSignal.timeout(LLM_CALL_TIMEOUT_MS));
   const parsed = parseLessonResponse(raw);
   if (!parsed) throw new Error('Lesson generation failed — the model did not return a usable lesson');
   return parsed;
 }
 
 async function resetCourse(projectId: string, projectRules?: string): Promise<Record<string, unknown>> {
-  await updateProjectRules(projectId, removeMissionBlock(projectRules)).catch(() => {});
+  await updateProjectRules(projectId, removeMissionBlock(projectRules));
   const docs = await listDocuments(projectId);
   let deleted = 0;
+  let failed = 0;
   for (const d of docs) {
     const type = frontmatterField(d.content, 'type');
     if (type === 'syllabus' || type === 'lesson') {
-      await deleteDocument(d.id).catch(() => {});
-      deleted++;
+      try {
+        await deleteDocument(d.id);
+        await unlinkDocumentFromProject(projectId, d.id);
+        deleted++;
+      } catch {
+        failed++;
+      }
     }
   }
-  return { reset: true, deleted } as unknown as Record<string, unknown>;
+  return {
+    reset: failed === 0,
+    deleted,
+    ...(failed > 0 ? { error: `Failed to delete ${failed} course document(s)` } : {}),
+  } as unknown as Record<string, unknown>;
 }
 
 async function ensureCourseMission(
@@ -355,7 +369,8 @@ async function ensureCourseMission(
     }
     mission = await draftMission(topic, workspaceTitle, pageContext || undefined);
   }
-  await updateProjectRules(projectId, upsertMissionBlock(project.rules, mission));
+  const latestProject = await getProject(projectId);
+  await updateProjectRules(projectId, upsertMissionBlock(latestProject?.rules ?? project.rules, mission));
   return { mission, missionCreated: true };
 }
 
@@ -432,9 +447,9 @@ async function deliverNextLesson(input: DeliverLessonInput): Promise<TeachResult
   const { projectId, mission, missionCreated, topic, lessonNumber, prior, pageContext, step, sourceText, syllabusJustBuilt } = input;
   const lesson = await writeLesson({
     mission, topic, lessonNumber, prior,
-    pageContext: pageContext || undefined,
+    pageContext: !step && sourceText.length <= 400 ? (pageContext || undefined) : undefined,
     step,
-    sourceText: step ? sourceText : undefined,
+    sourceText: sourceText || undefined,
   });
   const quizTopic = topic || step?.title || lesson.title;
   const quiz = await generateQuiz(quizTopic, lesson.title, lesson.body);
@@ -446,17 +461,27 @@ async function deliverNextLesson(input: DeliverLessonInput): Promise<TeachResult
   };
 }
 
-/**
- * `/teach <topic>` — establish the mission on first use, then write and SAVE the
- * next lesson into this workspace.
- */
-export async function handleTeach(
+const projectTeachLocks = new Map<string, Promise<void>>();
+
+async function withProjectTeachLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = projectTeachLocks.get(projectId) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => { release = resolve; });
+  projectTeachLocks.set(projectId, next);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (projectTeachLocks.get(projectId) === next) projectTeachLocks.delete(projectId);
+  }
+}
+
+async function runTeachForProject(
+  projectId: string,
   request: Record<string, unknown>,
   pageContext?: PageContext | null,
 ): Promise<Record<string, unknown>> {
-  const projectId = String(request.projectId || '');
-  if (!projectId) throw new Error('No workspace selected');
-
   const project = await getProject(projectId);
   if (!project) throw new Error('Workspace not found');
 
@@ -488,4 +513,17 @@ export async function handleTeach(
     prior, pageContext, step, sourceText, syllabusJustBuilt,
   });
   return result as unknown as Record<string, unknown>;
+}
+
+/**
+ * `/teach <topic>` — establish the mission on first use, then write and SAVE the
+ * next lesson into this workspace.
+ */
+export async function handleTeach(
+  request: Record<string, unknown>,
+  pageContext?: PageContext | null,
+): Promise<Record<string, unknown>> {
+  const projectId = String(request.projectId || '');
+  if (!projectId) throw new Error('No workspace selected');
+  return withProjectTeachLock(projectId, () => runTeachForProject(projectId, request, pageContext));
 }

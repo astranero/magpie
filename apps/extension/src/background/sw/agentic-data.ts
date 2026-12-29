@@ -178,14 +178,34 @@ export async function discoverPageEndpoints(tabId: number): Promise<{ host: stri
   }
 }
 
-const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+}
 
-async function throttleHost(hostLast: Map<string, number>, url: string): Promise<string> {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function throttleHost(hostLast: Map<string, number>, url: string, signal?: AbortSignal): Promise<string> {
   let host = '';
   try { host = new URL(url).host; } catch { /* ignore */ }
-  const wait = Math.max(0, DATA_HOST_MIN_GAP_MS - (Date.now() - (hostLast.get(host) || 0)));
-  if (wait) await sleep(wait);
-  hostLast.set(host, Date.now());
+  const now = Date.now();
+  const prev = hostLast.get(host);
+  const nextAt = prev === undefined ? now : Math.max(now, prev + DATA_HOST_MIN_GAP_MS);
+  hostLast.set(host, nextAt);
+  const wait = nextAt - now;
+  if (wait > 0) await sleep(wait, signal);
   return host;
 }
 
@@ -193,6 +213,14 @@ function checkFetchEligibility(url: string, state: DataGatherState): string | nu
   if (state.fetchCount >= DATA_MAX_FETCHES) return 'fetch budget exhausted';
   if (state.fetchedUrls.has(url)) return 'already fetched that URL';
   if (!isAllowedFetchUrl(url)) return 'URL blocked by policy (https, or http to loopback only; no assets/trackers)';
+  return null;
+}
+
+function reserveFetchSlot(url: string, state: DataGatherState): string | null {
+  const rejection = checkFetchEligibility(url, state);
+  if (rejection) return rejection;
+  state.fetchCount++;
+  state.fetchedUrls.add(url);
   return null;
 }
 
@@ -217,14 +245,14 @@ function runListPageApiCalls(state: DataGatherState, call: DataToolCall): DataTo
 
 async function runHttpGetTool(state: DataGatherState, call: DataToolCall): Promise<DataToolOutcome> {
   const url = String(call.args?.url || '').trim();
-  const rejection = checkFetchEligibility(url, state);
+  const rejection = reserveFetchSlot(url, state);
   if (rejection) return { call, result: rejection, block: null, src: null, charCount: 0 };
 
-  const targetHost = await throttleHost(state.hostLast, url);
-  state.fetchCount++;
-  state.fetchedUrls.add(url);
+  const targetHost = await throttleHost(state.hostLast, url, state.signal);
+  throwIfAborted(state.signal);
 
   const r = await fetchJson(url, { signal: state.signal, maxChars: DATA_PER_CALL_CHARS });
+  throwIfAborted(state.signal);
   if (!r.ok && (r.status === 403 || r.status === 429)) {
     return {
       call,
@@ -242,14 +270,17 @@ async function runHttpGetTool(state: DataGatherState, call: DataToolCall): Promi
 
 async function runFetchPageTool(state: DataGatherState, call: DataToolCall): Promise<DataToolOutcome> {
   const url = String(call.args?.url || '').trim();
-  const rejection = checkFetchEligibility(url, state);
+  const rejection = reserveFetchSlot(url, state);
   if (rejection) return { call, result: rejection, block: null, src: null, charCount: 0 };
 
-  await throttleHost(state.hostLast, url);
-  state.fetchCount++;
-  state.fetchedUrls.add(url);
+  await throttleHost(state.hostLast, url, state.signal);
+  throwIfAborted(state.signal);
 
-  const page = await scrapeUrl(url, state.signal).catch(() => null);
+  const page = await scrapeUrl(url, state.signal).catch((e) => {
+    if (state.signal.aborted) throw e;
+    return null;
+  });
+  throwIfAborted(state.signal);
   const md = (page?.markdown || '').slice(0, DATA_PER_CALL_CHARS * 2);
   if (!md) return { call, result: 'page unreadable or empty', block: null, src: null, charCount: 0 };
 
@@ -259,6 +290,7 @@ async function runFetchPageTool(state: DataGatherState, call: DataToolCall): Pro
 
 async function runDataSearchWebTool(state: DataGatherState, call: DataToolCall): Promise<DataToolOutcome> {
   const web = await gatherWebSnippets(String(call.args?.query || state.question), { signal: state.signal });
+  throwIfAborted(state.signal);
   if (!web.context) {
     return { call, result: 'no useful web results', block: null, src: null, charCount: 0 };
   }
@@ -352,10 +384,12 @@ export async function agenticDataGather(
     messages.push(resp.assistantMessage);
 
     const settled = await Promise.all(resp.toolCalls.map(call => dispatchDataToolCall(state, call)));
+    throwIfAborted(signal);
     applyDataToolOutcomes(settled, state, blocks, sources, messages, onStatus);
     if (state.used >= TOTAL_CTX_BUDGET || state.fetchCount >= DATA_MAX_FETCHES) break;
   }
 
+  throwIfAborted(signal);
   console.log('[DATA] gathered blocks:', blocks.length, 'fetches:', state.fetchCount);
   return { blocks, sources };
 }

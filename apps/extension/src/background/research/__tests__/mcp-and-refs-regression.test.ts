@@ -103,4 +103,36 @@ describe('MCP per-tool / per-run URL uniqueness (FILE-55-FILE-55-2)', () => {
     expect(new Set([run1, run2, run3]).size).toBe(3);
     expect(new Set([run1, run2, run3].map(canonicalSourceKey)).size).toBe(3);
   });
+
+  it('propagates AbortError from queryMcpServer instead of logging unreachable (FILE-55-FILE-55-3)', async () => {
+    const ac = new AbortController();
+    const abortErr = Object.assign(new Error('Cancelled MCP run'), { name: 'AbortError' });
+    mocks.getMcpServers.mockResolvedValue([
+      { id: 'srv-1', name: 'DocsMCP', url: 'https://mcp.example.com/mcp', enabled: true },
+    ]);
+    mocks.listTools.mockResolvedValue([
+      {
+        name: 'search_docs',
+        description: 'Search docs',
+        inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+      },
+      {
+        name: 'find_examples',
+        description: 'Search examples',
+        inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+      },
+    ]);
+    mocks.callTool.mockImplementationOnce(async () => {
+      ac.abort(abortErr);
+      return 'Rich documentation text returned before cancellation was checked.';
+    });
+
+    const progress: string[] = [];
+    await expect(
+      runMcpAgent('proj-1', 'abort mcp', s => progress.push(s), ac.signal)
+    ).rejects.toThrow('Cancelled MCP run');
+
+    expect(progress.some(p => p.includes('unreachable'))).toBe(false);
+    expect(mocks.callTool).toHaveBeenCalledTimes(1);
+  });
 });
