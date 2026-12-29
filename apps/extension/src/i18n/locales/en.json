@@ -1,12 +1,12 @@
 {
   "app": {
-    "name": "Magpie",
-    "tagline": "AI Research Assistant"
+    "name": "Vesper",
+    "tagline": "Your research companion"
   },
   "nav": {
     "chat": "Chat",
-    "lore": "Lore",
-    "config": "Config"
+    "lore": "Sources",
+    "config": "Settings"
   },
   "chat": {
     "placeholder": "Ask a question, or / for commands…",
@@ -15,7 +15,7 @@
     "stop": "Stop generation",
     "you": "You",
     "system": "System",
-    "assistant": "Magpie Assistant",
+    "assistant": "Vesper",
     "noSources": "No matching sources in this workspace — answering from general knowledge.",
     "searchingSources": "Searching your sources…",
     "readingPage": "Reading the page…",
@@ -25,14 +25,14 @@
   "lore": {
     "capture": "Capture",
     "capturing": "Capturing…",
-    "search": "Search your lore…",
-    "noDocuments": "No documents yet",
+    "search": "Search sources…",
+    "noDocuments": "No sources yet",
     "workspace": "Workspace",
-    "globalLore": "Global Lore"
+    "globalLore": "All Sources"
   },
   "settings": {
     "provider": "AI Provider Configuration",
-    "providerSub": "Configure your AI backend (or use Copilot above).",
+    "providerSub": "Configure your AI backend (or use Copilot below).",
     "copilot": "GitHub Copilot",
     "copilotSub": "Sign in with your enterprise GitHub account.",
     "copilotConnected": "Connected to GitHub Copilot",
@@ -45,7 +45,9 @@
     "theme": "Theme",
     "themeSystem": "System",
     "themeLight": "Light",
-    "themeDark": "Dark"
+    "themeDark": "Dark",
+    "language": "Language",
+    "languageAuto": "Auto"
   },
   "commands": {
     "usageHint": "Usage: {{usage}}"

@@ -51,7 +51,7 @@ test('global LIST_DOCUMENTS ships a stripped payload even with a heavy corpus', 
     const open = (name: string) => new Promise<IDBDatabase>((res, rej) => {
       const r = indexedDB.open(name); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
     });
-    const dbs = (await (indexedDB as any).databases?.()) ?? [{ name: 'MagpieDB' }];
+    const dbs = (await (indexedDB as any).databases?.()) ?? [{ name: 'VesperDB' }];
     for (const { name } of dbs) {
       if (!name) continue;
       const db = await open(name);
@@ -117,9 +117,12 @@ test('sidepanel heap stays bounded after loading the library (informational + ca
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await expect(page.getByText('Default Session').first()).toBeVisible({ timeout: 10000 });
-  // Lore view triggers loadDocuments (global list) — the panel-open path that blew up.
-  await page.getByRole('button', { name: /lore/i }).click().catch(() => {});
-  await page.waitForTimeout(1500);
+  // Sources view triggers loadDocuments (global list) — the panel-open path that blew up.
+  await page.locator('header nav').getByRole('button', { name: /sources/i }).click();
+  await expect(page.getByPlaceholder(/Search sources/i)).toBeVisible({ timeout: 8000 });
+  await page.getByRole('button', { name: /All Sources/i }).click();
+  await expect(page.getByRole('button', { name: /^Seed 0$/ })).toBeVisible({ timeout: 10000 });
+  await expect(page.getByRole('button', { name: new RegExp(`^Seed ${SEED_DOCS - 1}$`) })).toBeVisible({ timeout: 10000 });
 
   const heapMB = await page.evaluate(() => {
     const m = (performance as any).memory;

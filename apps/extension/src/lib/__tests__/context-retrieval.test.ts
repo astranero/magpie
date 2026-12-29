@@ -4,6 +4,7 @@ import {
   parseRouterSelection,
   fetchWithinBudget,
   MAX_FILES,
+  MAX_SELECTED,
   type LinkRef,
   type RerankFn,
 } from '../context-retrieval';
@@ -88,6 +89,21 @@ describe('selectSemantic — links', () => {
     expect(sel.links).toEqual([]);
     expect(rerank).not.toHaveBeenCalled();
   });
+
+  it('never passes unscored candidates when rerank returns empty, partial, or non-finite scores (FILE-77-FILE-77-2)', async () => {
+    const emptyRerank: RerankFn = async () => [];
+    const selEmpty = await selectSemantic('tell me about pipelines', [], links, emptyRerank);
+    expect(selEmpty.links).toEqual([]);
+
+    const partialRerank: RerankFn = async () => [Number.NaN, 2.5];
+    const selPartial = await selectSemantic('tell me about pipelines', [], links, partialRerank);
+    // Index 0 is NaN (rejected), index 1 is 2.5 (accepted), index 2 is missing (rejected, not coerced to 0).
+    expect(selPartial.links.map(l => l.url)).toEqual(['https://x.com/docs']);
+
+    const sparseRerank: RerankFn = async () => [undefined as unknown as number, Number.POSITIVE_INFINITY];
+    const selSparse = await selectSemantic('tell me about pipelines', [], links, sparseRerank);
+    expect(selSparse.links).toEqual([]);
+  });
 });
 
 describe('parseRouterSelection', () => {
@@ -115,6 +131,48 @@ describe('parseRouterSelection', () => {
   it('returns null on unparseable input (caller falls back to semantic)', () => {
     expect(parseRouterSelection('no json here', validFiles, links)).toBeNull();
     expect(parseRouterSelection('{ broken', validFiles, links)).toBeNull();
+  });
+
+  it('enforces the combined MAX_SELECTED cap across files and links (FILE-77-FILE-77-4)', () => {
+    const manyFiles = ['f1.ts', 'f2.ts', 'f3.ts', 'f4.ts'];
+    const manyLinks: LinkRef[] = [
+      { url: 'https://x/1', anchorText: 'One' },
+      { url: 'https://x/2', anchorText: 'Two' },
+      { url: 'https://x/3', anchorText: 'Three' },
+      { url: 'https://x/4', anchorText: 'Four' },
+    ];
+    const raw = JSON.stringify({
+      files: ['f1.ts', 'f2.ts', 'f3.ts', 'f4.ts'],
+      links: ['https://x/1', 'https://x/2', 'https://x/3', 'https://x/4'],
+      web: false,
+    });
+    const r = parseRouterSelection(raw, manyFiles, manyLinks);
+    expect(r).not.toBeNull();
+    expect(r!.files.length).toBe(MAX_FILES);
+    expect(r!.files.length + r!.links.length).toBe(MAX_SELECTED);
+    expect(r!.links.map(l => l.url)).toEqual(['https://x/1', 'https://x/2', 'https://x/3']);
+  });
+
+  it('parses fenced and unfenced JSON even when surrounding prose contains braces (FILE-77-FILE-77-5)', () => {
+    const fencedWithBraces = 'Considering {context} here:\n```json\n{"files":["a.ts"],"links":[],"web":true}\n```\nNotes: {done}';
+    const r1 = parseRouterSelection(fencedWithBraces, validFiles, links);
+    expect(r1).toEqual({ files: ['a.ts'], links: [], web: true });
+
+    const unfencedWithBraces = 'Using {template} and unclosed { before {"files":["b.ts"],"links":["https://x/pricing"],"web":false} trailing {note}';
+    const r2 = parseRouterSelection(unfencedWithBraces, validFiles, links);
+    expect(r2).toEqual({
+      files: ['b.ts'],
+      links: [{ url: 'https://x/pricing', title: 'Pricing' }],
+      web: false,
+    });
+
+    const braceInString: LinkRef[] = [{ url: 'https://x/items/{id}', anchorText: 'Item' }];
+    const r3 = parseRouterSelection('See {intro} {"files":[],"links":["https://x/items/{id}"]}', validFiles, braceInString);
+    expect(r3).toEqual({
+      files: [],
+      links: [{ url: 'https://x/items/{id}', title: 'Item' }],
+      web: false,
+    });
   });
 });
 

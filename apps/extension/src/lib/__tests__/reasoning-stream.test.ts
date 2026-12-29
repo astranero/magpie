@@ -68,6 +68,33 @@ describe('createThinkSplitter', () => {
     expect(r.answer).toBe('ok');
   });
 
+  it('handles <thinking> and </thinking> split at every boundary length (including 9 and 10 chars)', () => {
+    const open = '<thinking>';
+    const close = '</thinking>';
+    for (let i = 1; i < open.length; i++) {
+      for (let j = 1; j < close.length; j++) {
+        const s = createThinkSplitter();
+        const deltas = [
+          'Pre ',
+          open.slice(0, i),
+          open.slice(i) + 'inner thought' + close.slice(0, j),
+          close.slice(j) + ' Final answer.',
+        ];
+        let answer = '';
+        let reasoning = '';
+        for (const d of deltas) {
+          const split = s.push(d);
+          answer += split.answer;
+          reasoning += split.reasoning;
+        }
+        const f = s.flush();
+        expect(answer + f.answer).toBe('Pre  Final answer.');
+        expect(reasoning + f.reasoning).toBe('inner thought');
+        expect(s.isInsideThink).toBe(false);
+      }
+    }
+  });
+
   it('handles several think blocks in one response', () => {
     const r = run(['<think>a</think>one <think>b</think>two']);
     expect(r.reasoning).toBe('ab');

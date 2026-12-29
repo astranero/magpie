@@ -38,15 +38,15 @@ export function isAllowedFetchUrl(raw: string): boolean {
     const loopback = h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1' || h.endsWith('.localhost');
     if (!loopback) return false;
   }
-  if (ASSET_RE.test(u.pathname + u.search)) return false;
+  if (ASSET_RE.test(u.pathname)) return false;
   const hostPath = (u.hostname + u.pathname).toLowerCase();
   if (TRACKING_HOSTS.some(t => hostPath.includes(t))) return false;
   return true;
 }
 
 const TOKENISH_KEY = /(token|auth|sig|signature|secret|key|session|sid|password|passwd|pwd|jwt|bearer|csrf|nonce)/i;
-// A value that looks like a credential: long, or high-entropy hex/base64-ish.
-const TOKENISH_VALUE = /^[A-Za-z0-9._~+/-]{24,}$|^[0-9a-f]{16,}$/i;
+// A value that looks like a credential: long, or high-entropy hex/base64-ish (including '=' padding).
+const TOKENISH_VALUE = /^[A-Za-z0-9._~+/-]{22,}={0,2}$|^[0-9a-f]{16,}$/i;
 
 /**
  * Normalise an observed request URL for handing to the model: keep the path and
@@ -80,11 +80,79 @@ export interface FetchJsonResult {
 
 const DEFAULT_MAX_CHARS = 60_000;   // per-call body cap fed to the model
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+
+function checkResponsePolicy(res: Response): FetchJsonResult | null {
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    return { ok: false, status: res.status, error: 'Redirect blocked by fetch policy' };
+  }
+  if (res.url && !isAllowedFetchUrl(res.url)) {
+    return { ok: false, status: res.status, error: 'Redirected URL blocked by fetch policy' };
+  }
+  const len = Number(res.headers.get('content-length') || '0');
+  if (len && len > MAX_BODY_BYTES) {
+    return { ok: false, status: res.status, error: `Response too large (${Math.round(len / 1e6)} MB)` };
+  }
+  return null;
+}
+
+async function readStreamCapped(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxChars: number,
+  maxBytes: number
+): Promise<{ text: string; tooLarge: boolean; bytes: number }> {
+  const decoder = new TextDecoder();
+  const parts: string[] = [];
+  let totalBytes = 0;
+  let totalChars = 0;
+  let truncated = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { text: '', tooLarge: true, bytes: totalBytes };
+      }
+      const decoded = decoder.decode(value, { stream: true });
+      parts.push(decoded);
+      totalChars += decoded.length;
+      if (totalChars >= maxChars) {
+        truncated = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+    if (!truncated) parts.push(decoder.decode());
+  } finally {
+    reader.releaseLock();
+  }
+  return { text: parts.join('').slice(0, maxChars), tooLarge: false, bytes: totalBytes };
+}
+
+async function readCappedBody(
+  res: Response,
+  maxChars: number,
+  maxBytes: number
+): Promise<{ text: string; tooLarge: boolean; bytes: number }> {
+  if (maxChars <= 0) {
+    await res.body?.cancel?.().catch(() => {});
+    return { text: '', tooLarge: false, bytes: 0 };
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const raw = await res.text();
+    return { text: raw.slice(0, maxChars), tooLarge: false, bytes: raw.length };
+  }
+  return readStreamCapped(res.body.getReader(), maxChars, maxBytes);
+}
 
 /**
  * Credential-free GET of a (usually JSON) API URL. NO cookies are ever sent.
- * Enforces the URL policy, a timeout, and a body-size cap. Returns parsed JSON
- * when possible, else the (capped) text. `doFetch` is injectable for tests.
+ * Enforces the URL policy, blocks redirects, enforces a timeout, and streams
+ * with a hard byte + char cap. Returns parsed JSON when possible, else text.
+ * `doFetch` is injectable for tests.
  */
 export async function fetchJson(
   url: string,
@@ -93,6 +161,9 @@ export async function fetchJson(
   if (!isAllowedFetchUrl(url)) {
     return { ok: false, status: 0, error: 'URL blocked by fetch policy (https, or http to loopback only; no assets/trackers)' };
   }
+  if (opts.signal?.aborted) {
+    return { ok: false, status: 0, error: 'timed out or aborted' };
+  }
   const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
   const doFetch = opts.doFetch ?? fetch;
   const ctrl = new AbortController();
@@ -100,22 +171,26 @@ export async function fetchJson(
   opts.signal?.addEventListener('abort', onAbort, { once: true });
   const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   try {
-    // Explicitly credential-free: 'omit' means no cookies, even same-origin.
+    // Explicitly credential-free and no auto-redirects so hostile https:// hosts
+    // cannot bounce requests onto disallowed schemes, private IPs, or trackers.
     const res = await doFetch(url, {
       method: 'GET',
       credentials: 'omit',
-      redirect: 'follow',
+      redirect: 'error',
       headers: { Accept: 'application/json, text/plain, */*' },
       signal: ctrl.signal,
     });
-    const ct = res.headers.get('content-type') || '';
-    // Guard against a huge body before reading it, when the server declares it.
-    const len = Number(res.headers.get('content-length') || '0');
-    if (len && len > 16 * 1024 * 1024) {
-      return { ok: false, status: res.status, error: `Response too large (${Math.round(len / 1e6)} MB)` };
+    const policyErr = checkResponsePolicy(res);
+    if (policyErr) {
+      await res.body?.cancel?.().catch(() => {});
+      return policyErr;
     }
-    let body = await res.text();
-    if (body.length > maxChars) body = body.slice(0, maxChars);
+    const ct = res.headers.get('content-type') || '';
+    const read = await readCappedBody(res, maxChars, MAX_BODY_BYTES);
+    if (read.tooLarge) {
+      return { ok: false, status: res.status, error: `Response too large (${Math.round(read.bytes / 1e6)} MB)` };
+    }
+    const body = read.text;
     if (/json/i.test(ct) || /^\s*[[{]/.test(body)) {
       try { return { ok: res.ok, status: res.status, json: JSON.parse(body) }; }
       catch { /* fall through to text */ }

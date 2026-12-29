@@ -8,6 +8,8 @@
 // in Settings; enabling a server is the permission grant — its tools may be
 // invoked during research runs.
 
+import { assertFetchOk } from './prompt-guard';
+
 export interface McpServerConfig {
   id: string;
   name: string;
@@ -45,10 +47,12 @@ export interface McpTool {
 const PROTOCOL_VERSION = '2025-03-26';
 const RPC_TIMEOUT_MS = 30000;
 
+const RPC_BODY_CT_RE = /(?:application\/(?:[\w.+-]+\+)?json|text\/event-stream)/i;
+
 /** Parse a Streamable HTTP response body: plain JSON or SSE-framed JSON. */
-async function parseRpcResponse(res: Response): Promise<any> {
-  const ct = res.headers.get('content-type') || '';
-  if (ct.includes('text/event-stream')) {
+export async function parseRpcResponse(res: Response): Promise<any> {
+  const ct = res.headers?.get?.('content-type') || '';
+  if (ct.toLowerCase().includes('text/event-stream')) {
     const text = await res.text();
     // Last data: frame carrying a JSON-RPC response wins
     let result: any = null;
@@ -64,24 +68,48 @@ async function parseRpcResponse(res: Response): Promise<any> {
   return res.json();
 }
 
+export async function readRpcErrorBody(response: Response): Promise<{ code?: unknown; message?: unknown } | null> {
+  const ct = response.headers?.get?.('content-type') || '';
+  if (!RPC_BODY_CT_RE.test(ct)) return null;
+  try {
+    const msg = await parseRpcResponse(response);
+    if (msg && msg.error && typeof msg.error === 'object') return msg.error;
+  } catch { /* fall through to HTTP status error */ }
+  return null;
+}
+
+function createRpcError(serverName: string, rpcErr: { code?: unknown; message?: unknown }): Error {
+  const code = typeof rpcErr.code === 'number' ? rpcErr.code : undefined;
+  const codePart = code !== undefined ? ` [${code}]` : '';
+  const err = new Error(`MCP server ${serverName}:${codePart} ${String(rpcErr.message || 'RPC error')}`);
+  if (code !== undefined) (err as Error & { code?: number }).code = code;
+  return err;
+}
+
+async function ensureOkOrThrowRpcError(response: Response, serverName: string): Promise<void> {
+  if (response.ok) return;
+  const rpcErr = await readRpcErrorBody(response);
+  if (rpcErr) throw createRpcError(serverName, rpcErr);
+  assertFetchOk(response, 'MCP server ' + serverName + ': HTTP');
+}
+
 export class McpConnection {
-  
-  static isSearchLikeTool(tool: McpTool): boolean {
-    const hay = `${tool.name} ${tool.description || ''}`.toLowerCase();
-    return /\b(search|query|lookup|retrieve|find|fetch)\b/.test(hay);
-  }
-
-  static topicArgFor(tool: McpTool): Record<string, unknown> {
-    const props = Object.keys((tool.inputSchema as any)?.properties || {});
-    const key = ['query', 'q', 'search', 'topic', 'text', 'prompt'].find(k => props.includes(k)) || props[0] || 'query';
-    return { [key]: '' };
-  }
-
   private nextId = 1;
   private sessionId: string | null = null;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(private config: McpServerConfig) {}
+
+  private buildHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json, text/event-stream',
+    };
+    if (this.config.authToken) headers['Authorization'] = `Bearer ${this.config.authToken}`;
+    if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
+    return headers;
+  }
 
   private async rpc(method: string, params?: Record<string, unknown>): Promise<any> {
     // URL policy: https, or http only to loopback (local dev servers). A plain
@@ -94,27 +122,27 @@ export class McpConnection {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), RPC_TIMEOUT_MS);
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json, text/event-stream'
-      };
-      if (this.config.authToken) headers['Authorization'] = `Bearer ${this.config.authToken}`;
-      if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
-
-      const res = await fetch(this.config.url, {
+      const response = await fetch(this.config.url, {
         method: 'POST',
-        headers,
+        redirect: 'error',
+        headers: this.buildHeaders(),
         signal: controller.signal,
-        body: JSON.stringify({ jsonrpc: '2.0', id: this.nextId++, method, params: params ?? {} })
+        body: JSON.stringify({ jsonrpc: '2.0', id: this.nextId++, method, params: params ?? {} }),
       });
-      if (!res.ok) throw new Error(`MCP server ${this.config.name}: HTTP ${res.status}`);
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        throw new Error(`MCP server ${this.config.name}: redirect blocked (HTTP ${response.status})`);
+      }
+      if (response.url && !isAllowedMcpUrl(response.url)) {
+        throw new Error(`MCP server ${this.config.name}: redirected to blocked URL (${response.url})`);
+      }
+      await ensureOkOrThrowRpcError(response, this.config.name);
 
-      const sid = res.headers.get('Mcp-Session-Id');
+      const sid = response.headers?.get?.('Mcp-Session-Id');
       if (sid) this.sessionId = sid;
 
-      const msg = await parseRpcResponse(res);
-      if (!msg) throw new Error(`MCP server ${this.config.name}: empty response`);
-      if (msg.error) throw new Error(`MCP server ${this.config.name}: ${msg.error.message || 'RPC error'}`);
+      const msg = await parseRpcResponse(response);
+      if (!msg) throw new Error('MCP server ' + this.config.name + ': empty response');
+      if (msg.error) throw createRpcError(this.config.name, msg.error);
       return msg.result;
     } finally {
       clearTimeout(timer);
@@ -122,28 +150,39 @@ export class McpConnection {
   }
 
   private async notify(method: string): Promise<void> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json, text/event-stream'
-    };
-    if (this.config.authToken) headers['Authorization'] = `Bearer ${this.config.authToken}`;
-    if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
-    await fetch(this.config.url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ jsonrpc: '2.0', method })
-    }).catch(() => {});
+    if (!isAllowedMcpUrl(this.config.url)) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), RPC_TIMEOUT_MS);
+    try {
+      await fetch(this.config.url, {
+        method: 'POST',
+        redirect: 'error',
+        headers: this.buildHeaders(),
+        signal: controller.signal,
+        body: JSON.stringify({ jsonrpc: '2.0', method }),
+      }).catch(() => {});
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
-    await this.rpc('initialize', {
-      protocolVersion: PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: 'ai-research-assistant', version: '1.0.0' }
-    });
-    await this.notify('notifications/initialized');
-    this.initialized = true;
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        await this.rpc('initialize', {
+          protocolVersion: PROTOCOL_VERSION,
+          capabilities: {},
+          clientInfo: { name: 'ai-research-assistant', version: '1.0.0' }
+        });
+        await this.notify('notifications/initialized');
+        this.initialized = true;
+      })().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    return this.initPromise;
   }
 
   async listTools(): Promise<McpTool[]> {

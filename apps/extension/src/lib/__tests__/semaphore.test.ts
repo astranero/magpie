@@ -37,4 +37,38 @@ describe('semaphore', () => {
     const ok = await sem(async () => 'ok');
     expect(ok).toBe('ok');
   });
+
+  it('never over-subscribes when a new acquire races in a microtask ahead of a woken waiter', async () => {
+    const sem = semaphore(1);
+    let active = 0;
+    let peak = 0;
+    const order: number[] = [];
+
+    let releaseTask1!: () => void;
+    const task1Gate = new Promise<void>(r => { releaseTask1 = r; });
+
+    let triggerTask3!: () => void;
+    const task3Gate = new Promise<void>(r => { triggerTask3 = r; });
+
+    const run = (id: number, gate?: Promise<void>) => sem(async () => {
+      active++;
+      peak = Math.max(peak, active);
+      order.push(id);
+      if (gate) await gate;
+      await Promise.resolve();
+      active--;
+    });
+
+    const p1 = run(1, task1Gate);
+    const p2 = run(2); // queued in waiters
+    // Schedule task 3 on a microtask that will fire in the same turn as task 1 finishing
+    const p3 = task3Gate.then(() => run(3));
+
+    releaseTask1();
+    triggerTask3();
+
+    await Promise.all([p1, p2, p3]);
+    expect(peak).toBe(1);
+    expect(order).toEqual([1, 2, 3]);
+  });
 });

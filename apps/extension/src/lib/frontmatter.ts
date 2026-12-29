@@ -34,7 +34,7 @@ export interface FrontmatterFields {
 }
 
 function yamlEscape(s: string): string {
-  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, ' ')}"`;
+  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]+/g, ' ')}"`;
 }
 
 /** Obsidian tags allow letters, digits, `_`, `-`, `/` — normalize the rest.
@@ -78,7 +78,7 @@ export function buildFrontmatter(f: FrontmatterFields): string {
 
 /** True when the content already starts with a YAML frontmatter block. */
 export function hasFrontmatter(content: string): boolean {
-  return /^---\r?\n/.test(content.trimStart());
+  return FRONTMATTER_REGEX.test(content || '');
 }
 
 /**

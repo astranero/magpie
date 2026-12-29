@@ -37,17 +37,21 @@ test('chat empty state surfaces starter commands', async () => {
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await page.getByRole('button', { name: /chat/i }).click();
-  await expect(page.getByText('START HERE')).toBeVisible({ timeout: 8000 });
+  await expect(page.getByText(/start here/i)).toBeVisible({ timeout: 8000 });
   await expect(page.getByText('/research')).toBeVisible();
   await page.close();
 });
 
-test('bottom nav switches between Lore, Chat, Config', async () => {
+test('unified top-bar nav switches between Sources, Chat, and Settings without a bottom nav', async () => {
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
-  await page.getByRole('button', { name: /config/i }).click();
+  const headerBox = (await page.locator('header').boundingBox())!;
+  expect(headerBox.height).toBeLessThanOrEqual(52);
+  await page.locator('header nav').getByRole('button', { name: /settings/i }).click();
   await expect(page.getByText(/AI Provider Configuration/i)).toBeVisible({ timeout: 8000 });
-  await page.getByRole('button', { name: /chat/i }).click();
+  await page.locator('header nav').getByRole('button', { name: /sources/i }).click();
+  await expect(page.getByPlaceholder(/Search sources/i)).toBeVisible({ timeout: 8000 });
+  await page.locator('header nav').getByRole('button', { name: /chat/i }).click();
   await expect(page.getByPlaceholder(/Ask a question/i)).toBeVisible();
   await page.close();
 });
@@ -118,53 +122,56 @@ test('provider sections coexist: BYOK model picker searches without touching Cop
   // context/worker, which made the palette test's slash-command state (and
   // anything after this one in file order) flake depending on run order.
   const priorStorage = await sw.evaluate(() => chrome.storage.local.get(null));
-  await sw.evaluate(async () => {
-    await chrome.storage.local.clear();
-    await chrome.storage.local.set({
-      byokModels: ['google/gemini-2.5-pro', 'google/gemini-2.5-flash', 'meta-llama/llama-3.3-70b-test-specific-model'],
-      byokUrl: 'http://127.0.0.1:9999/api/v1', byokKey: 'sk-or-test',
-      copilotModels: ['gpt-4o', 'claude-sonnet-4'],
-      customModels: ['google/gemini-2.5-pro'],
-      customUrl: 'http://127.0.0.1:9999/api/v1', customKey: 'sk-or-test', customModel: 'google/gemini-2.5-pro',
-      activeProvider: 'byok',
+  let page: Awaited<ReturnType<BrowserContext['newPage']>> | null = null;
+  try {
+    await sw.evaluate(async () => {
+      await chrome.storage.local.clear();
+      await chrome.storage.local.set({
+        byokModels: ['google/gemini-2.5-pro', 'google/gemini-2.5-flash', 'meta-llama/llama-3.3-70b-test-specific-model'],
+        byokUrl: 'http://127.0.0.1:9999/api/v1', byokKey: 'sk-or-test',
+        copilotModels: ['gpt-4o', 'claude-sonnet-4'],
+        customModels: ['google/gemini-2.5-pro'],
+        customUrl: 'http://127.0.0.1:9999/api/v1', customKey: 'sk-or-test', customModel: 'google/gemini-2.5-pro',
+        activeProvider: 'byok',
+      });
     });
-  });
 
-  const page = await context.newPage();
-  // Now load the actual sidepanel with the pre-seeded storage.
-  await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
-  await page.getByRole('button', { name: /config/i }).click();
+    page = await context.newPage();
+    // Now load the actual sidepanel with the pre-seeded storage.
+    await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
+    await page.locator('header nav').getByRole('button', { name: /settings/i }).click();
 
-  // Both sections render side by side.
-  await expect(page.getByText(/GitHub Copilot/i).first()).toBeVisible({ timeout: 8000 });
-  await expect(page.getByText(/AI Provider Configuration/i)).toBeVisible();
+    // Both sections render side by side.
+    await expect(page.getByText(/GitHub Copilot/i).first()).toBeVisible({ timeout: 8000 });
+    await expect(page.getByText(/AI Provider Configuration/i)).toBeVisible();
 
-  // The BYOK picker opens with a search box and filters ITS catalog.
-  await page.getByRole('button', { name: 'AI provider model' }).click();
-  const search = page.getByRole('textbox', { name: /search models/i });
-  await expect(search).toBeVisible({ timeout: 5000 });
-  await search.fill('llama');
-  await expect(page.getByRole('option', { name: /llama-3\.3-70b-test-specific-model/i })).toBeVisible();
-  // Copilot's models are NOT in the BYOK list — distinct views.
-  await expect(page.getByRole('option', { name: /gpt-4o/i })).toHaveCount(0);
+    // The BYOK picker opens with a search box and filters ITS catalog.
+    await page.getByRole('button', { name: 'AI provider model' }).click();
+    const search = page.getByRole('textbox', { name: /search models/i });
+    await expect(search).toBeVisible({ timeout: 5000 });
+    await search.fill('llama');
+    await expect(page.getByRole('option', { name: /llama-3\.3-70b-test-specific-model/i })).toBeVisible();
+    // Copilot's models are NOT in the BYOK list — distinct views.
+    await expect(page.getByRole('option', { name: /gpt-4o/i })).toHaveCount(0);
 
-  // Select it: BYOK becomes active with that model; Copilot catalog untouched.
-  await page.getByRole('option', { name: /llama-3\.3-70b-test-specific-model/i }).click();
-  await expect.poll(async () => {
-    return await page.evaluate(() => (globalThis as any).chrome.storage.local.get(
-      ['customModel', 'activeProvider', 'copilotModels']
-    ));
-  }).toEqual({
-    customModel: 'meta-llama/llama-3.3-70b-test-specific-model',
-    activeProvider: 'byok',
-    copilotModels: ['gpt-4o', 'claude-sonnet-4']
-  });
-  await page.close();
-
-  // Restore — tests after this one in file order share this context/worker
-  // and must not see this test's seeded (or now-cleared) storage.
-  await sw.evaluate(async (prior) => {
-    await chrome.storage.local.clear();
-    await chrome.storage.local.set(prior);
-  }, priorStorage);
+    // Select it: BYOK becomes active with that model; Copilot catalog untouched.
+    await page.getByRole('option', { name: /llama-3\.3-70b-test-specific-model/i }).click();
+    await expect.poll(async () => {
+      return await page!.evaluate(() => (globalThis as any).chrome.storage.local.get(
+        ['customModel', 'activeProvider', 'copilotModels']
+      ));
+    }).toEqual({
+      customModel: 'meta-llama/llama-3.3-70b-test-specific-model',
+      activeProvider: 'byok',
+      copilotModels: ['gpt-4o', 'claude-sonnet-4']
+    });
+  } finally {
+    await page?.close().catch(() => {});
+    // Restore — tests after this one in file order share this context/worker
+    // and must not see this test's seeded (or now-cleared) storage.
+    await sw.evaluate(async (prior) => {
+      await chrome.storage.local.clear();
+      await chrome.storage.local.set(prior);
+    }, priorStorage);
+  }
 });

@@ -217,4 +217,22 @@ describe('closeTruncatedJson', () => {
     const out = closeTruncatedJson('{"a":"}{"');
     expect(out).toBe('{"a":"}{"}');
   });
+  it('drops a dangling trailing backslash inside a truncated string', () => {
+    const out = closeTruncatedJson('{"a":"foo\\');
+    expect(JSON.parse(out!)).toEqual({ a: 'foo' });
+    const escapedBackslash = closeTruncatedJson('{"a":"foo\\\\');
+    expect(JSON.parse(escapedBackslash!)).toEqual({ a: 'foo\\' });
+  });
+  it('drops a dangling first object key or uncoloned key so JSON.parse and parseReflect succeed', () => {
+    const cutAtFirstKey = '{"outline":{"sections":[{"id":"s1","heading":"Alpha"},{"id":';
+    const closedFirst = closeTruncatedJson(cutAtFirstKey);
+    expect(() => JSON.parse(closedFirst!)).not.toThrow();
+    const salvaged = parseReflect(cutAtFirstKey);
+    expect(salvaged?.outline.sections).toHaveLength(1);
+    expect(salvaged?.outline.sections[0].heading).toBe('Alpha');
+
+    expect(JSON.parse(closeTruncatedJson('{"a":1,"b')!)).toEqual({ a: 1 });
+    expect(JSON.parse(closeTruncatedJson('{"a":1,"b"')!)).toEqual({ a: 1 });
+    expect(JSON.parse(closeTruncatedJson('{"id')!)).toEqual({});
+  });
 });

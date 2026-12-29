@@ -7,14 +7,14 @@
 // counted a whole CJK article as one "word". Centralize the Unicode-aware
 // primitives here so each module stops re-rolling ASCII variants.
 
-/** Lowercase word tokens: letters + digits of ANY script (ä, 漢, 日, ك…). */
+/** Lowercase word tokens: letters + digits + combining marks of ANY script (ä, 漢, नमस्ते, ك…). */
 export function unicodeTokens(text: string): string[] {
-  return text.toLowerCase().match(/\p{L}[\p{L}\p{N}]*/gu) || [];
+  return text.normalize('NFC').toLowerCase().match(/\p{L}[\p{L}\p{N}\p{M}]*/gu) || [];
 }
 
-/** Fuzzy identity key: case/strip-insensitive, keeps letters+digits of any script. */
+/** Fuzzy identity key: case/strip-insensitive, keeps letters+digits+marks of any script. */
 export function unicodeKey(s: string): string {
-  return s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  return s.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]/gu, '');
 }
 
 /** A CJK character that is meaningful as a single-char token. */

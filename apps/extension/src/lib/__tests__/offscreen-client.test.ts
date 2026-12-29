@@ -1,5 +1,14 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { sendToOffscreen, setEnsureOffscreen } from '../offscreen-client';
+import {
+  sendToOffscreen,
+  setEnsureOffscreen,
+  setRecreateOffscreen,
+  setLocalOffscreenHandler,
+  hasLocalOffscreenHandler,
+  recreateOffscreenSafe,
+  closeOffscreenIfIdle,
+  isOffscreenBusy,
+} from '../offscreen-client';
 
 /**
  * The offscreen doc runs ONE ONNX/WASM context. Two embedding batches in flight
@@ -8,6 +17,7 @@ import { sendToOffscreen, setEnsureOffscreen } from '../offscreen-client';
  */
 describe('sendToOffscreen serialization mutex', () => {
   beforeEach(() => {
+    setLocalOffscreenHandler(null);
     setEnsureOffscreen(async () => {});
   });
 
@@ -105,5 +115,154 @@ describe('sendToOffscreen serialization mutex', () => {
     const b = sendToOffscreen({ action: 'X', i: 2 }, undefined, { priority: true });
     await Promise.all([running, a, b]);
     expect(order).toEqual([0, 1, 2]);
+  });
+
+  it('FILE-50-FILE-50-003: recreateOffscreenSafe serializes behind in-flight calls and blocks subsequent sends until done', async () => {
+    const events: string[] = [];
+    let releaseFirst!: () => void;
+    let releaseRecreate!: () => void;
+    let sendCount = 0;
+
+    (globalThis as any).chrome = {
+      runtime: {
+        sendMessage: vi.fn(async (m: any) => {
+          sendCount++;
+          events.push(`send:${m.tag}:start`);
+          if (sendCount === 1) {
+            await new Promise<void>(r => { releaseFirst = r; });
+          }
+          events.push(`send:${m.tag}:end`);
+          return { ok: true };
+        }),
+      },
+    };
+    setRecreateOffscreen(async () => {
+      events.push('recreate:start');
+      await new Promise<void>(r => { releaseRecreate = r; });
+      events.push('recreate:end');
+    });
+
+    const first = sendToOffscreen({ action: 'EMBED', tag: 'first' });
+    await Promise.resolve();
+    expect(isOffscreenBusy()).toBe(true);
+
+    const recreate = recreateOffscreenSafe();
+    const second = sendToOffscreen({ action: 'EMBED', tag: 'second' });
+    await Promise.resolve();
+
+    // Recreate MUST NOT have started while `first` is still in flight
+    expect(events).toEqual(['send:first:start']);
+
+    releaseFirst();
+    await first;
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Recreate runs after `first` finishes, and `second` waits behind recreate
+    expect(events).toEqual(['send:first:start', 'send:first:end', 'recreate:start']);
+
+    releaseRecreate();
+    await Promise.all([recreate, second]);
+
+    expect(events).toEqual([
+      'send:first:start',
+      'send:first:end',
+      'recreate:start',
+      'recreate:end',
+      'send:second:start',
+      'send:second:end',
+    ]);
+    expect(isOffscreenBusy()).toBe(false);
+  });
+
+  it('XC-04-XC-04-06: closeOffscreenIfIdle skips when busy and blocks new sends while closing', async () => {
+    const events: string[] = [];
+    let releaseSend!: () => void;
+
+    (globalThis as any).chrome = {
+      runtime: {
+        sendMessage: vi.fn(async (m: any) => {
+          events.push(`send:${m.tag}:start`);
+          if (m.tag === 'active') {
+            await new Promise<void>(r => { releaseSend = r; });
+          }
+          events.push(`send:${m.tag}:end`);
+          return { ok: true };
+        }),
+      },
+    };
+
+    const inFlight = sendToOffscreen({ action: 'EMBED', tag: 'active' });
+    await Promise.resolve();
+    expect(isOffscreenBusy()).toBe(true);
+
+    const closeWhileBusy = vi.fn(async () => { events.push('close-busy'); });
+    await expect(closeOffscreenIfIdle(closeWhileBusy)).resolves.toBe(false);
+    expect(closeWhileBusy).not.toHaveBeenCalled();
+
+    releaseSend();
+    await inFlight;
+    expect(isOffscreenBusy()).toBe(false);
+
+    // When idle, closeOffscreenIfIdle claims the lock synchronously so a send started
+    // mid-close waits for teardown to complete before issuing ensureOffscreen/sendMessage.
+    let releaseClose!: () => void;
+    const closePromise = closeOffscreenIfIdle(async () => {
+      events.push('idle-close:start');
+      await new Promise<void>(r => { releaseClose = r; });
+      events.push('idle-close:end');
+    });
+    expect(isOffscreenBusy()).toBe(true);
+
+    const afterClose = sendToOffscreen({ action: 'EMBED', tag: 'after' });
+    await Promise.resolve();
+    expect(events).toEqual(['send:active:start', 'send:active:end', 'idle-close:start']);
+
+    releaseClose();
+    await expect(closePromise).resolves.toBe(true);
+    await afterClose;
+    expect(events).toEqual([
+      'send:active:start',
+      'send:active:end',
+      'idle-close:start',
+      'idle-close:end',
+      'send:after:start',
+      'send:after:end',
+    ]);
+    expect(isOffscreenBusy()).toBe(false);
+  });
+
+  it('dispatches directly to local in-process handler for Firefox/Safari background pages without chrome.runtime.sendMessage', async () => {
+    const sendMessageSpy = vi.fn();
+    (globalThis as any).chrome = { runtime: { sendMessage: sendMessageSpy } };
+
+    let active = 0;
+    let maxActive = 0;
+    const localHandler = vi.fn(async (msg: Record<string, unknown>) => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, 4));
+      active--;
+      return { ok: true, echoed: msg.action };
+    });
+
+    setLocalOffscreenHandler(localHandler);
+    expect(hasLocalOffscreenHandler()).toBe(true);
+
+    const results = await Promise.all([
+      sendToOffscreen({ action: 'OFFSCREEN_GET_EMBEDDINGS' }),
+      sendToOffscreen({ action: 'OFFSCREEN_PARSE_HTML' }),
+    ]);
+
+    expect(results).toEqual([
+      { ok: true, echoed: 'OFFSCREEN_GET_EMBEDDINGS' },
+      { ok: true, echoed: 'OFFSCREEN_PARSE_HTML' },
+    ]);
+    expect(maxActive).toBe(1);
+    expect(localHandler).toHaveBeenCalledTimes(2);
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+
+    setLocalOffscreenHandler(null);
+    expect(hasLocalOffscreenHandler()).toBe(false);
   });
 });

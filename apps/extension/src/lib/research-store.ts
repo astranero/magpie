@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────
-// Research Job Store — Magpie
+// Research Job Store — Vesper
 // ─────────────────────────────────────────────
 // Crash-safe research job state:
 //   - job state (topic, plan, phase, logs)  → chrome.storage.local (small)
@@ -8,7 +8,10 @@
 // The service worker can die at any time. Every mutation is written to
 // persistent storage so `resumePendingResearch` can pick up where we left off.
 
-export const JOB_KEY = 'magpie-research-job';
+import { BRAND } from './brand';
+
+export const JOB_KEY = 'vesper-research-job';
+const LEGACY_JOB_KEY = 'magpie-research-job';
 export const HEARTBEAT_STALE_MS = 3 * 60 * 1000;      // 3 min — stale heartbeat → resumable
 export const JOB_MAX_AGE_MS = 12 * 60 * 60 * 1000;    // 12 h — hard age ceiling
 
@@ -73,8 +76,8 @@ function serialized<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export async function getJob(): Promise<ResearchJob | null> {
-  const s = await chrome.storage.local.get([JOB_KEY]);
-  return (s[JOB_KEY] as ResearchJob) ?? null;
+  const s = await chrome.storage.local.get([JOB_KEY, LEGACY_JOB_KEY]);
+  return (s[JOB_KEY] as ResearchJob) ?? (s[LEGACY_JOB_KEY] as ResearchJob) ?? null;
 }
 
 /** Start (or replace) the current research job. */
@@ -118,7 +121,7 @@ export async function appendJobLog(line: string): Promise<void> {
 
 /** Clear the current job entirely. */
 export async function clearJob(): Promise<void> {
-  return serialized(() => chrome.storage.local.remove(JOB_KEY));
+  return serialized(() => chrome.storage.local.remove([JOB_KEY, LEGACY_JOB_KEY]));
 }
 
 /** Mark the job as actively running and refresh heartbeat. */
@@ -173,25 +176,51 @@ export async function isJobStale(): Promise<boolean> {
 
 // ── Scraped page cache (own IndexedDB — independent of the main app DB) ──
 
-const DB_NAME = 'MagpieResearchCacheDB';
+const DB_NAME = BRAND.dbNameResearchCache;
 const STORE = 'pages';
 let dbPromise: Promise<IDBDatabase> | null = null;
 
-function openDb(): Promise<IDBDatabase> {
-  if (!dbPromise) {
-    dbPromise = new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE)) {
-          db.createObjectStore(STORE, { keyPath: 'url' });
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
+function clearCachedDb(pending: Promise<IDBDatabase>): void {
+  if (dbPromise === pending) dbPromise = null;
+}
+
+function ensurePagesStore(db: IDBDatabase): void {
+  if (!db.objectStoreNames.contains(STORE)) {
+    db.createObjectStore(STORE, { keyPath: 'url' });
   }
-  return dbPromise;
+}
+
+function bindDbLifecycle(db: IDBDatabase, pending: Promise<IDBDatabase>): void {
+  db.onclose = () => clearCachedDb(pending);
+  db.onversionchange = () => {
+    db.close();
+    clearCachedDb(pending);
+  };
+}
+
+function openDb(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+  let req: IDBOpenDBRequest;
+  try {
+    req = indexedDB.open(DB_NAME, 1);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  let failedSync = false;
+  const pending = new Promise<IDBDatabase>((resolve, reject) => {
+    req.onupgradeneeded = () => ensurePagesStore(req.result);
+    req.onsuccess = () => {
+      bindDbLifecycle(req.result, pending);
+      resolve(req.result);
+    };
+    req.onerror = () => {
+      failedSync = true;
+      clearCachedDb(pending);
+      reject(req.error || new Error('Failed to open IndexedDB'));
+    };
+  });
+  if (!failedSync) dbPromise = pending;
+  return pending;
 }
 
 export async function savePage(page: CachedPage): Promise<void> {
@@ -200,7 +229,8 @@ export async function savePage(page: CachedPage): Promise<void> {
     const tx = db.transaction(STORE, 'readwrite');
     tx.objectStore(STORE).put(page);
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = () => reject(tx.error || new Error('Transaction error'));
+    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
   });
 }
 
@@ -210,7 +240,9 @@ export async function getPage(url: string): Promise<CachedPage | null> {
     const tx = db.transaction(STORE, 'readonly');
     const req = tx.objectStore(STORE).get(url);
     req.onsuccess = () => resolve((req.result as CachedPage) ?? null);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => reject(req.error || new Error('Request error'));
+    tx.onerror = () => reject(tx.error || new Error('Transaction error'));
+    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
   });
 }
 
@@ -220,7 +252,9 @@ export async function listPages(): Promise<CachedPage[]> {
     const tx = db.transaction(STORE, 'readonly');
     const req = tx.objectStore(STORE).getAll();
     req.onsuccess = () => resolve((req.result as CachedPage[]) ?? []);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => reject(req.error || new Error('Request error'));
+    tx.onerror = () => reject(tx.error || new Error('Transaction error'));
+    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
   });
 }
 
@@ -230,6 +264,7 @@ export async function clearPages(): Promise<void> {
     const tx = db.transaction(STORE, 'readwrite');
     tx.objectStore(STORE).clear();
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    tx.onerror = () => reject(tx.error || new Error('Transaction error'));
+    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
   });
 }

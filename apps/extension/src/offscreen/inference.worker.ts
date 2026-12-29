@@ -11,17 +11,21 @@
 // in via the `init` message (the offscreen doc computes chrome.runtime.getURL).
 
 import { env, pipeline, AutoTokenizer, AutoModelForSequenceClassification } from '@huggingface/transformers';
+import {
+  NliPair,
+  NliResult,
+  NliLabelIndices,
+  NLI_KEEP_RESULT,
+  NLI_FALLBACK_RESULT,
+  capEmbedText,
+  disposeModel,
+  sliceBatchEmbeddings,
+  resolveNliLabelIndices,
+  isNonLatinPair,
+  decodeNliLogits,
+} from './inference-helpers';
 
 type Device = 'wasm' | 'webgpu';
-interface NliPair {
-  premise: string;
-  claim: string;
-}
-interface NliResult {
-  entailment: number;
-  neutral: number;
-  contradiction: number;
-}
 type Req =
   | { type: 'init'; wasmPaths: string; device?: Device }
   | { type: 'set_device'; device: Device }
@@ -44,120 +48,115 @@ export const EMBED_MODEL_TAG = 'multilingual-e5-small'; // storage marker (SW re
 // `inferenceDevice` setting (init / set_device).
 let embedDevice: Device = 'wasm';
 let embedder: any = null;
-async function getEmbedder() {
-  if (!embedder) {
-    // Default WASM, not WebGPU: a heavy deep-research run embeds thousands of
-    // chunks, and the WebGPU backend accumulates GPU buffers → the GPU/renderer
-    // process OOMs and dies SILENTLY (no JS exception — the reported crash). WASM
-    // keeps a bounded, GC'd heap on this worker thread; with the char + batch caps
-    // below, allocation stays bounded. WebGPU is faster and available as an opt-in
-    // (Settings → Inference acceleration); we fall back to WASM if it can't init.
-    try {
-      embedder = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: embedDevice });
-    } catch (e) {
-      if (embedDevice !== 'wasm') {
-        console.warn(`[worker] ${embedDevice} embedder init failed, falling back to wasm:`, e);
-        embedDevice = 'wasm';
-        embedder = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: 'wasm' });
-      } else throw e;
+let embedderPromise: Promise<any> | null = null;
+let embedderEpoch = 0;
+
+async function loadEmbedderForEpoch(epoch: number, requestedDevice: Device): Promise<any> {
+  let loaded: any;
+  let actualDevice: Device = requestedDevice;
+  try {
+    loaded = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: requestedDevice });
+  } catch (e) {
+    if (requestedDevice !== 'wasm' && epoch === embedderEpoch) {
+      console.warn('[worker] embedder init failed, falling back to wasm:', requestedDevice, e);
+      actualDevice = 'wasm';
+      loaded = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: 'wasm' });
+    } else {
+      throw e;
     }
   }
-  return embedder;
+  if (epoch !== embedderEpoch) {
+    await disposeModel(loaded);
+    throw new Error('Embedder load superseded');
+  }
+  embedDevice = actualDevice;
+  embedder = loaded;
+  return loaded;
+}
+
+async function getEmbedder() {
+  if (embedder) return embedder;
+  if (!embedderPromise) {
+    const epoch = embedderEpoch;
+    const requestedDevice = embedDevice;
+    const loadPromise = loadEmbedderForEpoch(epoch, requestedDevice).catch((e) => {
+      if (embedderPromise === loadPromise) embedderPromise = null;
+      throw e;
+    });
+    embedderPromise = loadPromise;
+  }
+  return embedderPromise;
 }
 
 // A std::bad_alloc from OrtRun leaves the WASM heap/session wedged — every
 // subsequent call fails too. Tear the pipeline down so the next getEmbedder()
 // rebuilds a fresh session on a clean heap instead of limping.
 async function resetEmbedder(): Promise<void> {
-  try { await embedder?.dispose?.(); } catch { /* best-effort */ }
+  embedderEpoch++;
+  const prev = embedder;
   embedder = null;
+  embedderPromise = null;
+  await disposeModel(prev);
 }
 
-// all-MiniLM context window is 256 tokens, but the tokenizer's model_max_length
-// is the "no limit" sentinel, so the pipeline's internal truncation is a no-op.
-// A long text then tokenizes to thousands of tokens, the whole batch pads to it,
-// and OrtRun OOMs (std::bad_alloc). Cap chars so the sequence length — and thus
-// peak allocation — is actually bounded. ~1000 chars stays under 256 tokens for
-// English; the tail we drop is retrieval noise, not signal.
-const MAX_EMBED_CHARS = 1000;
-const capText = (t: string) => (t.length > MAX_EMBED_CHARS ? t.slice(0, MAX_EMBED_CHARS) : t);
+async function embedSingleText(text: string): Promise<number[]> {
+  const extractor = await getEmbedder();
+  const output = await extractor(text, { pooling: 'mean', normalize: true });
+  return Array.from(output.data as Float32Array);
+}
+
+// One text at a time bounds peak allocation to a single capped sequence.
+// We do NOT substitute a zero vector on failure: a zero embedding has
+// cosine 0 with every query, so it silently corrupts retrieval.
+async function embedSingleWithRetry(text: string): Promise<number[]> {
+  try {
+    return await embedSingleText(text);
+  } catch {
+    await resetEmbedder();
+    try {
+      return await embedSingleText(text);
+    } catch (e2) {
+      console.error('Failed to generate embedding after reset+retry:', e2);
+      throw e2;
+    }
+  }
+}
+
+async function embedBatchSequential(batchTexts: string[]): Promise<number[][]> {
+  const embeddings: number[][] = [];
+  for (const text of batchTexts) {
+    embeddings.push(await embedSingleWithRetry(text));
+  }
+  return embeddings;
+}
+
+async function processEmbedBatch(rawBatch: string[]): Promise<number[][]> {
+  const batchTexts = rawBatch.map(capEmbedText);
+  try {
+    const extractor = await getEmbedder();
+    const output = await extractor(batchTexts, { pooling: 'mean', normalize: true });
+    return sliceBatchEmbeddings(output, batchTexts.length);
+  } catch (batchErr) {
+    // A batch OOM wedges the session — rebuild before the per-text retries,
+    // otherwise they all fail on the same poisoned heap.
+    console.warn('Batched embedding failed, resetting embedder and falling back to sequential:', batchErr);
+    await resetEmbedder();
+    return embedBatchSequential(batchTexts);
+  }
+}
 
 async function generateEmbeddings(texts: string[], kind: 'query' | 'passage' = 'passage'): Promise<number[][]> {
   if (texts.length === 0) return [];
   // E5 role prefix — mandatory for retrieval quality.
   const prefix = kind === 'query' ? 'query: ' : 'passage: ';
-  texts = texts.map(t => prefix + t);
+  const prefixed = texts.map(t => prefix + t);
 
   // 8 caps how many capped sequences are padded together per OrtRun; throughput
   // loss is negligible next to model inference time.
   const MAX_BATCH_SIZE = 8;
-
-  const processBatch = async (rawBatch: string[]): Promise<number[][]> => {
-    const batchTexts = rawBatch.map(capText);
-    try {
-      const extractor = await getEmbedder();
-      const output = await extractor(batchTexts, { pooling: 'mean', normalize: true });
-      const data = output.data as Float32Array;
-      const dim = output.dims?.[1] ?? (data.length / batchTexts.length);
-
-      // validate dimensions to prevent integer overflow
-      if (!dim || !Number.isFinite(dim) || dim <= 0 || dim > 1024) {
-        throw new Error(`Invalid embedding dimension: ${dim}`);
-      }
-
-      // calculate expected data length with overflow protection
-      const expectedDataLength = Math.ceil(batchTexts.length * dim);
-      if (data.length !== expectedDataLength && data.length % batchTexts.length !== 0) {
-        throw new Error(`Data length mismatch: got ${data.length}, expected ${expectedDataLength}`);
-      }
-
-      const embeddings: number[][] = [];
-      for (let i = 0; i < batchTexts.length; i++) {
-        const start = i * dim;
-        const end = start + dim;
-        if (start >= data.length || end > data.length) {
-          throw new Error(`Index out of bounds: start=${start}, end=${end}, length=${data.length}`);
-        }
-        embeddings.push(Array.from(data.slice(start, end)));
-      }
-      return embeddings;
-    } catch (batchErr) {
-      // A batch OOM wedges the session — rebuild before the per-text retries,
-      // otherwise they all fail on the same poisoned heap.
-      console.warn('Batched embedding failed, resetting embedder and falling back to sequential:', batchErr);
-      await resetEmbedder();
-
-      // One text at a time bounds peak allocation to a single capped sequence.
-      // We do NOT substitute a zero vector on failure: a zero embedding has
-      // cosine 0 with every query, so it isn't just "missing" — it silently
-      // corrupts retrieval and never surfaces. Throw instead; the caller then
-      // stores the chunks vector-less (keyword-searchable) and can re-index.
-      const embeddings: number[][] = [];
-      for (const text of batchTexts) {
-        try {
-          const extractor = await getEmbedder();
-          const output = await extractor(text, { pooling: 'mean', normalize: true });
-          embeddings.push(Array.from(output.data as Float32Array));
-        } catch {
-          await resetEmbedder();
-          try {
-            const extractor = await getEmbedder();
-            const output = await extractor(text, { pooling: 'mean', normalize: true });
-            embeddings.push(Array.from(output.data as Float32Array));
-          } catch (e2) {
-            console.error('Failed to generate embedding after reset+retry:', e2);
-            throw e2;
-          }
-        }
-      }
-      return embeddings;
-    }
-  };
-
   const embeddings: number[][] = [];
-  for (let i = 0; i < texts.length; i += MAX_BATCH_SIZE) {
-    const batch = texts.slice(i, i + MAX_BATCH_SIZE);
-    embeddings.push(...(await processBatch(batch)));
+  for (let i = 0; i < prefixed.length; i += MAX_BATCH_SIZE) {
+    embeddings.push(...(await processEmbedBatch(prefixed.slice(i, i + MAX_BATCH_SIZE))));
   }
   return embeddings;
 }
@@ -170,24 +169,43 @@ async function generateEmbeddings(texts: string[], kind: 'query' | 'passage' = '
 
 let tokenizer: any = null;
 let rerankerModel: any = null;
-// Multilingual cross-encoder (100+ languages) — ms-marco-MiniLM scored
-// non-English pairs near-randomly, which poisoned the relevance gate AND the
-// faithfulness check for de/fi/ja content. Falls back to the old English model
-// if the big one can't load (memory-constrained renderers).
+let rerankerPromise: Promise<{ tokenizer: any; model: any }> | null = null;
+let rerankerEpoch = 0;
 const RERANK_MODEL_PRIMARY = 'onnx-community/bge-reranker-v2-m3-ONNX';
 const RERANK_MODEL_FALLBACK = 'Xenova/ms-marco-MiniLM-L-6-v2';
-async function getReranker() {
-  if (!tokenizer || !rerankerModel) {
-    try {
-      tokenizer = await AutoTokenizer.from_pretrained(RERANK_MODEL_PRIMARY);
-      rerankerModel = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_PRIMARY);
-    } catch (e) {
-      console.warn(`[worker] ${RERANK_MODEL_PRIMARY} load failed, falling back to ${RERANK_MODEL_FALLBACK}:`, e);
-      tokenizer = await AutoTokenizer.from_pretrained(RERANK_MODEL_FALLBACK);
-      rerankerModel = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_FALLBACK);
-    }
+
+async function loadRerankerForEpoch(epoch: number): Promise<{ tokenizer: any; model: any }> {
+  let tok: any;
+  let mod: any;
+  try {
+    tok = await AutoTokenizer.from_pretrained(RERANK_MODEL_PRIMARY);
+    mod = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_PRIMARY);
+  } catch (e) {
+    if (epoch !== rerankerEpoch) throw e;
+    console.warn('[worker] primary reranker load failed, falling back:', RERANK_MODEL_PRIMARY, RERANK_MODEL_FALLBACK, e);
+    tok = await AutoTokenizer.from_pretrained(RERANK_MODEL_FALLBACK);
+    mod = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_FALLBACK);
   }
-  return { tokenizer, model: rerankerModel };
+  if (epoch !== rerankerEpoch) {
+    await disposeModel(mod);
+    throw new Error('Reranker load superseded');
+  }
+  tokenizer = tok;
+  rerankerModel = mod;
+  return { tokenizer: tok, model: mod };
+}
+
+async function getReranker() {
+  if (tokenizer && rerankerModel) return { tokenizer, model: rerankerModel };
+  if (!rerankerPromise) {
+    const epoch = rerankerEpoch;
+    const loadPromise = loadRerankerForEpoch(epoch).catch((e) => {
+      if (rerankerPromise === loadPromise) rerankerPromise = null;
+      throw e;
+    });
+    rerankerPromise = loadPromise;
+  }
+  return rerankerPromise;
 }
 
 // Bound peak allocation the same way the embedder does. Without this a single
@@ -200,188 +218,196 @@ const MAX_RERANK_CHARS = 2000;
 const RERANK_MAX_LENGTH = 512;
 const RERANK_BATCH = 16;
 
-async function resetReranker(): Promise<void> {
-  try { await rerankerModel?.dispose?.(); } catch { /* best-effort */ }
-  tokenizer = null;
-  rerankerModel = null;
+async function resetModelPair(kind: 'rerank' | 'nli'): Promise<void> {
+  if (kind === 'rerank') {
+    rerankerEpoch++;
+    const prevModel = rerankerModel;
+    tokenizer = null;
+    rerankerModel = null;
+    rerankerPromise = null;
+    await disposeModel(prevModel);
+  } else {
+    nliEpoch++;
+    const prevModel = nliModel;
+    nliTokenizer = null;
+    nliModel = null;
+    nliPromise = null;
+    await disposeModel(prevModel);
+  }
+}
+
+async function scoreRerankBatch(
+  query: string,
+  batch: string[],
+  tok: any,
+  model: any,
+): Promise<number[]> {
+  try {
+    const inputs = await tok(Array(batch.length).fill(query), {
+      text_pair: batch,
+      padding: true,
+      truncation: true,
+      max_length: RERANK_MAX_LENGTH,   // force truncation even if model_max_length is the sentinel
+    });
+    const { logits } = await model(inputs);
+    const data = logits.data as Float32Array;
+    const batchScores: number[] = [];
+    for (let j = 0; j < batch.length; j++) batchScores.push(data[j]);
+    return batchScores;
+  } catch (err) {
+    // A batch OOM wedges the session — rebuild before continuing so the rest
+    // of the run doesn't fail on a poisoned heap. Neutral score for this batch.
+    console.warn('Rerank batch failed, resetting reranker:', err);
+    await resetModelPair('rerank');
+    return Array(batch.length).fill(0);
+  }
 }
 
 async function rerank(query: string, passages: string[]): Promise<number[]> {
+  if (passages.length === 0) return [];
   const scores: number[] = [];
   for (let i = 0; i < passages.length; i += RERANK_BATCH) {
     const batch = passages.slice(i, i + RERANK_BATCH)
       .map(p => (p.length > MAX_RERANK_CHARS ? p.slice(0, MAX_RERANK_CHARS) : p));
-    try {
-      const { tokenizer, model } = await getReranker();
-      const inputs = await tokenizer(Array(batch.length).fill(query), {
-        text_pair: batch,
-        padding: true,
-        truncation: true,
-        max_length: RERANK_MAX_LENGTH,   // force truncation even if model_max_length is the sentinel
-      });
-      const { logits } = await model(inputs);
-      const data = logits.data as Float32Array;
-      for (let j = 0; j < batch.length; j++) scores.push(data[j]);
-    } catch (err) {
-      // A batch OOM wedges the session — rebuild before continuing so the rest
-      // of the run doesn't fail on a poisoned heap. Neutral score for this batch.
-      console.warn('Rerank batch failed, resetting reranker:', err);
-      await resetReranker();
-      for (let j = 0; j < batch.length; j++) scores.push(0);
-    }
+    // Resolve per batch OUTSIDE scoreRerankBatch's try/catch so a model-load
+    // failure propagates loudly (ok: false, no per-batch download retries or
+    // fabricated 0 logits), while a runtime OOM reset rebuilds cleanly for the
+    // next batch.
+    const { tokenizer: tok, model } = await getReranker();
+    scores.push(...(await scoreRerankBatch(query, batch, tok, model)));
   }
   return scores;
 }
- 
+
 // ── Natural Language Inference (NLI) ──
- 
+
 let nliTokenizer: any = null;
 let nliModel: any = null;
+let nliPromise: Promise<{ tokenizer: any; model: any }> | null = null;
+let nliEpoch = 0;
+
+async function loadNliForEpoch(epoch: number): Promise<{ tokenizer: any; model: any }> {
+  const modelId = 'Xenova/nli-deberta-v3-small';
+  const tok = await AutoTokenizer.from_pretrained(modelId);
+  const mod = await AutoModelForSequenceClassification.from_pretrained(modelId);
+  if (epoch !== nliEpoch) {
+    await disposeModel(mod);
+    throw new Error('NLI model load superseded');
+  }
+  nliTokenizer = tok;
+  nliModel = mod;
+  return { tokenizer: tok, model: mod };
+}
+
 async function getNliModel() {
-  if (!nliTokenizer || !nliModel) {
-    const model_id = 'Xenova/nli-deberta-v3-small';
-    nliTokenizer = await AutoTokenizer.from_pretrained(model_id);
-    nliModel = await AutoModelForSequenceClassification.from_pretrained(model_id);
+  if (nliTokenizer && nliModel) return { tokenizer: nliTokenizer, model: nliModel };
+  if (!nliPromise) {
+    const epoch = nliEpoch;
+    const loadPromise = loadNliForEpoch(epoch).catch((e) => {
+      if (nliPromise === loadPromise) nliPromise = null;
+      throw e;
+    });
+    nliPromise = loadPromise;
   }
-  return { tokenizer: nliTokenizer, model: nliModel };
+  return nliPromise;
 }
- 
-async function resetNliModel(): Promise<void> {
-  try { await nliModel?.dispose?.(); } catch { /* best-effort */ }
-  nliTokenizer = null;
-  nliModel = null;
+
+async function scoreNliBatch(
+  batch: Array<NliPair | null>,
+  nli: { tokenizer: any; model: any },
+  indices: NliLabelIndices,
+): Promise<NliResult[]> {
+  try {
+    const scoredBatch = batch.map(b => b ?? { premise: '.', claim: '.' });
+    const inputs = await nli.tokenizer(scoredBatch.map(b => b.premise), {
+      text_pair: scoredBatch.map(b => b.claim),
+      padding: true,
+      truncation: true,
+      max_length: 512,
+    });
+    const { logits } = await nli.model(inputs);
+    return decodeNliLogits(batch, logits.data as Float32Array, logits.dims[1], indices);
+  } catch (err) {
+    console.warn('NLI batch failed, resetting NLI model:', err);
+    await resetModelPair('nli');
+    return batch.map(() => ({ ...NLI_FALLBACK_RESULT }));
+  }
 }
- 
-const softmax = (logits: number[]) => {
-  const max = Math.max(...logits);
-  const exps = logits.map(x => Math.exp(x - max));
-  const sum = exps.reduce((a, b) => a + b, 0);
-  return exps.map(x => x / sum);
-};
- 
+
 async function classifyNli(pairs: NliPair[]): Promise<NliResult[]> {
+  if (pairs.length === 0) return [];
   const results: NliResult[] = [];
-
-  // The NLI model is English (MNLI). On non-Latin scripts its verdicts are
-  // near-random and the faithfulness check then drops VALID citations — so
-  // for those pairs we return a neutral "keep" instead of guessing.
-  const NON_LATIN_RE = /[぀-ヿ㐀-䶿一-鿿豈-﫿؀-ۿݐ-ݿЀ-ӿ가-힯]/;
-
-  const { tokenizer, model } = await getNliModel();
- 
-  // Resolve the label mapping from model config. Fallback order matches the
-  // canonical nli-deberta-v3 config: [contradiction, neutral, entailment].
-  // (The previous default [entailment, neutral, contradiction] silently
-  // INVERTED the check whenever id2label was absent.)
-  const id2label = model.config?.id2label || {};
-  let entailmentIdx = 2;
-  let neutralIdx = 1;
-  let contradictionIdx = 0;
- 
-  for (const [id, label] of Object.entries(id2label)) {
-    const l = String(label).toLowerCase();
-    const idx = parseInt(id, 10);
-    if (l.startsWith('entail') || l === 'entailment') entailmentIdx = idx;
-    else if (l.startsWith('contradict') || l === 'contradiction') contradictionIdx = idx;
-    else if (l.startsWith('neutral') || l === 'neutral') neutralIdx = idx;
-  }
- 
   const NLI_BATCH = 8;
   for (let i = 0; i < pairs.length; i += NLI_BATCH) {
     // Non-Latin pairs: keep (neutral) instead of letting an English-only model
     // hallucinate contradiction/entailment verdicts.
-    const batch = pairs.slice(i, i + NLI_BATCH).map(p =>
-      (NON_LATIN_RE.test(p.premise) || NON_LATIN_RE.test(p.claim))
-        ? null
-        : p);
+    const batch = pairs.slice(i, i + NLI_BATCH).map(p => (isNonLatinPair(p) ? null : p));
     if (batch.every(b => b === null)) {
-      for (let j = 0; j < batch.length; j++) results.push({ entailment: 1, neutral: 0, contradiction: 0 });
+      results.push(...batch.map(() => ({ ...NLI_KEEP_RESULT })));
       continue;
     }
-    try {
-      const scoredBatch = batch.map(b => b ?? { premise: '.', claim: '.' });
-      const premises = scoredBatch.map(b => b.premise);
-      const claims = scoredBatch.map(b => b.claim);
-
-      const inputs = await tokenizer(premises, {
-        text_pair: claims,
-        padding: true,
-        truncation: true,
-        max_length: 512,
-      });
-
-      const { logits } = await model(inputs);
-      const data = logits.data as Float32Array;
-      const numLabels = logits.dims[1]; // typically 3
-
-      for (let j = 0; j < scoredBatch.length; j++) {
-        if (batch[j] === null) {
-          results.push({ entailment: 1, neutral: 0, contradiction: 0 });
-          continue;
-        }
-        const start = j * numLabels;
-        const slice = Array.from(data.slice(start, start + numLabels));
-        const probs = softmax(slice);
-
-        results.push({
-          entailment: probs[entailmentIdx] ?? 0,
-          neutral: probs[neutralIdx] ?? 0,
-          contradiction: probs[contradictionIdx] ?? 0,
-        });
-      }
-    } catch (err) {
-      console.warn('NLI batch failed, resetting NLI model:', err);
-      await resetNliModel();
-      for (let j = 0; j < batch.length; j++) {
-        results.push({ entailment: 0.33, neutral: 0.34, contradiction: 0.33 });
-      }
-    }
+    // Resolve per batch (outside scoreNliBatch's try/catch) so a reset on a
+    // failed batch rebuilds a fresh model for the next batch while an initial
+    // model-load failure still propagates loudly.
+    const nli = await getNliModel();
+    const indices = resolveNliLabelIndices(nli.model.config?.id2label);
+    results.push(...(await scoreNliBatch(batch, nli, indices)));
   }
   return results;
 }
- 
+
 // ── Message pump ──
- 
-self.onmessage = async (e: MessageEvent<Req>) => {
-  const req = e.data;
- 
-  if (req.type === 'init') {
-    if (env.backends?.onnx?.wasm) env.backends.onnx.wasm.wasmPaths = req.wasmPaths;
-    env.allowLocalModels = false;
-    if (req.device === 'wasm' || req.device === 'webgpu') embedDevice = req.device;
-    // Warm the embedder + reranker in the background so the FIRST chat doesn't
-    // pay the full model download/init on the hot path (that was the "chat is
-    // slow on first use" regression). Errors are swallowed SILENTLY — offline /
-    // model-unavailable startups must not spam the console before the user acts;
-    // the real request will surface a contextual error if it still fails.
-    Promise.all([
-      getEmbedder().catch(() => {}),
-      getReranker().catch(() => {}),
-    ]).catch(() => {});
-    return;
-  }
- 
-  if (req.type === 'set_device') {
-    if ((req.device === 'wasm' || req.device === 'webgpu') && req.device !== embedDevice) {
-      embedDevice = req.device;
-      await resetEmbedder();               // rebuild on the new device next call
-      getEmbedder().catch(() => {});       // warm it
-    }
-    return;
-  }
- 
+
+function handleInit(req: Extract<Req, { type: 'init' }>): void {
+  if (env.backends?.onnx?.wasm) env.backends.onnx.wasm.wasmPaths = req.wasmPaths;
+  env.allowLocalModels = false;
+  if (req.device === 'wasm' || req.device === 'webgpu') embedDevice = req.device;
+  // Warm the embedder + reranker in the background so the FIRST chat doesn't
+  // pay the full model download/init on the hot path. Errors are swallowed
+  // silently so offline startups do not spam the console before the user acts.
+  Promise.all([
+    getEmbedder().catch(() => {}),
+    getReranker().catch(() => {}),
+  ]).catch(() => {});
+}
+
+async function handleSetDevice(device: Device): Promise<void> {
+  if ((device !== 'wasm' && device !== 'webgpu') || device === embedDevice) return;
+  embedDevice = device;
+  await resetEmbedder();               // rebuild on the new device next call
+  getEmbedder().catch(() => {});       // warm it
+}
+
+async function dispatchInferenceRequest(
+  req: Extract<Req, { id: number }>,
+): Promise<Record<string, unknown> | null> {
+  if (req.type === 'embed') return { embeddings: await generateEmbeddings(req.texts, req.kind) };
+  if (req.type === 'rerank') return { scores: await rerank(req.query, req.passages) };
+  if (req.type === 'nli') return { results: await classifyNli(req.pairs) };
+  return null;
+}
+
+// Serialize worker messages through one promise queue so device switches and
+// overlapping inference calls (e.g. after a caller-side timeout) never race on
+// ONNX sessions or dispose a model while another call is using it.
+let messageQueue: Promise<void> = Promise.resolve();
+
+async function processWorkerMessage(req: Req): Promise<void> {
+  if (req.type === 'init') { handleInit(req); return; }
+  if (req.type === 'set_device') { await handleSetDevice(req.device); return; }
   try {
-    if (req.type === 'embed') {
-      const embeddings = await generateEmbeddings(req.texts, req.kind);
-      (self as any).postMessage({ id: req.id, ok: true, embeddings });
-    } else if (req.type === 'rerank') {
-      const scores = await rerank(req.query, req.passages);
-      (self as any).postMessage({ id: req.id, ok: true, scores });
-    } else if (req.type === 'nli') {
-      const results = await classifyNli(req.pairs);
-      (self as any).postMessage({ id: req.id, ok: true, results });
-    }
+    const payload = await dispatchInferenceRequest(req);
+    if (payload) (self as any).postMessage({ id: req.id, ok: true, ...payload });
   } catch (err) {
-    (self as any).postMessage({ id: (req as any).id, ok: false, error: err instanceof Error ? err.message : String(err) });
+    (self as any).postMessage({
+      id: (req as any).id,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
+}
+
+self.onmessage = (e: MessageEvent<Req>) => {
+  const req = e.data;
+  messageQueue = messageQueue.then(() => processWorkerMessage(req)).catch(() => {});
 };

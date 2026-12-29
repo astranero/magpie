@@ -14,6 +14,8 @@ export interface ReportSection {
   heading: string;
   /** Everything between this heading and the next one. */
   body: string;
+  /** Present when a bodyless section had a single blank line after its heading. */
+  hasBody?: boolean;
 }
 
 export interface SplitReport {
@@ -30,45 +32,83 @@ export function countCitations(text: string): number {
   return (text || '').match(CITATION_RE)?.length ?? 0;
 }
 
+interface FenceState {
+  char: '`' | '~';
+  len: number;
+}
+
+function updateFenceState(line: string, fence: FenceState | null): FenceState | null {
+  if (!fence) {
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) return null;
+    const char = m[1][0] as '`' | '~';
+    // Inline backtick spans on one line (```code```) do not open a fenced block.
+    if (char === '`' && m[2].includes('`')) return null;
+    return { char, len: m[1].length };
+  }
+  const m = /^ {0,3}(`{3,}|~{3,})[ \t]*\r?$/.exec(line);
+  if (m && m[1][0] === fence.char && m[1].length >= fence.len) return null;
+  return fence;
+}
+
+function buildSection(heading: string, bodyLines: string[]): ReportSection {
+  const body = bodyLines.join('\n');
+  if (bodyLines.length > 0 && body === '') {
+    return { heading, body, hasBody: true };
+  }
+  return { heading, body };
+}
+
 /**
  * Split a report on its `##` headings. `###` and deeper stay inside their
  * parent section's body — only top-level sections are independently revisable.
+ * Headings inside fenced code blocks (``` or ~~~) are ignored.
  */
 export function splitReportSections(text: string): SplitReport {
   const lines = (text || '').split('\n');
   const preambleLines: string[] = [];
   const sections: ReportSection[] = [];
-  let current: ReportSection | null = null;
+  let currentHeading: string | null = null;
+  let currentBodyLines: string[] = [];
+  let fence: FenceState | null = null;
 
   for (const line of lines) {
-    // `## Heading` but not `### Heading`
-    if (/^##[^#]/.test(line)) {
-      if (current) sections.push(current);
-      current = { heading: line, body: '' };
-    } else if (current) {
-      current.body += (current.body ? '\n' : '') + line;
+    fence = updateFenceState(line, fence);
+    // `## Heading` outside fenced code blocks, but not `### Heading`
+    if (!fence && /^##[^#]/.test(line)) {
+      if (currentHeading !== null) sections.push(buildSection(currentHeading, currentBodyLines));
+      currentHeading = line;
+      currentBodyLines = [];
+    } else if (currentHeading !== null) {
+      currentBodyLines.push(line);
     } else {
       preambleLines.push(line);
     }
   }
-  if (current) sections.push(current);
-  return { preamble: preambleLines.join('\n'), sections };
+  if (currentHeading !== null) sections.push(buildSection(currentHeading, currentBodyLines));
+  const preamble = sections.length > 0 && preambleLines.length > 0
+    ? `${preambleLines.join('\n')}\n`
+    : preambleLines.join('\n');
+  return { preamble, sections };
 }
 
 /** Inverse of splitReportSections — round-trips byte-identically. */
 export function joinReportSections(preamble: string, sections: ReportSection[]): string {
-  const parts: string[] = [];
-  if (preamble) parts.push(preamble);
-  for (const s of sections) parts.push(s.body ? `${s.heading}\n${s.body}` : s.heading);
-  return parts.join('\n');
+  if (sections.length === 0) return preamble;
+  const joined = sections
+    .map(s => (s.body.length > 0 || s.hasBody ? `${s.heading}\n${s.body}` : s.heading))
+    .join('\n');
+  if (!preamble) return joined;
+  return preamble.endsWith('\n') ? `${preamble}${joined}` : `${preamble}\n${joined}`;
 }
 
 /** Normalize a heading for comparison: drop `#`, punctuation, case, spacing. */
 function normalizeHeading(s: string): string {
   return (s || '')
+    .normalize('NFC')
     .replace(/^#+\s*/, '')
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{N}\p{M}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }

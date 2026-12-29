@@ -124,6 +124,28 @@ describe('selectHistory — bounds', () => {
     const r = selectHistory(all, 'caching strategy');
     expect(r.turns.slice(-RECENT_MESSAGES)).toEqual(all.slice(-RECENT_MESSAGES));
   });
+
+  it('FILE-77-1: enforces budget by descending relevance score before restoring chronological order', () => {
+    const lowScoreEarlier = [
+      u('postgres migration notes ' + 'a'.repeat(120)),
+      a('early partial answer ' + 'b'.repeat(120)),
+    ];
+    const highScoreLater = [
+      u('postgres connection pool timeout tuning ' + 'c'.repeat(120)),
+      a('set postgres connection pool timeout to 30s ' + 'd'.repeat(120)),
+    ];
+    const recent = filler(RECENT_MESSAGES / 2);
+    const recentChars = recent.reduce((n, t) => n + t.content.length, 0);
+    // Budget fits recent turns + exactly ONE of the two matching exchanges (~280 chars each).
+    const all = [...lowScoreEarlier, ...highScoreLater, ...recent];
+    const r = selectHistory(all, 'postgres connection pool timeout', {
+      budget: recentChars + 340,
+    });
+    expect(r.recalled).toBe(1);
+    const joined = r.turns.map(t => t.content).join('\n');
+    expect(joined).toContain('set postgres connection pool timeout to 30s');
+    expect(joined).not.toContain('early partial answer');
+  });
 });
 
 describe('overlapScore', () => {
@@ -141,10 +163,24 @@ describe('overlapScore', () => {
 
 describe('buildLedger', () => {
   it('lists earlier topics newest-first, deduplicated', () => {
-    const led = buildLedger(['pool size', 'caching', 'pool size']);
-    expect(led).toContain('caching');
-    expect(led.indexOf('caching')).toBeLessThan(led.indexOf('pool size'));
-    expect(led.match(/pool size/g) || []).toHaveLength(1);
+    const ordered = buildLedger(['pool size', 'caching']);
+    expect(ordered).toContain('caching');
+    expect(ordered.indexOf('caching')).toBeLessThan(ordered.indexOf('pool size'));
+
+    const repeated = buildLedger(['pool size', 'caching', 'pool size']);
+    expect(repeated).toContain('caching');
+    expect(repeated.indexOf('pool size')).toBeLessThan(repeated.indexOf('caching'));
+    expect(repeated.match(/pool size/g) || []).toHaveLength(1);
+  });
+
+  it('FILE-77-3: retains repeated recent topics under tight budget instead of demoting them to oldest', () => {
+    const led = buildLedger(
+      ['alpha topic', 'beta topic', 'gamma topic', 'delta topic', 'alpha topic'],
+      32,
+    );
+    expect(led).toContain('alpha topic');
+    expect(led.indexOf('alpha topic')).toBeLessThan(led.indexOf('delta topic'));
+    expect(led).not.toContain('beta topic');
   });
 
   it('omits slash commands — an instruction is not a topic', () => {

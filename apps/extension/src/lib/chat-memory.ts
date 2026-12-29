@@ -92,26 +92,20 @@ export function overlapScore(query: string, text: string): number {
  */
 export function buildLedger(olderQuestions: string[], budget = LEDGER_CHAR_BUDGET): string {
   const seen = new Set<string>();
-  const items: string[] = [];
-  for (const q of olderQuestions) {
-    const one = q.replace(/\s+/g, ' ').trim();
-    if (!one) continue;
+  const out: string[] = [];
+  let used = 0;
+  // Newest first: recent topics are likelier to matter than the oldest.
+  for (let i = olderQuestions.length - 1; i >= 0; i--) {
+    const one = olderQuestions[i].replace(/\s+/g, ' ').trim();
     // Slash commands are instructions, not topics.
-    if (one.startsWith('/')) continue;
+    if (!one || one.startsWith('/')) continue;
     const short = one.length > 60 ? one.slice(0, 57).trimEnd() + '…' : one;
     const key = short.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    items.push(short);
-  }
-  if (items.length === 0) return '';
-  const out: string[] = [];
-  let used = 0;
-  // Newest first: recent topics are likelier to matter than the oldest.
-  for (const item of items.reverse()) {
-    if (used + item.length + 3 > budget) break;
-    out.push(item);
-    used += item.length + 3;
+    if (used + short.length + 3 > budget) break;
+    out.push(short);
+    used += short.length + 3;
   }
   return out.length ? `Earlier in this conversation the user asked about: ${out.join(' · ')}` : '';
 }
@@ -145,10 +139,11 @@ export function selectHistory(all: Turn[], query: string, opts: {
     .map(e => ({ e, score: overlapScore(query, e.text) }))
     .filter(x => x.score >= RELEVANCE_FLOOR)
     .sort((a, b) => b.score - a.score)
-    .slice(0, maxRecalled)
-    .sort((a, b) => a.e.start - b.e.start);   // back into chronological order
+    .slice(0, maxRecalled);
 
   // Budget: recent turns are never sacrificed for a recalled one.
+  // Enforce budget while sorted by relevance so higher-scoring exchanges win,
+  // then restore chronological order for the assembled transcript.
   let used = recent.reduce((n, t) => n + t.content.length, 0);
   const kept: Exchange[] = [];
   for (const { e } of candidates) {
@@ -156,6 +151,7 @@ export function selectHistory(all: Turn[], query: string, opts: {
     used += e.text.length;
     kept.push(e);
   }
+  kept.sort((a, b) => a.start - b.start);
 
   const turns: Turn[] = [];
   let cursor = 0;

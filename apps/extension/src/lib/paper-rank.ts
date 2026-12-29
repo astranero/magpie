@@ -78,12 +78,14 @@ export function paperQualityScore(p: RankablePaper, nowYear: number): number {
  * first, then frontier picks.
  */
 export function rankPapers<T extends RankablePaper>(papers: T[], limit: number, nowYear = new Date().getFullYear()): T[] {
-  if (papers.length <= limit) {
+  const cap = Math.floor(limit);
+  if (!(cap > 0) || papers.length === 0) return [];
+  if (papers.length <= cap) {
     return [...papers].sort((a, b) => paperQualityScore(b, nowYear) - paperQualityScore(a, nowYear));
   }
 
   const byScore = [...papers].sort((a, b) => paperQualityScore(b, nowYear) - paperQualityScore(a, nowYear));
-  const qualitySlots = Math.max(1, Math.round(limit * 0.7));
+  const qualitySlots = Math.min(cap, Math.max(1, Math.round(cap * 0.7)));
   const picked = byScore.slice(0, qualitySlots);
   const pickedSet = new Set(picked);
 
@@ -91,5 +93,5 @@ export function rankPapers<T extends RankablePaper>(papers: T[], limit: number, 
     .filter(p => !pickedSet.has(p))
     .sort((a, b) => (Number(b.year) || 0) - (Number(a.year) || 0));
 
-  return [...picked, ...frontier.slice(0, limit - picked.length)];
+  return [...picked, ...frontier.slice(0, Math.max(0, cap - picked.length))];
 }

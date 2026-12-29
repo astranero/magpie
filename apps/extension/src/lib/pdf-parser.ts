@@ -22,8 +22,63 @@ export function bufToBase64(buf: ArrayBuffer): string {
   return btoa(binary);
 }
 
-// Module-level promise so concurrent callers wait for a single creation attempt.
+// Module-level coordination state so concurrent callers share a single creation,
+// verification, or teardown/settle cycle without racing createDocument/closeDocument.
 let offscreenReady: Promise<void> | null = null;
+let offscreenSettled = false;
+let verifyingReady: Promise<void> | null = null;
+let recreating: Promise<void> | null = null;
+
+async function closeAndSettleOffscreen(settleMs: number): Promise<void> {
+  const off = chrome.offscreen as any;
+  try {
+    if (!off) return;
+    const hasDocFn = typeof off.hasDocument === 'function';
+    if (hasDocFn && !(await off.hasDocument())) return;
+    await off.closeDocument?.();
+    // closeDocument() RESOLVES BEFORE the renderer is actually torn down. Poll
+    // until hasDocument() flips false so we don't reuse a dying doc.
+    let stillThere = false;
+    if (hasDocFn) {
+      stillThere = true;
+      for (let i = 0; i < 30 && stillThere; i++) {
+        stillThere = !!(await off.hasDocument());
+        if (stillThere) await new Promise(r => setTimeout(r, 100));
+      }
+    }
+    // …but even after the doc reports closed, Chrome POOLS the renderer process
+    // and reuses it if we createDocument() immediately — so usedJSHeapSize
+    // carries the previous stage's ~2 GB across the "reclaim". A settle delay
+    // lets Chrome actually reap the renderer process when requested.
+    if (settleMs > 0) {
+      await new Promise(r => setTimeout(r, settleMs));
+    }
+    crumb('offscreen', 'recreate: closed', { stillThere });
+  } catch (e: any) {
+    crumb('offscreen', 'recreate: error', { err: String(e?.message || e) });
+  }
+}
+
+function teardownOffscreen(settleMs: number): Promise<void> {
+  if (recreating) return recreating;
+  // Block reuse first: any concurrent ensureOffscreen() waits on `recreating`
+  // instead of racing teardown or bypassing the renderer-reap delay.
+  const inflightVerify = verifyingReady;
+  const inflightCreate = offscreenReady;
+  offscreenReady = null;
+  offscreenSettled = false;
+  verifyingReady = null;
+
+  const task = (async () => {
+    if (inflightVerify) await inflightVerify.catch(() => {});
+    if (inflightCreate) await inflightCreate.catch(() => {});
+    await closeAndSettleOffscreen(settleMs);
+  })().finally(() => {
+    if (recreating === task) recreating = null;
+  });
+  recreating = task;
+  return task;
+}
 
 /**
  * Tear down the offscreen document to reclaim its renderer memory, then let the
@@ -33,34 +88,16 @@ let offscreenReady: Promise<void> | null = null;
  * research stages. Over one stage of continuous embedding + PDF/HTML parsing the
  * renderer heap climbs to ~2.7 GB; recreating it drops that back to a few MB.
  */
-export async function recreateOffscreen(): Promise<void> {
-  const off = chrome.offscreen as any;
-  // Block reuse first: any concurrent ensureOffscreen() must re-decide, not race us.
-  offscreenReady = null;
-  try {
-    const had = await off.hasDocument?.();
-    if (had) {
-      await off.closeDocument?.();
-      // closeDocument() RESOLVES BEFORE the renderer is actually torn down. Poll
-      // until hasDocument() flips false so we don't reuse a dying doc.
-      let stillThere = true;
-      for (let i = 0; i < 30 && stillThere; i++) {
-        stillThere = !!(await off.hasDocument?.());
-        if (stillThere) await new Promise(r => setTimeout(r, 100));
-      }
-      // …but even after the doc reports closed, Chrome POOLS the renderer process
-      // and reuses it if we createDocument() immediately — so usedJSHeapSize
-      // carries the previous stage's ~2 GB across the "reclaim" (measured: heap
-      // ratcheted 920→1359→1267→2658 MB across reclaimed stage boundaries, never
-      // resetting mid-SW-life). A settle delay lets Chrome actually reap the
-      // renderer process, so the next createDocument() spawns a FRESH low-heap one.
-      await new Promise(r => setTimeout(r, 1500));
-      crumb('offscreen', 'recreate: closed', { stillThere });
-    }
-  } catch (e: any) {
-    crumb('offscreen', 'recreate: error', { err: String(e?.message || e) });
-  }
-  offscreenReady = null;
+export function recreateOffscreen(): Promise<void> {
+  return teardownOffscreen(1500);
+}
+
+/**
+ * Close an idle offscreen document while clearing cached readiness state and
+ * gating any concurrent ensureOffscreen() behind the teardown cycle.
+ */
+export function closeOffscreenDocument(): Promise<void> {
+  return teardownOffscreen(0);
 }
 
 /**
@@ -81,28 +118,73 @@ export async function recycleOffscreenWorker(): Promise<void> {
   await sendToOffscreen({ action: 'OFFSCREEN_RECYCLE_WORKER' }, 30_000).catch(() => { /* best-effort */ });
 }
 
-/** Ensure the offscreen document exists (idempotent). */
-export async function ensureOffscreen(): Promise<void> {
-  // The offscreen can vanish out from under us — its own idle watchdog calls
-  // window.close() to free the renderer between runs. If our cached (resolved)
-  // promise points at a doc that's gone, drop it so we rebuild instead of routing
-  // messages into a closed document. hasDocument() is a cheap SW-local API call.
-  try {
-    if (offscreenReady && !(await (chrome.offscreen as any).hasDocument?.())) offscreenReady = null;
-  } catch { /* hasDocument unavailable — fall through to the create path */ }
-  if (!offscreenReady) {
-    offscreenReady = (async () => {
-      const has = await (chrome.offscreen as any).hasDocument?.();
-      if (!has) {
-        await chrome.offscreen.createDocument({
-          url: 'offscreen.html',
-          reasons: ['DOM_PARSER' as chrome.offscreen.Reason],
-          justification: 'Parse PDFs and HTML into text for the knowledge base'
-        });
+function verifyCachedOffscreen(cached: Promise<void>): Promise<void> {
+  if (verifyingReady) return verifyingReady;
+  const check = (async () => {
+    let alive = true;
+    try {
+      const hasDoc = (chrome.offscreen as any).hasDocument;
+      if (typeof hasDoc === 'function') {
+        alive = Boolean(await hasDoc.call(chrome.offscreen));
       }
-    })().catch(err => { offscreenReady = null; throw err; });
+    } catch { /* hasDocument unavailable — trust cached promise */ }
+    if (!alive && offscreenReady === cached) {
+      offscreenReady = null;
+      offscreenSettled = false;
+    }
+  })().finally(() => {
+    if (verifyingReady === check) verifyingReady = null;
+  });
+  verifyingReady = check;
+  return check;
+}
+
+function startCreateOffscreen(): Promise<void> {
+  const createPromise: Promise<void> = (async () => {
+    const has = await (chrome.offscreen as any).hasDocument?.();
+    if (!has) {
+      await chrome.offscreen.createDocument({
+        url: 'offscreen.html',
+        reasons: ['DOM_PARSER' as chrome.offscreen.Reason],
+        justification: 'Parse PDFs and HTML into text for the knowledge base'
+      });
+    }
+  })().then(
+    () => { if (offscreenReady === createPromise) offscreenSettled = true; },
+    err => {
+      if (offscreenReady === createPromise) {
+        offscreenReady = null;
+        offscreenSettled = false;
+      }
+      throw err;
+    }
+  );
+  offscreenReady = createPromise;
+  return createPromise;
+}
+
+/** Ensure the offscreen document exists (idempotent; no-op on Firefox/Safari background pages). */
+export async function ensureOffscreen(): Promise<void> {
+  if (typeof chrome === 'undefined' || !chrome.offscreen?.createDocument) {
+    return;
   }
-  return offscreenReady;
+  while (true) {
+    if (recreating) {
+      await recreating;
+      continue;
+    }
+    // The offscreen can vanish out from under us (its idle watchdog calls
+    // window.close()). Serialize the stale-doc check so concurrent callers never
+    // race to wipe an in-flight createDocument() promise.
+    if (offscreenReady && offscreenSettled) {
+      await verifyCachedOffscreen(offscreenReady);
+      if (recreating) continue;
+    }
+    const pending = offscreenReady ?? startCreateOffscreen();
+    await pending;
+    if (recreating || offscreenReady !== pending) continue;
+    return;
+  }
 }
 
 /**

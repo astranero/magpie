@@ -82,6 +82,67 @@ describe('div grids — the shape Readability loses', () => {
       </div>`);
     expect(salvageSpecs(doc)).toBe('');
   });
+
+  it('FILE-30-02: ignores non-leaf outer block wrappers and table sections while recovering inner grids cleanly', () => {
+    const doc = docFrom(`
+      <div class="page-cards">
+        <div class="card">
+          <div class="header"><h3>Engine</h3><span>Spec</span></div>
+          <div class="body">
+            <div class="row"><span>Displacement</span><span>649 cm³</span></div>
+            <div class="row"><span>Power</span><span>49 kW</span></div>
+            <div class="row"><span>Torque</span><span>62 Nm</span></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="header"><h3>Chassis</h3><span>Info</span></div>
+          <div class="body"><p>Steel frame</p><p>ABS brakes</p></div>
+        </div>
+        <div class="card">
+          <div class="header"><h3>History</h3><span>Log</span></div>
+          <div class="body"><p>One owner</p><p>Full service</p></div>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Col A</th><th>Col B</th></tr><tr><th>Sub A</th><th>Sub B</th></tr></thead>
+        <tbody><tr><td>R1</td><td>V1</td></tr><tr><td>R2</td><td>V2</td></tr></tbody>
+        <tfoot><tr><td>F1</td><td>FV1</td></tr><tr><td>F2</td><td>FV2</td></tr></tfoot>
+      </table>`);
+    const md = salvageSpecs(doc);
+    expect(md).toContain('| Displacement | 649 cm³ |');
+    expect(md).toContain('| Power | 49 kW |');
+    expect(md).toContain('| Torque | 62 Nm |');
+    // Must not concatenate multi-child subtrees or thead/tbody/tfoot rows into bogus pairs
+    expect(md).not.toContain('Engine Spec');
+    expect(md).not.toContain('Col A Col B');
+    expect(md).not.toContain('R1 V1');
+  });
+
+  it('FILE-30-02: does not double-extract when a spec grid sits inside a wrapper container', () => {
+    const doc = docFrom(`
+      <section class="outer">
+        <div class="specs">
+          <div class="row"><span>A</span><span>1</span></div>
+          <div class="row"><span>B</span><span>2</span></div>
+          <div class="row"><span>C</span><span>3</span></div>
+        </div>
+        <div class="specs-2">
+          <div class="row"><span>D</span><span>4</span></div>
+          <div class="row"><span>E</span><span>5</span></div>
+          <div class="row"><span>F</span><span>6</span></div>
+        </div>
+        <div class="specs-3">
+          <div class="row"><span>G</span><span>7</span></div>
+          <div class="row"><span>H</span><span>8</span></div>
+          <div class="row"><span>I</span><span>9</span></div>
+        </div>
+      </section>`);
+    const md = salvageSpecs(doc);
+    expect(md).toContain('| A | 1 |');
+    expect(md).toContain('| D | 4 |');
+    expect(md).toContain('| G | 7 |');
+    expect(md).not.toContain('A 1');
+  });
 });
 
 describe('real markup from the reported page (nettimoto listing)', () => {
@@ -148,6 +209,22 @@ describe('definition lists', () => {
     const md = salvageSpecs(doc);
     expect(md).toContain('| Vuosimalli | 2019 |');
     expect(md).toContain('| Väri | Musta |');
+  });
+
+  it('FILE-30-03: recovers HTML5 <div>-grouped <dl> pairs and skips prose/oversized <dd> values', () => {
+    const huge = 'X'.repeat(250);
+    const doc = docFrom(`
+      <dl>
+        <div><dt>Year</dt><dd>2022</dd></div>
+        <div><dt>Mileage</dt><dd>14 000 km</dd></div>
+        <div><dt>Prose</dt><dd>First sentence here. Second sentence here. Third sentence here.</dd></div>
+        <div><dt>Oversized</dt><dd>${huge}</dd></div>
+      </dl>`);
+    const md = salvageSpecs(doc);
+    expect(md).toContain('| Year | 2022 |');
+    expect(md).toContain('| Mileage | 14 000 km |');
+    expect(md).not.toContain('First sentence here');
+    expect(md).not.toContain(huge);
   });
 });
 
@@ -237,6 +314,29 @@ describe('free-text description — the prose Readability drops beside a spec gr
 
   it('ignores a short blurb — that is not the missing prose', () => {
     const md = salvageSpecs(docFrom('<div itemprop="description">Nice bike.</div>'), []);
+    expect(md).not.toContain('## Description');
+  });
+
+  it('FILE-30-04: excludes description selectors inside footer, nav, header, and form regions', () => {
+    const boilerplate = 'We use essential and analytics cookies to personalize ads and measure site traffic. '.repeat(8);
+    const doc = docFrom(`
+      <header id="header-description">${boilerplate}</header>
+      <nav class="site-description">${boilerplate}</nav>
+      <form id="cookie-description"><p>${boilerplate}</p></form>
+      <footer class="site-description">${boilerplate}</footer>
+      <div itemprop="description">${long}</div>`);
+    expect(fromDomDescription(doc)).toBe(long.trim());
+    // When only skipped regions match, returns empty string
+    const onlySkipped = docFrom(`<footer class="site-description">${boilerplate}</footer><form id="cookie-description">${boilerplate}</form>`);
+    expect(fromDomDescription(onlySkipped)).toBe('');
+  });
+
+  it('FILE-30-05: deduplicates description even when existingMarkdown has Turndown inline formatting', () => {
+    const plain = 'Erittäin siisti ja hyvin huollettu V-Strom (2019). ' + 'Ajettu vain kesäisin, aina sisällä säilytetty. '.repeat(6);
+    const formatted = 'Erittäin **siisti** ja [hyvin huollettu](https://example.com) _V-Strom_ \\(2019\\)\\. '
+      + 'Ajettu vain kesäisin, aina sisällä säilytetty. '.repeat(6);
+    const doc = docFrom(`<div itemprop="description">${plain}</div>`);
+    const md = salvageSpecs(doc, [], { existingMarkdown: formatted });
     expect(md).not.toContain('## Description');
   });
 });

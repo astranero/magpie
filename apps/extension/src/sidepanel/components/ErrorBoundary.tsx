@@ -11,6 +11,7 @@ interface ErrorBoundaryProps {
 
 interface ErrorBoundaryState {
   error: Error | null;
+  copied?: boolean;
 }
 
 /**
@@ -21,7 +22,7 @@ interface ErrorBoundaryState {
  * rest of the chat keeps rendering.
  */
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { error: null };
+  state: ErrorBoundaryState = { error: null, copied: false };
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return { error };
@@ -29,7 +30,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     const label = this.props.label || 'unknown';
-    console.error(`[ErrorBoundary:${label}]`, error, info.componentStack);
+    console.error('[ErrorBoundary:%s]', label, error, info.componentStack);
     // React SWALLOWS render errors — they never reach window.onerror, so
     // installCrashHandlers() never sees them and a "random" panel crash left no
     // evidence unless devtools happened to be open. Persist a breadcrumb so the
@@ -74,20 +75,33 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
         <div className="text-xs text-muted-foreground max-w-[300px] break-words">
           {error.message}
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap justify-center gap-2">
           <button
             type="button"
-            className="rounded-lg bg-primary text-primary-foreground text-xs font-semibold px-3 py-1.5"
-            onClick={() => this.setState({ error: null })}
+            className="rounded-lg bg-primary text-primary-foreground text-xs font-semibold px-3 py-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => this.setState({ error: null, copied: false })}
           >
             Try again
           </button>
           <button
             type="button"
-            className="rounded-lg border border-border text-xs font-medium px-3 py-1.5 text-muted-foreground"
+            className="rounded-lg border border-border text-xs font-medium px-3 py-1.5 text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={() => window.location.reload()}
           >
             Reload panel
+          </button>
+          <button
+            type="button"
+            className="rounded-lg border border-border text-xs font-medium px-3 py-1.5 text-muted-foreground hover:text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => {
+              const details = `${error.name}: ${error.message}\n${error.stack || ''}`;
+              navigator.clipboard?.writeText(details).then(() => {
+                this.setState({ copied: true });
+                setTimeout(() => this.setState({ copied: false }), 2000);
+              }).catch(() => {});
+            }}
+          >
+            {this.state.copied ? 'Copied details' : 'Copy error'}
           </button>
         </div>
         <div className="text-[11px] text-muted-foreground">

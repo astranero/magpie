@@ -31,6 +31,25 @@ describe('harvestReferences', () => {
     const text = Array.from({ length: 40 }, (_, i) => `arxiv.org/abs/2401.${10000 + i}`).join(' ');
     expect(harvestReferences([text], { max: 10 })).toHaveLength(10);
   });
+  it('does not treat IEEE DOIs, version strings, or decimals as arXiv IDs', () => {
+    const text = 'DOI 10.1109/CVPR52733.2024.00123, DOI 10.1109/CVPR.2401.00123, ver 1.2401.12345, v2401.12345.6, price $1250.4500 and $2401.1234';
+    const refs = harvestReferences([text]);
+    expect(refs.filter(r => r.kind === 'arxiv')).toHaveLength(0);
+    expect(refs.some(r => r.kind === 'doi' && r.url.includes('CVPR52733.2024.00123'))).toBe(true);
+  });
+  it('normalizes markdown arXiv /pdf/ and /html/ links once and respects seenUrls', () => {
+    const md = '[Full Paper](https://arxiv.org/pdf/2401.12345) and [HTML version](https://arxiv.org/html/2402.54321v1)';
+    const refs = harvestReferences([md]);
+    expect(refs).toEqual([
+      { url: 'https://arxiv.org/abs/2401.12345', kind: 'arxiv', anchorText: undefined },
+      { url: 'https://arxiv.org/abs/2402.54321', kind: 'arxiv', anchorText: undefined },
+    ]);
+
+    const seen = harvestReferences([md], {
+      seenUrls: new Set(['https://arxiv.org/abs/2401.12345', 'https://arxiv.org/abs/2402.54321']),
+    });
+    expect(seen).toHaveLength(0);
+  });
 });
 
 describe('partitionRefs', () => {

@@ -92,6 +92,12 @@ describe('trimTruncatedTail', () => {
   it('KEEPS a list item that legitimately lacks punctuation', () => {
     const text = 'Body.\n\n- one thing worth noting about the subject at hand';
     expect(trimTruncatedTail(text)).toBe(text);
+
+    const numberedDot = 'Summary:\n\n1. Evaluate cache hit rates across multiple geographic regions';
+    expect(trimTruncatedTail(numberedDot)).toBe(numberedDot);
+
+    const numberedParen = 'Summary:\n\n2) Measure tail latency under sustained concurrent load';
+    expect(trimTruncatedTail(numberedParen)).toBe(numberedParen);
   });
 
   it('KEEPS ordinary prose that ends properly', () => {
@@ -213,6 +219,16 @@ describe('stripStubCodeBlocks', () => {
     expect(stripStubCodeBlocks(t).trim()).toBe('');
   });
 
+  it('drops a stub block gesturing with trailing "etc."', () => {
+    const t = 'Steps:\n\n```ts\n// ... etc.\n```\n\nDone.';
+    const out = stripStubCodeBlocks(t);
+    expect(out).not.toContain('etc.');
+    expect(out).not.toContain('```');
+
+    const nonStub = '```sh\n# /etc.conf\n```';
+    expect(stripStubCodeBlocks(nonStub)).toContain('/etc.conf');
+  });
+
   it('KEEPS a block with even one real line of code', () => {
     const t = '```python\n# find cycles\nvisited = set()\n```';
     expect(stripStubCodeBlocks(t)).toContain('visited = set()');
@@ -247,6 +263,20 @@ describe('flagBrokenFormula', () => {
 
   it('replaces an empty inline-math span', () => {
     expect(flagBrokenFormula('The threshold $ $ is tuned.')).toContain('[formula omitted — see source]');
+  });
+
+  it('preserves valid $$...$$ display math, literal $$, and adjacent inline math', () => {
+    expect(flagBrokenFormula('Einstein showed $$E = mc^2$$ holds.')).toBe('Einstein showed $$E = mc^2$$ holds.');
+    const multi = 'Consider:\n$$\nx + y = z\n$$\nwhere all terms are real.';
+    expect(flagBrokenFormula(multi)).toBe(multi);
+    expect(flagBrokenFormula('In bash, $$ expands to the current PID.')).toBe('In bash, $$ expands to the current PID.');
+    expect(flagBrokenFormula('Let $x$ $y$ be integers with $x + y > 0$.')).toBe('Let $x$ $y$ be integers with $x + y > 0$.');
+  });
+
+  it('replaces empty display math and empty \\( \\) spans', () => {
+    expect(flagBrokenFormula('Broken display $$  $$ here.')).toBe('Broken display [formula omitted — see source] here.');
+    expect(flagBrokenFormula('Broken multiline $$\n  \n$$ here.')).toBe('Broken multiline [formula omitted — see source] here.');
+    expect(flagBrokenFormula('Broken parens \\(  \\) here.')).toBe('Broken parens [formula omitted — see source] here.');
   });
 
   it('leaves a complete formula untouched', () => {

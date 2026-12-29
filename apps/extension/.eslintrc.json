@@ -21,7 +21,7 @@
     "sourceType": "module"
   },
   "plugins": ["@typescript-eslint", "react", "react-hooks"],
-  "ignorePatterns": ["dist", "dev-scripts", "node_modules", "*.config.js", "*.config.ts"],
+  "ignorePatterns": ["dist", "dev-scripts", "node_modules", "*.config.js"],
   "rules": {
     "react/react-in-jsx-scope": "off",
     "react/prop-types": "off",

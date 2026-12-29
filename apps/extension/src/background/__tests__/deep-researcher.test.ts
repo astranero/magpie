@@ -3,17 +3,21 @@ import { describe, it, expect, vi } from 'vitest';
 // ── Mock all modules that deep-researcher imports so the test environment
 //    (Node, no Chrome APIs, no IndexedDB) stays clean.
 //    The four functions under test are all pure — they never call these imports.
-vi.mock('../lib/db', () => ({
+vi.mock('../../lib/db', () => ({
   saveDocument: vi.fn(),
   linkDocumentToProject: vi.fn(),
+  listDocuments: vi.fn().mockResolvedValue([]),
+  getDocument: vi.fn().mockResolvedValue(undefined),
+  getChunkByAnchor: vi.fn().mockResolvedValue(undefined),
+  findExistingDocumentByUrl: vi.fn().mockResolvedValue(undefined),
   saveChunksOnly: vi.fn(),
 }));
-vi.mock('../lib/vector-store', () => ({
+vi.mock('../../lib/vector-store', () => ({
   addChunksToVectorStore: vi.fn(),
   searchSessionChunks: vi.fn(),
   resetSessionIndex: vi.fn(),
 }));
-vi.mock('../lib/research-store', () => ({
+vi.mock('../../lib/research-store', () => ({
   getJob: vi.fn().mockResolvedValue(null),
   updateJob: vi.fn(),
   getPage: vi.fn().mockResolvedValue(null),

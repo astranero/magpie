@@ -47,19 +47,27 @@ export async function inlineRelativeImages(
     .map(m => m[1])
     .filter(src => !/^(https?:|data:)/i.test(src) && IMAGE_EXTENSIONS.test(src));
 
-  let result = content;
+  const resolved = new Map<string, string>();
   for (const src of new Set(refs)) {
-    const key = resolveRelativePath(mdDir, src);
-    const handle = filesByPath.get(key);
-    if (!handle) continue;
     try {
+      const key = resolveRelativePath(mdDir, src);
+      const handle = filesByPath.get(key);
+      if (!handle) continue;
       const file: File = await handle.getFile();
       if (file.size > MAX_INLINE_IMAGE_BYTES) continue;
-      const dataUrl = await fileToDataUrl(file);
-      result = result.split(`(${src})`).join(`(${dataUrl})`);
+      resolved.set(src, await fileToDataUrl(file));
     } catch {
-      // Skip unreadable images
+      // Skip malformed paths or unreadable images
     }
   }
-  return result;
+
+  if (resolved.size === 0) return content;
+
+  return content.replace(
+    /!\[([^\]]*)\]\(([^)\s]+)(\s+"[^"]*")?\)/g,
+    (full, alt: string, src: string, title = '') => {
+      const dataUrl = resolved.get(src);
+      return dataUrl !== undefined ? `![${alt}](${dataUrl}${title})` : full;
+    }
+  );
 }

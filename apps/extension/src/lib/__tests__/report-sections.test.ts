@@ -56,6 +56,64 @@ describe('splitReportSections', () => {
     expect(out).toContain('Claim one [d3ab01.s1.p2]');   // Findings intact
     expect(sections[2].body).toBe(before);                // Verdict intact
   });
+
+  it('FILE-26-5: round-trips blank lines after headings, leading blank lines, and bodyless sections byte-identically', () => {
+    const cases = [
+      '## Findings\n\nClaim one.\n\n## Trade-offs\n\nClaim two.',
+      '## Findings\n\n\nClaim one.',
+      '\n## Findings\n\nBody text.',
+      '\n\n## Findings\nBody text.',
+      '## Empty',
+      '## Empty\n',
+      '## Empty\n\n',
+      '## Empty\n## Next\nBody',
+      '## Empty\n\n## Next\nBody',
+      '## Empty\n\n\n## Next\nBody',
+      'Intro\n## First\n\nParagraph\n',
+      '',
+      '\n',
+    ];
+    for (const md of cases) {
+      const { preamble, sections } = splitReportSections(md);
+      expect(joinReportSections(preamble, sections)).toBe(md);
+    }
+  });
+
+  it('FILE-26-7: ignores ## lines inside backtick and tilde fenced code blocks', () => {
+    const md = [
+      'Overview paragraph.',
+      '',
+      '## Setup',
+      '',
+      '```bash',
+      '## shell comment should not split',
+      'echo hello',
+      '```',
+      '',
+      '~~~yaml',
+      '## yaml comment should not split',
+      'key: value',
+      '~~~',
+      '',
+      '````markdown',
+      '```',
+      '## nested fence comment should not split',
+      '```',
+      '````',
+      '',
+      '```inline```',
+      '## Real Next Section',
+      '',
+      'Final body.',
+    ].join('\n');
+
+    const { preamble, sections } = splitReportSections(md);
+    expect(sections.map(s => s.heading)).toEqual(['## Setup', '## Real Next Section']);
+    expect(sections[0].body).toContain('## shell comment should not split');
+    expect(sections[0].body).toContain('## yaml comment should not split');
+    expect(sections[0].body).toContain('## nested fence comment should not split');
+    expect(joinReportSections(preamble, sections)).toBe(md);
+  });
 });
 
 describe('countCitations', () => {
@@ -85,6 +143,15 @@ describe('sectionMatchesFlag', () => {
   it('refuses to match on a too-short/low-signal flag — must not sweep the report', () => {
     expect(sectionMatchesFlag('## Trade-offs', 'the')).toBe(false);
     expect(sectionMatchesFlag('## Trade-offs', '')).toBe(false);
+  });
+
+  it('FILE-26-6: preserves non-ASCII and accented Unicode letters when matching headings', () => {
+    expect(sectionMatchesFlag('## 結論', '結論')).toBe(true);
+    expect(sectionMatchesFlag('## 主な発見と分析', '主な発見')).toBe(true);
+    expect(sectionMatchesFlag('## 背景と関連研究', '実験結果')).toBe(false);
+    expect(sectionMatchesFlag('## النتائج والتوصيات', 'النتائج')).toBe(true);
+    expect(sectionMatchesFlag('## Johtopäätökset ja suositukset', 'johtopäätökset')).toBe(true);
+    expect(sectionMatchesFlag('## Résumé détaillé', 'Re\u0301sume\u0301 de\u0301taille\u0301')).toBe(true);
   });
 });
 

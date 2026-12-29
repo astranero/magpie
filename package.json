@@ -9,10 +9,9 @@
   "scripts": {
     "dev:extension": "npm run dev --workspace=apps/extension",
     "build:extension": "npm run build --workspace=apps/extension",
+    "build:firefox": "npm run build:firefox --workspace=apps/extension",
+    "build:safari": "npm run build:safari --workspace=apps/extension",
+    "build:all-browsers": "npm run build:all --workspace=apps/extension",
     "build": "npm run build --workspaces --if-present"
-  },
-  "dependencies": {
-    "@fontsource-variable/lora": "^5.3.0",
-    "@fontsource-variable/space-grotesk": "^5.3.0"
   }
 }

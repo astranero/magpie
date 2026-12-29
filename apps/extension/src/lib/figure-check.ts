@@ -48,6 +48,14 @@ export interface FigureCheckResult {
 const MIN_INTERESTING = 10;
 
 /**
+ * Matches a single number token without merging adjacent comma/period-separated
+ * numbers across whitespace or newlines. Supports space-grouped thousands
+ * (1-3 leading digits + groups of 3 digits not followed by another digit) as
+ * well as comma/dot grouped or decimal numbers.
+ */
+const NUMBER_RE = /\d{1,3}(?:[ \u00a0\u2009\u202f]\d{3}(?!\d))+(?:[.,]\d+)?%?|\d+(?:[.,]\d+)*%?/g;
+
+/**
  * Canonical form for comparison. Handles the ways the same quantity is written:
  *   "71 000" / "71,000" / "71.000" → 71000     (thin space, comma, dot grouping)
  *   "63,85"  / "63.85"             → 63.85     (European decimal comma)
@@ -55,11 +63,20 @@ const MIN_INTERESTING = 10;
  * exactly three digits and nothing else means grouping.
  */
 export function canonicalNumber(raw: string): string {
-  let s = raw.replace(/[%\s   ]/g, '');
-  // Grouping separators: a comma or dot followed by exactly 3 digits, repeated.
-  s = s.replace(/([.,])(?=\d{3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?$)/g, '');
-  // Any remaining comma is a decimal comma.
-  s = s.replace(',', '.');
+  let s = raw.replace(/[%\s\u00a0\u2009\u202f]/g, '');
+  if (s.includes('.') && s.includes(',')) {
+    const dec = s.lastIndexOf('.') > s.lastIndexOf(',') ? '.' : ',';
+    const grp = dec === '.' ? ',' : '.';
+    if (s.indexOf(dec) === s.lastIndexOf(dec) && s.lastIndexOf(grp) < s.indexOf(dec)) {
+      s = s.split(grp).join('');
+      if (dec === ',') s = s.replace(',', '.');
+    }
+  } else {
+    // Grouping separators: a comma or dot followed by repeated 3-digit groups to the end.
+    s = s.replace(/([.,])(?=\d{3}(?:\1\d{3})*$)/g, '');
+    // Any remaining single comma is a decimal comma.
+    s = s.replace(',', '.');
+  }
   // Trim trailing zeros in the decimal part so 63.850 == 63.85.
   if (s.includes('.')) s = s.replace(/0+$/, '').replace(/\.$/, '');
   return s;
@@ -69,9 +86,7 @@ export function canonicalNumber(raw: string): string {
 export function extractFigures(text: string): Figure[] {
   const out: Figure[] = [];
   const seen = new Set<string>();
-  // A number possibly with grouping/decimal separators and an optional % sign.
-  const re = /\d[\d\s   .,]*\d%?|\d+%?/g;
-  for (const m of text.match(re) || []) {
+  for (const m of text.match(NUMBER_RE) || []) {
     const raw = m.trim().replace(/[.,]$/, '');
     const canonical = canonicalNumber(raw);
     const value = Number(canonical);
@@ -107,7 +122,7 @@ export function chunkContainsFigure(haystack: string, fig: Figure): boolean {
   if (!haystack) return false;
   if (haystack.includes(fig.raw)) return true;
   const wanted = new Set(canonicalVariants(fig.raw));
-  for (const cand of haystack.match(/\d[\d\s\u00a0.,]*\d|\d+/g) || []) {
+  for (const cand of haystack.match(NUMBER_RE) || []) {
     if (canonicalVariants(cand).some(v => wanted.has(v))) return true;
   }
   return false;

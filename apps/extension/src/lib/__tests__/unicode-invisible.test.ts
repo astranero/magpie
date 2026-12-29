@@ -5,11 +5,11 @@ import { cleanContent } from '../content-cleaner';
 // U+2061..U+2064 are the Unicode "invisible operators". They arrive via MathML
 // pages, PDF text extraction and model output, and KaTeX has no font metrics for
 // any of them — each one that reaches the renderer logs
-//   No character metrics for '⁡' in style 'Main-Regular' and mode 'text'
-const FN_APPLY = '⁡';   // FUNCTION APPLICATION — the one seen in the wild
-const INV_TIMES = '⁢';
-const INV_SEP = '⁣';
-const INV_PLUS = '⁤';
+//   No character metrics for '\u2061' in style 'Main-Regular' and mode 'text'
+const FN_APPLY = '\u2061';   // FUNCTION APPLICATION — the one seen in the wild
+const INV_TIMES = '\u2062';
+const INV_SEP = '\u2063';
+const INV_PLUS = '\u2064';
 
 describe('stripInvisibleMathOps', () => {
   it('removes every invisible operator in the family', () => {
@@ -30,9 +30,9 @@ describe('stripInvisibleMathOps', () => {
 
   it('does NOT touch emoji ZWJ sequences or ZWNJ', () => {
     // U+200D joins the family emoji; U+200C is load-bearing in Persian/Indic.
-    const family = '\u{1F468}‍\u{1F469}‍\u{1F467}';
+    const family = '\u{1F468}\u200d\u{1F469}\u200d\u{1F467}';
     expect(stripInvisibleMathOps(family)).toBe(family);
-    expect(stripInvisibleMathOps('‌')).toBe('‌');
+    expect(stripInvisibleMathOps('\u200c')).toBe('\u200c');
   });
 
   it('handles empty input', () => {
@@ -46,14 +46,14 @@ describe('stripInvisibleChars (ingest path)', () => {
   });
 
   it('also removes BOM, zero-width space, direction marks and soft hyphen', () => {
-    expect(stripInvisibleChars('﻿head')).toBe('head');
-    expect(stripInvisibleChars('a​b‎c­d')).toBe('abcd');
+    expect(stripInvisibleChars('\ufeffhead')).toBe('head');
+    expect(stripInvisibleChars('a\u200bb\u200ec\u00add')).toBe('abcd');
   });
 });
 
 describe('cleanContent keeps stripping what it always did', () => {
   it('drops the invisible set from scraped markdown', () => {
-    expect(cleanContent('﻿Title​ text')).toContain('Title text');
+    expect(cleanContent('\ufeffTitle\u200b text')).toContain('Title text');
   });
 
   it('now also drops invisible math operators from scraped markdown', () => {

@@ -17,9 +17,9 @@ export const DEFAULT_ENTERPRISE_GITHUB_URL = '';
 /**
  * Generate a high-entropy shared secret for the local companion server. The
  * extension stores it and sends it as `Authorization: Bearer …`; the user
- * launches the companion with the SAME token (`MAGPIE_COMPANION_TOKEN`), so a
- * random web page — which can POST to localhost but cannot read the token —
- * can no longer drive the shell-exec endpoint.
+ * launches the companion with the SAME token (`VESPER_COMPANION_TOKEN`, or
+ * legacy `MAGPIE_COMPANION_TOKEN`), so a random web page — which can POST to
+ * localhost but cannot read the token — can no longer drive the companion.
  */
 export function generateCompanionToken(): string {
   const bytes = new Uint8Array(32);
@@ -28,7 +28,7 @@ export function generateCompanionToken(): string {
 }
 
 /** Default Google Drive folder name for optional sync. */
-export const DEFAULT_DRIVE_FOLDER = 'Magpie';
+export const DEFAULT_DRIVE_FOLDER = 'Vesper';
 
 /** Default CLI template sentinel: auto-detect an installed CLI. */
 export const CLI_TEMPLATE_AUTO = 'auto';

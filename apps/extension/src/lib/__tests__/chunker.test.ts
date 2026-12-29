@@ -180,4 +180,91 @@ describe('chunkDocument — anchors and section structure', () => {
 
     chunks.forEach((c, i) => expect(c.chunkIndex).toBe(i));
   });
+
+  it('preserves trailing text lacking terminal punctuation and leading punctuation in oversized paragraphs', () => {
+    const body = 'This is a normal sentence with punctuation. '.repeat(45); // > 1610 chars
+    const tail = 'concluding clause with no terminal punctuation and URL https://example.com/docs/v2/guide';
+    const content = `# Long\n\n...Leading ellipsis intro. ${body}${tail}`;
+    const chunks = chunkDocument({ docShortId: 'dt', content });
+
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks[0].text.startsWith('...Leading ellipsis intro.')).toBe(true);
+    const lastChunk = chunks[chunks.length - 1];
+    expect(lastChunk.text).toContain(tail);
+  });
+
+  it('preserves closing quotes and parentheses after final sentence punctuation in oversized paragraphs', () => {
+    const body = 'Repeated sentence for splitting threshold. '.repeat(45);
+    const ending = 'He concluded with "exact final words." (see appendix)';
+    const content = `# Quotes\n\n${body}${ending}`;
+    const chunks = chunkDocument({ docShortId: 'dq', content });
+
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks[chunks.length - 1].text).toContain('(see appendix)');
+    expect(chunks[chunks.length - 1].text).toContain('"exact final words."');
+  });
+
+  it('ignores # comments inside backtick, tilde, and nested fenced code blocks (FILE-41-FILE-41-3)', () => {
+    const content = [
+      '# Outer Title',
+      '',
+      '## Setup Guide',
+      '',
+      'Introductory paragraph with enough characters to remain its own chunk under Setup Guide.',
+      '',
+      '```python',
+      '# Not a heading inside backtick fence',
+      'x = 42',
+      '## Still not a heading',
+      'print(x)',
+      '```',
+      '',
+      '~~~yaml',
+      '# Not a heading inside tilde fence',
+      'enabled: true',
+      '~~~',
+      '',
+      '````markdown',
+      '```',
+      '# Not a heading inside nested 4-backtick fence',
+      '```',
+      '````',
+      '',
+      'Inline ```code``` text that is long enough to remain in Setup Guide and not open a fence.',
+      '',
+      '## Real Next Heading',
+      '',
+      'Paragraph under Real Next Heading with enough text to stay separate from earlier sections.',
+    ].join('\n');
+
+    const chunks = chunkDocument({ docShortId: 'df', content });
+    expect(chunks.some(c => c.heading.includes('Not a heading') || c.heading.includes('Still not'))).toBe(false);
+
+    const codeChunks = chunks.filter(c => c.text.includes('Not a heading'));
+    expect(codeChunks.length).toBeGreaterThanOrEqual(3);
+    for (const c of codeChunks) {
+      expect(c.heading).toBe('Setup Guide');
+      expect(c.sectionPath).toBe('Outer Title > Setup Guide');
+    }
+
+    const nextChunk = chunks.find(c => c.text.includes('Paragraph under Real Next Heading'));
+    expect(nextChunk?.heading).toBe('Real Next Heading');
+    expect(nextChunk?.sectionPath).toBe('Outer Title > Real Next Heading');
+  });
+
+  it('preserves original non-space separators and exact charStart/charEnd offsets on tail merge (FILE-41-FILE-41-2)', () => {
+    // 32 * 51 = 1632 chars > MAX_CHUNK_CHARS * 1.15 (1610), followed by a newline and a short tail (< 100 chars)
+    // so the 3rd sub-chunk merges back into the 2nd across a `\n` separator.
+    const body = 'Alpha sentence with fixed length for split testing.\n'.repeat(32);
+    const tail = 'Short trailing line after newline.';
+    const content = `# Offsets\n\n${body}${tail}`;
+    const chunks = chunkDocument({ docShortId: 'do', content });
+
+    expect(chunks.length).toBe(2);
+    const last = chunks[chunks.length - 1];
+    expect(last.text).toContain('\n' + tail);
+    expect(content.slice(last.charStart, last.charEnd)).toContain('\n' + tail);
+    expect(content.slice(last.charStart, last.charEnd).endsWith(tail)).toBe(true);
+    expect(last.charEnd).toBe(content.length);
+  });
 });

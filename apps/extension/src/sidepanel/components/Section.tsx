@@ -35,21 +35,21 @@ export const Section: React.FC<{
   };
 
   return (
-    <section className="border-b border-border/70 last:border-b-0">
+    <section className="border-b border-border/60 last:border-b-0">
       <button
         type="button"
         onClick={toggle}
         // Sticky: on a long settings list the section you're inside stays named
         // at the top of the viewport instead of scrolling away.
-        className="sticky top-0 z-10 w-full flex items-start gap-2 px-4 py-3 text-left bg-background hover:bg-accent/50 transition-colors"
+        className="sticky top-0 z-10 w-full flex items-start gap-2 px-4 py-3 text-left bg-background/95 backdrop-blur-sm hover:bg-accent/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         aria-expanded={open}
       >
         <ChevronDown
-          size={14}
-          className={`shrink-0 mt-0.5 text-muted-foreground transition-transform ${open ? '' : '-rotate-90'}`}
+          size={13}
+          className={`shrink-0 mt-0.5 text-muted-foreground/80 transition-transform ${open ? '' : '-rotate-90'}`}
         />
         <span className="min-w-0">
-          <span className="block font-semibold text-sm leading-tight">{title}</span>
+          <span className="block font-medium text-[13px] tracking-[-0.01em] leading-tight text-foreground">{title}</span>
           {subtitle && <span className="block text-[11px] text-muted-foreground mt-0.5 leading-snug">{subtitle}</span>}
         </span>
       </button>

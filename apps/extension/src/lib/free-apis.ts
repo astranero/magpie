@@ -29,6 +29,28 @@ export interface TieredSearchHit extends SearchHit {
           'hackernews' | 'reddit' | 'osm' | 'trustpilot' | 'youtube' | 'free-other';
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  }
+}
+
+const HTML_ENTITIES: Record<string, string> = {
+  '&quot;': '"', '&apos;': "'", '&amp;': '&', '&lt;': '<', '&gt;': '>',
+  '&nbsp;': ' ', '&ldquo;': '"', '&rdquo;': '"', '&lsquo;': "'", '&rsquo;': "'",
+  '&mdash;': '—', '&ndash;': '–', '&hellip;': '…',
+};
+
+function decodeHtmlEntities(text: string): string {
+  return (text || '').replace(/&(?:#x([0-9a-f]+)|#(\d+)|[a-z]+);/gi, (m, hex, dec) => {
+    if (hex || dec) {
+      const cp = parseInt(hex || dec, hex ? 16 : 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    }
+    return HTML_ENTITIES[m.toLowerCase()] ?? m;
+  });
+}
+
 // ─────────────────────────────────────────────
 // Wikipedia — general knowledge, facts, definitions
 // ─────────────────────────────────────────────
@@ -168,7 +190,7 @@ export async function osmSearch(query: string, signal?: AbortSignal): Promise<Se
   const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=json&limit=3&addressdetails=1`;
   const res = await fetch(url, {
     signal,
-    headers: { 'User-Agent': 'MagpieResearchAssistant/2.0' },
+    headers: { 'User-Agent': 'VesperResearchAssistant/2.0' },
   });
   if (!res.ok) return [];
   const data = await res.json();
@@ -185,34 +207,35 @@ export async function osmSearch(query: string, signal?: AbortSignal): Promise<Se
 // Stack Exchange — technical Q&A (programming, serverfault, superuser)
 // ─────────────────────────────────────────────
 
-const STACK_EXCHANGE_SITES = [
-  'stackoverflow',
-  'serverfault',
-  'superuser',
-  'softwareengineering',
-  'codereview',
-];
+const STACK_EXCHANGE_SITES = ['stackoverflow', 'serverfault', 'superuser', 'softwareengineering', 'codereview'];
+
+async function searchStackExchangeSite(site: string, query: string, signal?: AbortSignal): Promise<SearchHit[]> {
+  const url = `https://api.stackexchange.com/2.3/search/excerpts?order=desc&sort=relevance&site=${site}&q=${encodeURIComponent(query)}&pagesize=2&filter=!nNPvSNVZJS`;
+  const res = await fetch(url, { signal });
+  if (!res.ok) return [];
+  const data = await res.json();
+  return (data.items || []).slice(0, 2).map((item: any) => ({
+    url: item.question_id
+      ? `https://${site}.com/questions/${item.question_id}/${item.title?.toLowerCase().replace(/\s+/g, '-') || ''}`
+      : '',
+    title: item.title || '',
+    snippet: item.excerpt?.replace(/<[^>]+>/g, '').slice(0, 300) || '',
+  })).filter((h: SearchHit) => h.url);
+}
 
 export async function stackExchangeSearch(query: string, signal?: AbortSignal): Promise<SearchHit[]> {
+  throwIfAborted(signal);
   const results: SearchHit[] = [];
   for (const site of STACK_EXCHANGE_SITES) {
+    throwIfAborted(signal);
     try {
-      const url = `https://api.stackexchange.com/2.3/search/excerpts?order=desc&sort=relevance&site=${site}&q=${encodeURIComponent(query)}&pagesize=2&filter=!nNPvSNVZJS`;
-      const res = await fetch(url, { signal });
-      if (!res.ok) continue;
-      const data = await res.json();
-      for (const item of (data.items || []).slice(0, 2)) {
-        results.push({
-          url: item.question_id
-            ? `https://${site}.com/questions/${item.question_id}/${item.title?.toLowerCase().replace(/\s+/g, '-') || ''}`
-            : '',
-          title: item.title || '',
-          snippet: item.excerpt?.replace(/<[^>]+>/g, '').slice(0, 300) || '',
-        });
-      }
-    } catch { /* site failure — skip */ }
+      results.push(...await searchStackExchangeSite(site, query, signal));
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      /* site failure — skip */
+    }
   }
-  return results.filter(h => h.url);
+  return results;
 }
 
 // ─────────────────────────────────────────────
@@ -255,12 +278,12 @@ export async function triviaSearch(query: string, signal?: AbortSignal): Promise
   if (!res.ok) return [];
   const data = await res.json();
   return (data.results || []).map((q: any) => {
-    const correct = q.correct_answer || '';
-    const wrong = (q.incorrect_answers || []).join(', ');
+    const correct = decodeHtmlEntities(q.correct_answer || '');
+    const wrong = (q.incorrect_answers || []).map((a: string) => decodeHtmlEntities(a || '')).join(', ');
     return {
-      url: '',
-      title: q.question?.replace(/&[^;]+;/g, '') || '',
-      snippet: `Answer: ${correct} | Options: ${correct}, ${wrong}`.replace(/&[^;]+;/g, ''),
+      url: 'https://opentdb.com/',
+      title: decodeHtmlEntities(q.question || ''),
+      snippet: `Answer: ${correct} | Options: ${correct}, ${wrong}`,
     };
   });
 }
@@ -298,7 +321,7 @@ export async function redditSearch(query: string, signal?: AbortSignal, clientId
     signal,
     headers: {
       'Authorization': `Bearer ${token}`,
-      'User-Agent': 'MagpieResearchAssistant/2.0 (by /u/magpie)',
+      'User-Agent': 'VesperResearchAssistant/2.0 (by /u/vesper)',
     },
   });
   if (!res.ok) return [];
@@ -327,30 +350,31 @@ export async function redditSearch(query: string, signal?: AbortSignal, clientId
 // Users configure a free API key from developers.trustpilot.com in Settings.
 // The key is stored alongside other search API keys (Tavily/Brave/Serper).
 
+function toTrustpilotHit(buName: string, website: string, r: any): TieredSearchHit {
+  const body = r.text?.slice(0, 300) || '';
+  return {
+    url: `https://www.trustpilot.com/review/${website}`,
+    title: `${buName} — ${r.stars || '?'}/5 review`,
+    snippet: r.title ? `${r.title}: ${body}` : body,
+    tier: 'low',
+    source: 'trustpilot',
+  };
+}
+
 export async function trustpilotSearch(query: string, signal?: AbortSignal, key?: string): Promise<TieredSearchHit[]> {
   if (!key) return [];
-  // Find business unit by domain-like query
-  const buRes = await fetch(
-    `https://api.trustpilot.com/v1/business-units/find?name=${encodeURIComponent(query)}`,
-    { signal, headers: { apikey: key } }
-  );
+  const headers = { apikey: key };
+  const buRes = await fetch(`https://api.trustpilot.com/v1/business-units/find?name=${encodeURIComponent(query)}`, { signal, headers });
   if (!buRes.ok) return [];
   const bu = await buRes.json();
   const buId = bu.id || bu.businessUnitId;
-  if (!buId) return [];
+  const website = typeof bu.websiteUrl === 'string' ? bu.websiteUrl.trim() : '';
+  if (!buId || !website) return [];
 
-  // Get latest reviews
-  const revRes = await fetch(
-    `https://api.trustpilot.com/v1/business-units/${buId}/reviews?pageSize=5&sortBy=createdat.desc`,
-    { signal, headers: { apikey: key } }
-  );
+  const revRes = await fetch(`https://api.trustpilot.com/v1/business-units/${buId}/reviews?pageSize=5&sortBy=createdat.desc`, { signal, headers });
   if (!revRes.ok) return [];
   const revData = await revRes.json();
-  return (revData.reviews || []).map((r: any) => ({
-    url: `https://www.trustpilot.com/review/${bu.websiteUrl || ''}`,
-    title: `${bu.name || ''} — ${r.stars || '?'}/5 review`,
-    snippet: r.title ? `${r.title}: ${r.text?.slice(0, 300) || ''}` : (r.text?.slice(0, 300) || ''),
-  }));
+  return (revData.reviews || []).map((r: any) => toTrustpilotHit(bu.name || '', website, r));
 }
 
 // ─────────────────────────────────────────────
@@ -403,7 +427,7 @@ export async function githubSearch(query: string, signal?: AbortSignal): Promise
   const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&sort=stars&per_page=5`;
   const res = await fetch(url, {
     signal,
-    headers: { 'Accept': 'application/vnd.github.v3+json', 'User-Agent': 'MagpieResearchAssistant/2.0' },
+    headers: { 'Accept': 'application/vnd.github.v3+json', 'User-Agent': 'VesperResearchAssistant/2.0' },
   });
   if (!res.ok) return [];
   const data = await res.json();
@@ -418,19 +442,24 @@ export async function githubSearch(query: string, signal?: AbortSignal): Promise
 // ClinicalTrials.gov — clinical trial registry (free, no key)
 // ─────────────────────────────────────────────
 export async function clinicalTrialsSearch(query: string, signal?: AbortSignal): Promise<SearchHit[]> {
-  const url = `https://clinicaltrials.gov/api/v2/studies?query.term=${encodeURIComponent(query)}&pageSize=5&format=json&sort=@lastupdat`;
+  const url = `https://clinicaltrials.gov/api/v2/studies?query.term=${encodeURIComponent(query)}&pageSize=5&format=json&sort=LastUpdatePostDate:desc`;
   const res = await fetch(url, { signal });
   if (!res.ok) return [];
   const data = await res.json();
-  return (data.studies || []).map((s: any) => {
-    const m = s.protocolSection?.identificationModule || {};
-    const status = s.protocolSection?.statusModule?.overallStatus || '';
-    return {
-      url: `https://clinicaltrials.gov/study/${m.nctId || ''}`,
-      title: m.briefTitle || m.officialTitle || '',
-      snippet: `NCT${m.nctId || ''} · ${status}`,
-    };
-  }).filter((h: SearchHit) => h.url && h.title);
+  return (data.studies || [])
+    .map((s: any): SearchHit | null => {
+      const m = s.protocolSection?.identificationModule || {};
+      const nctId = typeof m.nctId === 'string' ? m.nctId.trim() : '';
+      const status = s.protocolSection?.statusModule?.overallStatus || '';
+      const title = m.briefTitle || m.officialTitle || '';
+      if (!nctId || !title) return null;
+      return {
+        url: `https://clinicaltrials.gov/study/${nctId}`,
+        title,
+        snippet: [nctId, status].filter(Boolean).join(' · '),
+      };
+    })
+    .filter((h: SearchHit | null): h is SearchHit => h !== null);
 }
 
 // ─────────────────────────────────────────────
@@ -440,7 +469,7 @@ export async function biorxivSearch(query: string, signal?: AbortSignal): Promis
   const today = new Date();
   const endDate = today.toISOString().split('T')[0];
   const startDate = new Date(today.getTime() - 30 * 86400000).toISOString().split('T')[0];
-  const url = `https://api.biorxiv.org/details/biorxiv/${startDate}/${endDate}/0/20`;
+  const url = `https://api.biorxiv.org/details/biorxiv/${startDate}/${endDate}/0/json`;
   const res = await fetch(url, { signal });
   if (!res.ok) return [];
   const data = await res.json();
@@ -456,7 +485,7 @@ export async function biorxivSearch(query: string, signal?: AbortSignal): Promis
     .map((p: any) => ({
       url: `https://www.biorxiv.org/content/${p.doi || ''}`,
       title: p.title || '',
-      snippet: [p.category, p.author, p.date].filter(Boolean).join(' · '),
+      snippet: [p.category, p.authors, p.date].filter(Boolean).join(' · '),
     }))
     .filter((h: SearchHit) => h.title);
 }
@@ -485,24 +514,24 @@ export async function uniprotSearch(query: string, signal?: AbortSignal): Promis
 // Returns the FIRST provider that returns results.
 // ─────────────────────────────────────────────
 
-export async function searchFreeAPIs(query: string, signal?: AbortSignal, minTier?: QualityTier): Promise<SearchHit[]> {
-  const minLevel = minTier || 'low';
-  const levelOrder: QualityTier[] = ['high', 'medium', 'low'];
-  const minIdx = levelOrder.indexOf(minLevel);
-
-  // Read keyed API keys from storage (same store as Tavily/Brave/Serper).
-  let trustpilotKey: string | undefined;
-  let youtubeKey: string | undefined;
-  let redditId: string | undefined;
-  let redditSecret: string | undefined;
+async function readFreeApiKeys(): Promise<{ trustpilot?: string; youtube?: string; redditId?: string; redditSecret?: string }> {
   try {
     const s = await chrome.storage.local.get(['searchApiKeys']);
-    const keys = (s.searchApiKeys || {}) as any;
-    trustpilotKey = keys.trustpilot || undefined;
-    youtubeKey = keys.youtube || undefined;
-    redditId = keys.redditId || undefined;
-    redditSecret = keys.redditSecret || undefined;
-  } catch { /* use defaults */ }
+    const k = (s.searchApiKeys || {}) as any;
+    return { trustpilot: k.trustpilot || undefined, youtube: k.youtube || undefined, redditId: k.redditId || undefined, redditSecret: k.redditSecret || undefined };
+  } catch {
+    return {};
+  }
+}
+
+export async function searchFreeAPIs(query: string, signal?: AbortSignal, minTier?: QualityTier): Promise<SearchHit[]> {
+  throwIfAborted(signal);
+  const minLevel = minTier || 'low';
+  const levelOrder: QualityTier[] = ['low', 'medium', 'high'];
+  const minIdx = levelOrder.indexOf(minLevel);
+
+  const keys = await readFreeApiKeys();
+  throwIfAborted(signal);
 
   interface FreeAPIEntry {
     name: string;
@@ -511,32 +540,35 @@ export async function searchFreeAPIs(query: string, signal?: AbortSignal, minTie
   }
 
   const allAPIs: FreeAPIEntry[] = [
-    { name: 'Wikipedia',    tier: 'high' as const,   run: () => wikipediaSearch(query, signal) },
-    { name: 'Wikidata',     tier: 'high' as const,   run: () => wikidataSearch(query, signal) },
-    { name: 'PubMed',       tier: 'high' as const,   run: () => pubmedSearch(query, signal) },
-    { name: 'ClinicalTrials',tier: 'high' as const,  run: () => clinicalTrialsSearch(query, signal) },
-    { name: 'bioRxiv',      tier: 'high' as const,   run: () => biorxivSearch(query, signal) },
-    { name: 'UniProt',      tier: 'high' as const,   run: () => uniprotSearch(query, signal) },
-    { name: 'StackExchange',tier: 'high' as const,   run: () => stackExchangeSearch(query, signal) },
-    { name: 'GitHub',       tier: 'medium' as const, run: () => githubSearch(query, signal) },
-    { name: 'Reddit',       tier: 'medium' as const, run: () => redditSearch(query, signal, redditId, redditSecret) },
-    { name: 'OpenLibrary',  tier: 'medium' as const, run: () => openLibrarySearch(query, signal) },
-    { name: 'HackerNews',   tier: 'medium' as const, run: () => hackerNewsSearch(query, signal) },
-    { name: 'OpenStreetMap',tier: 'medium' as const, run: () => osmSearch(query, signal) },
-    { name: 'Trustpilot',   tier: 'low' as const,    run: () => trustpilotSearch(query, signal, trustpilotKey) },
-    { name: 'YouTube',      tier: 'low' as const,    run: () => youtubeSearch(query, signal, youtubeKey) },
+    { name: 'Wikipedia',      tier: 'high',   run: () => wikipediaSearch(query, signal) },
+    { name: 'Wikidata',       tier: 'high',   run: () => wikidataSearch(query, signal) },
+    { name: 'PubMed',         tier: 'high',   run: () => pubmedSearch(query, signal) },
+    { name: 'ClinicalTrials', tier: 'high',   run: () => clinicalTrialsSearch(query, signal) },
+    { name: 'bioRxiv',        tier: 'high',   run: () => biorxivSearch(query, signal) },
+    { name: 'UniProt',        tier: 'high',   run: () => uniprotSearch(query, signal) },
+    { name: 'StackExchange',  tier: 'high',   run: () => stackExchangeSearch(query, signal) },
+    { name: 'GitHub',         tier: 'medium', run: () => githubSearch(query, signal) },
+    { name: 'Reddit',         tier: 'medium', run: () => redditSearch(query, signal, keys.redditId, keys.redditSecret) },
+    { name: 'OpenLibrary',    tier: 'medium', run: () => openLibrarySearch(query, signal) },
+    { name: 'HackerNews',     tier: 'medium', run: () => hackerNewsSearch(query, signal) },
+    { name: 'OpenStreetMap',  tier: 'medium', run: () => osmSearch(query, signal) },
+    { name: 'Trustpilot',     tier: 'low',    run: () => trustpilotSearch(query, signal, keys.trustpilot) },
+    { name: 'YouTube',        tier: 'low',    run: () => youtubeSearch(query, signal, keys.youtube) },
   ];
 
   const eligible = allAPIs.filter(a => levelOrder.indexOf(a.tier) >= minIdx);
   for (const { name, run } of eligible) {
+    throwIfAborted(signal);
     try {
       const hits = await run();
+      throwIfAborted(signal);
       if (hits.length > 0) {
-        console.log(`[FreeAPI] ${name} (${minTier || 'all'}): ${hits.length} hits for "${query.slice(0, 60)}"`);
+        console.log('[FreeAPI] %s (%s): %d hits for "%s"', name, minTier || 'all', hits.length, query.slice(0, 60));
         return hits;
       }
     } catch (e) {
-      console.warn(`[FreeAPI] ${name} failed for "${query.slice(0, 60)}"`, e);
+      if (signal?.aborted) throw e;
+      console.warn('[FreeAPI] %s failed for "%s"', name, query.slice(0, 60), e);
     }
   }
   return [];

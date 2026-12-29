@@ -20,47 +20,57 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => { await context?.close(); });
 
-async function panel(theme: string) {
+async function panel(theme?: string, storageKey = 'vesper-theme') {
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
-  await page.evaluate(t => localStorage.setItem('magpie-theme', t), theme);
+  await page.evaluate(([k, t]) => {
+    localStorage.removeItem('vesper-theme');
+    localStorage.removeItem('magpie-theme');
+    if (t) localStorage.setItem(k, t);
+  }, [storageKey, theme ?? ''] as const);
   await page.reload();
   return page;
 }
 
-test('each scene puts exactly one palette class on <html>', async () => {
-  for (const [theme, cls] of [['ghibli', 'ghibli'], ['village', 'village'], ['dark', 'dark']] as const) {
-    const page = await panel(theme);
-    const classes = await page.evaluate(() => [...document.documentElement.classList]);
-    const palettes = classes.filter(c => ['dark', 'village', 'ghibli'].includes(c));
-    expect(palettes, `theme=${theme} put ${palettes.join('+')} on <html>`).toEqual([cls]);
-    await page.close();
-  }
+test('Vesper defaults to Obsidian Dark (dark-first) and switches cleanly to Crisp Light', async () => {
+  const defaultPage = await panel();
+  const defaultDark = await defaultPage.evaluate(() => document.documentElement.classList.contains('dark'));
+  const darkBg = await defaultPage.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  expect(defaultDark).toBe(true);
+  await defaultPage.close();
+
+  const lightPage = await panel('light');
+  const lightDark = await lightPage.evaluate(() => document.documentElement.classList.contains('dark'));
+  const lightBg = await lightPage.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  expect(lightDark).toBe(false);
+  expect(lightBg).not.toBe(darkBg);
+  await lightPage.close();
 });
 
-test('ghibli actually repaints the panel — tokens differ from light', async () => {
-  const read = async (theme: string) => {
-    const page = await panel(theme);
-    const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-    await page.close();
-    return bg;
-  };
-  // A palette that does not change the rendered background is a palette that
-  // was never wired up, which is how the theme preference shipped dead once.
-  expect(await read('ghibli')).not.toBe(await read('light'));
+test('migrates legacy magpie-theme (including retired ghibli palette) seamlessly to Vesper light', async () => {
+  const page = await panel('ghibli', 'magpie-theme');
+  const isDark = await page.evaluate(() => document.documentElement.classList.contains('dark'));
+  const migrated = await page.evaluate(() => localStorage.getItem('vesper-theme'));
+  expect(isDark).toBe(false);
+  expect(migrated).toBe('light');
+  await page.close();
 });
 
-test('the picker offers Ghibli and switching it takes effect immediately', async () => {
-  const page = await panel('light');
-  await page.getByRole('button', { name: /config/i }).click();
-  // The picker renders role="radio" buttons, not plain buttons.
-  const ghibli = page.getByRole('radio', { name: /Ghibli/i }).first();
-  await ghibli.scrollIntoViewIfNeeded();
-  await expect(ghibli).toBeVisible({ timeout: 8000 });
-  await ghibli.click();
-  // No reload: the applier listens for the change event.
+test('Appearance picker switches between Dark and Light immediately without reload', async () => {
+  const page = await panel('dark');
+  await page.locator('header nav').getByRole('button', { name: /settings/i }).click();
+  const lightRadio = page.getByRole('radio', { name: /Light/i }).first();
+  await lightRadio.scrollIntoViewIfNeeded();
+  await expect(lightRadio).toBeVisible({ timeout: 8000 });
+  await lightRadio.click();
   await expect.poll(() =>
-    page.evaluate(() => document.documentElement.classList.contains('ghibli'))
+    page.evaluate(() => document.documentElement.classList.contains('dark'))
+  ).toBe(false);
+
+  const darkRadio = page.getByRole('radio', { name: /Dark/i }).first();
+  await darkRadio.click();
+  await expect.poll(() =>
+    page.evaluate(() => document.documentElement.classList.contains('dark'))
   ).toBe(true);
   await page.close();
 });

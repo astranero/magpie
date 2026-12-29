@@ -115,6 +115,30 @@ export async function jinaWebSearch(query: string, maxResults: number, signal?: 
     .filter((h: SearchHit) => h.url);
 }
 
+function buildAbortError(signal?: AbortSignal): unknown {
+  if (signal?.reason !== undefined) return signal.reason;
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  return Boolean(signal?.aborted || (err as { name?: string })?.name === 'AbortError');
+}
+
+function buildProviderAttempts(
+  keys: SearchApiKeys,
+  query: string,
+  maxResults: number,
+  signal?: AbortSignal
+): Array<[string, () => Promise<SearchHit[]>]> {
+  const attempts: Array<[string, () => Promise<SearchHit[]>]> = [];
+  if (keys.tavily) attempts.push(['Tavily', () => tavilySearch(keys.tavily!, query, maxResults, signal)]);
+  if (keys.brave) attempts.push(['Brave', () => braveSearch(keys.brave!, query, maxResults, signal)]);
+  if (keys.serper) attempts.push(['Serper', () => serperSearch(keys.serper!, query, maxResults, signal)]);
+  return attempts;
+}
+
 /**
  * Search using the user's linked providers. Returns hits (with the provider's
  * own snippet) so callers can answer without fetching pages. Returns [] when no
@@ -122,18 +146,18 @@ export async function jinaWebSearch(query: string, maxResults: number, signal?: 
  * back to Jina search, then the DDG scrape chain.
  */
 export async function searchWithProviders(query: string, maxResults: number, signal?: AbortSignal): Promise<SearchHit[]> {
+  if (signal?.aborted) throw buildAbortError(signal);
   const keys = await getSearchApiKeys();
-  const attempts: Array<[string, () => Promise<SearchHit[]>]> = [];
-  if (keys.tavily) attempts.push(['Tavily', () => tavilySearch(keys.tavily!, query, maxResults, signal)]);
-  if (keys.brave) attempts.push(['Brave', () => braveSearch(keys.brave!, query, maxResults, signal)]);
-  if (keys.serper) attempts.push(['Serper', () => serperSearch(keys.serper!, query, maxResults, signal)]);
+  if (signal?.aborted) throw buildAbortError(signal);
 
-  for (const [name, run] of attempts) {
+  for (const [name, run] of buildProviderAttempts(keys, query, maxResults, signal)) {
+    if (signal?.aborted) throw buildAbortError(signal);
     try {
       const hits = await run();
       if (hits.length > 0) return hits;
     } catch (e) {
-      console.warn(`${name} search failed for "${query}"`, e);
+      if (isAbortError(e, signal)) throw e;
+      console.warn('%s search failed for "%s"', name, query, e);
     }
   }
   return [];
