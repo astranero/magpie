@@ -79,6 +79,8 @@ export interface ChatViewProps {
 
   /** Whether this tab is currently visible — used to scroll to bottom on tab switch. */
   isActive?: boolean;
+  /** Monotonic nonce bumped when a caller wants #chat-input focused with caret at end. */
+  focusInputNonce?: number;
 
   /** True when the configured LLM endpoint is localhost (on-device) vs cloud. */
   llmEndpointLocal?: boolean;
@@ -151,6 +153,8 @@ function buildComposerProps(
   return {
     input: props.input,
     setInput: props.setInput,
+    isActive: props.isActive,
+    focusInputNonce: props.focusInputNonce,
     send: props.send,
     cancelTask: props.cancelTask,
     clearChat: props.clearChat,

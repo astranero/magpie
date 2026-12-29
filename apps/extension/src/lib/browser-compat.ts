@@ -110,23 +110,29 @@ async function openFallbackWindow(): Promise<boolean> {
   return false;
 }
 
-async function toggleInPageDrawerOrWindow(
+type PanelActionMode = 'open' | 'toggle';
+
+async function dispatchInPageDrawerOrWindow(
+  mode: PanelActionMode,
   tabId: number | undefined,
+  isKnownOpen: boolean,
   onStateChange: (open: boolean) => void
 ): Promise<boolean> {
   if (typeof tabId === 'number' && chrome.tabs?.sendMessage) {
+    const action = mode === 'open' ? 'OPEN_INPAGE_DRAWER' : 'TOGGLE_INPAGE_DRAWER';
     try {
-      const res = await chrome.tabs.sendMessage(tabId, { action: 'TOGGLE_INPAGE_DRAWER' }) as
+      const res = await chrome.tabs.sendMessage(tabId, { action }) as
         | { open?: boolean }
         | undefined;
       if (res && typeof res.open === 'boolean') {
         onStateChange(res.open);
-        return true;
+        return mode === 'open' ? res.open : true;
       }
     } catch {
-      /* Restricted page (about:blank, Start Page, store) — open standalone popup */
+      /* Restricted page (about:blank, Start Page, store) — fall through to standalone popup */
     }
   }
+  if (mode === 'open' && isKnownOpen) return true;
   return openFallbackWindow();
 }
 
@@ -161,26 +167,21 @@ function openFirefoxSidebar(
   return Promise.resolve(isKnownOpen);
 }
 
-async function openInPageDrawerOrWindow(
+function dispatchBrowserPanelAction(
+  mode: PanelActionMode,
   tabId: number | undefined,
-  isKnownOpen: boolean,
+  isOpen: boolean,
   onStateChange: (open: boolean) => void
 ): Promise<boolean> {
-  if (typeof tabId === 'number' && chrome.tabs?.sendMessage) {
-    try {
-      const res = await chrome.tabs.sendMessage(tabId, { action: 'OPEN_INPAGE_DRAWER' }) as
-        | { open?: boolean }
-        | undefined;
-      if (res && typeof res.open === 'boolean') {
-        onStateChange(res.open);
-        return res.open;
-      }
-    } catch {
-      /* Restricted page — fall through to popup window */
-    }
+  if (typeof chrome !== 'undefined' && typeof chrome.sidePanel?.open === 'function' && typeof tabId === 'number') {
+    return toggleChromiumSidePanel(tabId, mode === 'toggle' ? isOpen : false, onStateChange);
   }
-  if (isKnownOpen) return true;
-  return openFallbackWindow();
+  if (getSidebarAction()) {
+    return mode === 'toggle'
+      ? toggleFirefoxSidebar(isOpen, onStateChange)
+      : openFirefoxSidebar(isOpen, onStateChange);
+  }
+  return dispatchInPageDrawerOrWindow(mode, tabId, isOpen, onStateChange);
 }
 
 /**
@@ -194,13 +195,7 @@ export function openBrowserPanel(
   onStateChange: (open: boolean) => void,
   isKnownOpen = false
 ): Promise<boolean> {
-  if (typeof chrome !== 'undefined' && typeof chrome.sidePanel?.open === 'function' && typeof tabId === 'number') {
-    return toggleChromiumSidePanel(tabId, false, onStateChange);
-  }
-  if (getSidebarAction()) {
-    return openFirefoxSidebar(isKnownOpen, onStateChange);
-  }
-  return openInPageDrawerOrWindow(tabId, isKnownOpen, onStateChange);
+  return dispatchBrowserPanelAction('open', tabId, isKnownOpen, onStateChange);
 }
 
 /**
@@ -214,13 +209,7 @@ export function openOrToggleBrowserPanel(
   isOpen: boolean,
   onStateChange: (open: boolean) => void
 ): Promise<boolean> {
-  if (typeof chrome !== 'undefined' && typeof chrome.sidePanel?.open === 'function' && typeof tabId === 'number') {
-    return toggleChromiumSidePanel(tabId, isOpen, onStateChange);
-  }
-  if (getSidebarAction()) {
-    return toggleFirefoxSidebar(isOpen, onStateChange);
-  }
-  return toggleInPageDrawerOrWindow(tabId, onStateChange);
+  return dispatchBrowserPanelAction('toggle', tabId, isOpen, onStateChange);
 }
 
 /**

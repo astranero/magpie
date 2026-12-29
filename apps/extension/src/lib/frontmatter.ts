@@ -45,34 +45,43 @@ function toTag(s: string): string {
   return s.toLowerCase().replace(/[^\p{L}\p{N}_/-]+/gu, '-').replace(/^-+|-+$/g, '');
 }
 
-export function buildFrontmatter(f: FrontmatterFields): string {
-  const captured = f.captured || new Date().toISOString();
-
-  const tags = new Set<string>(['research-assistant', toTag(f.type)]);
-  if (f.source) {
-    try {
-      const host = new URL(f.source).hostname.replace(/^www\./, '');
-      if (host) tags.add(`source/${toTag(host)}`);
-    } catch { /* non-URL source labels get no domain tag */ }
+function extractSourceHostTag(source?: string): string | null {
+  if (!source) return null;
+  try {
+    const host = new URL(source).hostname.replace(/^www\./, '');
+    return host ? `source/${toTag(host)}` : null;
+  } catch {
+    return null;
   }
-  for (const t of f.tags || []) {
-    const tag = toTag(t);
+}
+
+function collectFrontmatterTags(f: FrontmatterFields): string[] {
+  const tags = new Set<string>(['research-assistant', toTag(f.type)]);
+  const hostTag = extractSourceHostTag(f.source);
+  if (hostTag) tags.add(hostTag);
+  for (const raw of f.tags || []) {
+    const tag = toTag(raw);
     if (tag) tags.add(tag);
   }
+  return Array.from(tags);
+}
 
-  const lines = ['---'];
-  lines.push(`title: ${yamlEscape(f.title)}`);
-  lines.push(`type: ${f.type}`);
+function formatExtraLines(extra?: Record<string, string | number>): string[] {
+  if (!extra) return [];
+  return Object.entries(extra).map(([k, v]) =>
+    `${k}: ${typeof v === 'number' ? v : yamlEscape(String(v))}`
+  );
+}
+
+export function buildFrontmatter(f: FrontmatterFields): string {
+  const captured = f.captured || new Date().toISOString();
+  const lines = ['---', `title: ${yamlEscape(f.title)}`, `type: ${f.type}`];
   if (f.source) lines.push(`source: ${yamlEscape(f.source)}`);
   if (f.author) lines.push(`author: ${yamlEscape(f.author)}`);
-  lines.push(`captured: ${captured}`);
-  lines.push(`created: ${captured.slice(0, 10)}`);
+  lines.push(`captured: ${captured}`, `created: ${captured.slice(0, 10)}`);
   if (typeof f.wordCount === 'number') lines.push(`word_count: ${f.wordCount}`);
-  for (const [k, v] of Object.entries(f.extra || {})) {
-    lines.push(`${k}: ${typeof v === 'number' ? v : yamlEscape(String(v))}`);
-  }
-  lines.push('tags:');
-  for (const t of tags) lines.push(`  - ${t}`);
+  lines.push(...formatExtraLines(f.extra), 'tags:');
+  for (const t of collectFrontmatterTags(f)) lines.push(`  - ${t}`);
   lines.push('---');
   return lines.join('\n') + '\n\n';
 }

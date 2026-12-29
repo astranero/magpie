@@ -120,4 +120,42 @@ describe('browser-compat cross-browser runtime adapter', () => {
     expect(await openBrowserPanel(11, onState, true)).toBe(true);
     expect(sendMessage).toHaveBeenCalledWith(11, { action: 'OPEN_INPAGE_DRAWER' });
   });
+
+  it('preserves Chromium close toggle, Firefox toggle fallback, and Safari restricted-page fallback semantics', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const onState = vi.fn();
+
+    // Chromium openOrToggleBrowserPanel closes via setOptions({ enabled: false }) when isOpen=true
+    const crOpen = vi.fn().mockResolvedValue(undefined);
+    const crSetOptions = vi.fn().mockResolvedValue(undefined);
+    g.chrome = { sidePanel: { open: crOpen, setOptions: crSetOptions } };
+    delete g.browser;
+    expect(await openOrToggleBrowserPanel(9, true, onState)).toBe(true);
+    expect(crSetOptions).toHaveBeenCalledWith({ tabId: 9, enabled: false });
+    expect(crOpen).not.toHaveBeenCalled();
+    expect(onState).toHaveBeenCalledWith(false);
+
+    // Firefox openBrowserPanel falls back to toggle() only when open() is absent and !isKnownOpen
+    const ffToggle = vi.fn().mockResolvedValue(undefined);
+    g.chrome = {};
+    g.browser = { sidebarAction: { toggle: ffToggle } };
+    expect(await openBrowserPanel(9, onState, true)).toBe(true);
+    expect(ffToggle).not.toHaveBeenCalled();
+    expect(await openBrowserPanel(9, onState, false)).toBe(true);
+    expect(ffToggle).toHaveBeenCalledTimes(1);
+
+    // Safari openBrowserPanel on restricted page skips popup if isKnownOpen=true, opens popup if false
+    const sendMessage = vi.fn().mockRejectedValue(new Error('No receiver'));
+    const createWindow = vi.fn().mockResolvedValue({ id: 42 });
+    g.chrome = {
+      tabs: { sendMessage },
+      windows: { create: createWindow },
+      runtime: { getURL: (p: string) => `safari-web-extension://x/${p}` },
+    };
+    delete g.browser;
+    expect(await openBrowserPanel(9, onState, true)).toBe(true);
+    expect(createWindow).not.toHaveBeenCalled();
+    expect(await openBrowserPanel(9, onState, false)).toBe(true);
+    expect(createWindow).toHaveBeenCalledTimes(1);
+  });
 });

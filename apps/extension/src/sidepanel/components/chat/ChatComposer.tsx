@@ -16,6 +16,8 @@ export type SourceMode = 'auto' | 'sources' | 'web' | 'general';
 export interface ChatComposerProps {
   input: string;
   setInput: (val: string) => void;
+  isActive?: boolean;
+  focusInputNonce?: number;
   send: () => void;
   cancelTask: () => void;
   clearChat?: () => void;
@@ -464,11 +466,29 @@ function useComposerInputState(
   };
 }
 
+function useComposerFocusRequest(
+  textareaRef: React.RefObject<HTMLTextAreaElement>,
+  focusInputNonce: number | undefined,
+  isActive: boolean,
+): void {
+  const handledNonceRef = useRef(0);
+  useEffect(() => {
+    if (!focusInputNonce || !isActive || handledNonceRef.current === focusInputNonce) return;
+    const el = textareaRef.current;
+    if (!el) return;
+    handledNonceRef.current = focusInputNonce;
+    el.focus();
+    const len = el.value.length;
+    el.setSelectionRange?.(len, len);
+  }, [focusInputNonce, isActive, textareaRef]);
+}
+
 /** Floating Linear / Arc precision composer with top mode strip, clean textarea, and bottom action bar. */
 export const ChatComposer = React.memo<ChatComposerProps>((props) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { t } = useTranslation();
   const state = useComposerInputState(props, textareaRef);
+  useComposerFocusRequest(textareaRef, props.focusInputNonce, props.isActive !== false);
   const paletteOpen = state.paletteMatches.length > 0;
   const placeholder = props.hasDraftPlan ? t('chat.placeholderPlan') : t('chat.placeholder');
 

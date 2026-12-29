@@ -63,9 +63,41 @@ function useCoreSidepanelDomains(t: TFunction, streamPortName: string) {
   return { panel, settings, workspace, preview, drive, io, research, chat, messages, setMessages, updateMessage, importing };
 }
 
+type CoreDomains = ReturnType<typeof useCoreSidepanelDomains>;
+
+function useSidepanelBridgeSync(
+  core: CoreDomains,
+  onPrefillChat: (text: string) => void,
+  runtimeAction: SidepanelProtocolConfig['runtimeAction'],
+) {
+  const { panel, workspace, drive, research, chat, setMessages } = core;
+  useRuntimeBridge({
+    researching: research.researching, setResearching: research.setResearching,
+    setResearchLogs: research.setResearchLogs, researchStartedAtRef: research.researchStartedAtRef,
+    setMessages, setGenerating: chat.setGenerating, setFollowUps: chat.setFollowUps,
+    setReasoning: chat.setReasoning, setSyncStatus: drive.setSyncStatus,
+    loadChatHistory: chat.loadChatHistory, loadDocuments: workspace.loadDocuments,
+    streamingChatsRef: chat.streamingChatsRef, mirrorStreamRef: chat.mirrorStreamRef,
+    appendMirrorDelta: chat.appendMirrorDelta, finalizeStreamingMessage: chat.finalizeStreamingMessage,
+    resetStreamingMessage: chat.resetStreamingMessage, replaceStreamingMessage: chat.replaceStreamingMessage,
+    drainQueueRef: chat.drainQueueRef, showToast: panel.showToast, onPrefillChat, runtimeAction,
+  });
+
+  useSessionSync({
+    activeProjectId: workspace.activeProjectId, activeChatId: workspace.activeChatId,
+    setActiveProjectId: workspace.setActiveProjectId, setActiveChatId: workspace.setActiveChatId,
+    loadProjects: workspace.loadProjects, loadDocuments: workspace.loadDocuments,
+    loadChats: workspace.loadChats, loadChatHistory: chat.loadChatHistory,
+    resumeMirror: chat.resumeMirror, streamingChatsRef: chat.streamingChatsRef,
+    mirrorStreamRef: chat.mirrorStreamRef, setResearchLogs: research.setResearchLogs,
+    setResearching: research.setResearching,
+  });
+}
+
 export function useSidepanelController(t: TFunction, protocol: SidepanelProtocolConfig) {
   const core = useCoreSidepanelDomains(t, protocol.streamPortName);
   const { panel, settings, workspace, preview, drive, io, research, chat, messages, setMessages, updateMessage, importing } = core;
+  const [chatFocusNonce, setChatFocusNonce] = useState(0);
 
   const { setView, docReturnViewRef } = panel;
   const { setInput } = chat;
@@ -83,39 +115,13 @@ export function useSidepanelController(t: TFunction, protocol: SidepanelProtocol
 
   useSidepanelHotkeys({ view: panel.view, setView, onCloseSubview: closeActiveSubview });
 
-  const onPrefillChat = useCallback((text: string) => {
+  const prefillChat = useCallback((text: string) => {
     setView('chat');
     setInput(text);
-    requestAnimationFrame(() => {
-      const el = document.getElementById('chat-input') as HTMLTextAreaElement | null;
-      if (!el) return;
-      el.focus();
-      const len = el.value.length;
-      el.setSelectionRange?.(len, len);
-    });
+    setChatFocusNonce((n) => n + 1);
   }, [setView, setInput]);
 
-  useRuntimeBridge({
-    researching: research.researching, setResearching: research.setResearching,
-    setResearchLogs: research.setResearchLogs, researchStartedAtRef: research.researchStartedAtRef,
-    setMessages, setGenerating: chat.setGenerating, setFollowUps: chat.setFollowUps,
-    setReasoning: chat.setReasoning, setSyncStatus: drive.setSyncStatus,
-    loadChatHistory: chat.loadChatHistory, loadDocuments: workspace.loadDocuments,
-    streamingChatsRef: chat.streamingChatsRef, mirrorStreamRef: chat.mirrorStreamRef,
-    appendMirrorDelta: chat.appendMirrorDelta, finalizeStreamingMessage: chat.finalizeStreamingMessage,
-    resetStreamingMessage: chat.resetStreamingMessage, replaceStreamingMessage: chat.replaceStreamingMessage,
-    drainQueueRef: chat.drainQueueRef, showToast: panel.showToast, onPrefillChat, runtimeAction: protocol.runtimeAction,
-  });
-
-  useSessionSync({
-    activeProjectId: workspace.activeProjectId, activeChatId: workspace.activeChatId,
-    setActiveProjectId: workspace.setActiveProjectId, setActiveChatId: workspace.setActiveChatId,
-    loadProjects: workspace.loadProjects, loadDocuments: workspace.loadDocuments,
-    loadChats: workspace.loadChats, loadChatHistory: chat.loadChatHistory,
-    resumeMirror: chat.resumeMirror, streamingChatsRef: chat.streamingChatsRef,
-    mirrorStreamRef: chat.mirrorStreamRef, setResearchLogs: research.setResearchLogs,
-    setResearching: research.setResearching,
-  });
+  useSidepanelBridgeSync(core, prefillChat, protocol.runtimeAction);
 
   const sendFlow = useSendFlow({
     activeChatId: workspace.activeChatId, activeProjectId: workspace.activeProjectId,
@@ -132,7 +138,10 @@ export function useSidepanelController(t: TFunction, protocol: SidepanelProtocol
     refineResearchPlan: research.refineResearchPlan, executeDeepResearch: research.executeDeepResearch, t,
   });
 
-  return { panel, settings, workspace, preview, drive, io, research, chat, sendFlow, messages, importing };
+  return {
+    panel, settings, workspace, preview, drive, io, research, chat, sendFlow, messages, importing,
+    chatFocusNonce, prefillChat,
+  };
 }
 
 export type SidepanelController = ReturnType<typeof useSidepanelController>;

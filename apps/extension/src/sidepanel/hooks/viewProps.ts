@@ -144,9 +144,9 @@ function buildChatViewCallbacks(ctrl: SidepanelController) {
 }
 
 export function buildChatViewProps(ctrl: SidepanelController): Omit<ChatViewProps, 'modelEntries' | 'onRefreshModels'> {
-  const stableCallbacks = buildChatViewCallbacks(ctrl);
   const currentMessages = ctrl.messages[ctrl.workspace.activeChatId] || EMPTY_MESSAGES;
   return {
+    ...buildChatViewCallbacks(ctrl),
     messages: currentMessages,
     input: ctrl.chat.input,
     setInput: ctrl.chat.setInput,
@@ -165,22 +165,18 @@ export function buildChatViewProps(ctrl: SidepanelController): Omit<ChatViewProp
     onSaveNote: ctrl.io.saveNoteToWorkspace,
     onExportChat: ctrl.io.exportChatTranscript,
     onCapturePage: ctrl.workspace.capture,
-    onDropFiles: stableCallbacks.onDropFiles,
     onEditAndRerun: ctrl.chat.editAndRerun,
     onCancelAndEdit: ctrl.chat.cancelAndEdit,
     onGradeAnswer: gradeQuizAnswer,
-    onOpenDeck: stableCallbacks.onOpenDeck,
     onRunCommand: ctrl.sendFlow.runCommand,
-    onOpenSettings: stableCallbacks.onOpenSettings,
     onRetryLast: ctrl.chat.retryLast,
     onUnqueue: ctrl.chat.unqueueMessage,
     pendingImage: ctrl.chat.pendingImage,
-    onAttachImage: stableCallbacks.onAttachImage,
-    onClearImage: stableCallbacks.onClearImage,
     imageOutput: ctrl.settings.imageOutput,
     onImageOutputChange: ctrl.settings.setImageOutputPersisted,
     researching: ctrl.research.researching,
     isActive: ctrl.panel.view === 'chat',
+    focusInputNonce: ctrl.chatFocusNonce,
     llmEndpointLocal: isLocalLlmEndpoint(ctrl.settings.customUrl),
     researchLogs: ctrl.research.researchLogs,
     documents: ctrl.workspace.documents,
@@ -191,10 +187,8 @@ export function buildChatViewProps(ctrl: SidepanelController): Omit<ChatViewProp
     scrollPosRef: ctrl.panel.chatScrollTopRef,
     scrollToBottomRef: ctrl.panel.chatScrollToBottomRef,
     customCommands: ctrl.settings.customCommands,
-    onStartPlan: stableCallbacks.onStartPlan,
     onCancelPlan: ctrl.research.cancelResearchPlan,
     onOpenExternalLink: ctrl.preview.openLinkInTab,
-    onOpenDocument: stableCallbacks.onOpenDocument,
     customModel: ctrl.settings.customModel,
     onSelectModel: ctrl.settings.selectChatModel,
     customUrl: ctrl.settings.customUrl,

@@ -166,23 +166,29 @@ The build is cross-platform (macOS, Linux, Windows PowerShell/cmd).
 
 ## Architecture
 
-A Chrome MV3 extension in three parts: a service worker that thinks, a side
-panel you talk to, and an offscreen document that does the heavy lifting.
+A cross-browser MV3 extension organized into three logical layers — running as a
+**Service Worker + Offscreen document** on Chromium, or a **unified Background
+Page** on Firefox and Safari — paired with a single React UI hosted inside
+Chromium's **Side Panel**, Firefox's **Sidebar**, or Safari's **Slide-over
+Drawer**.
 
 ```
-Service Worker              Side Panel              Offscreen
-┌──────────────────┐     ┌──────────────────┐    ┌──────────────────┐
-│ Chat streaming   │     │ ChatView         │    │ PDF parser       │
-│ Research agents  │     │ SettingsView     │    │ HTML parser      │
-│ Capture pipeline │────▶│ Sources library  │    │ Embeddings (ONNX)│
-│ Auth (Copilot/   │     │ DocumentView     │    │ Reranker (ONNX)  │
-│   Google Drive)  │     │ Field log        │    │ Inference worker │
-└────────┬─────────┘     └──────────────────┘    └──────────────────┘
-         │                                               │
-         └────────────── IndexedDB ◄─────────────────────┘
-                        VesperDB (auto-migrates MagpieDB)
-                        documents · chunks · chats · history
-                        Orama vector index (in-memory)
+Background Engine         Panel UI                 Compute / Parsing
+(SW on Chromium;          (Side Panel · Sidebar    (Offscreen on Chromium;
+ unified Background Page   · Slide-over Drawer)     in-page on Firefox/Safari)
+ on Firefox & Safari)
+┌──────────────────┐     ┌──────────────────┐     ┌──────────────────┐
+│ Chat streaming   │     │ ChatView         │     │ PDF parser       │
+│ Research agents  │     │ SettingsView     │     │ HTML parser      │
+│ Capture pipeline │────▶│ Sources library  │     │ Embeddings (ONNX)│
+│ Auth (Copilot/   │     │ DocumentView     │     │ Reranker (ONNX)  │
+│   Google Drive)  │     │ Field log        │     │ Inference worker │
+└────────┬─────────┘     └──────────────────┘     └────────┬─────────┘
+         │                                                 │
+         └─────────────── IndexedDB ◄──────────────────────┘
+                         VesperDB (auto-migrates MagpieDB)
+                         documents · chunks · chats · history
+                         Orama vector index (in-memory)
 ```
 
 Built with TypeScript · React · Vite · ONNX Runtime · IndexedDB ·
