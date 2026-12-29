@@ -124,4 +124,40 @@ describe('Header workspace rename accessibility and trigger truncation (FILE-68-
     expect(value.className).toContain('truncate');
     expect(value.className).toContain('block');
   });
+
+  it('renders unified top-bar navigation (Chat, Sources with count badge, Settings) and research pulse', () => {
+    const setView = vi.fn();
+    act(() => {
+      root.render(
+        React.createElement(Header, {
+          view: 'chat',
+          setView,
+          editingProjectId: '',
+          activeProjectId: 'proj-1',
+          projects: PROJECTS,
+          confirmDeleteProjectId: null,
+          activeSourceCount: 4,
+          researching: { 'proj-1': true },
+          setEditingProjectId: vi.fn(),
+          setActiveProjectId: vi.fn(),
+          handleProjectRenameSubmit: vi.fn(),
+          createNewProject: vi.fn(),
+          deleteProject: vi.fn(),
+        }),
+      );
+    });
+
+    const nav = container.querySelector('nav[aria-label="Primary navigation"]');
+    expect(nav).not.toBeNull();
+    const buttons = Array.from(nav!.querySelectorAll<HTMLButtonElement>('button'));
+    expect(buttons).toHaveLength(3);
+    expect(buttons[0].getAttribute('aria-current')).toBe('page');
+    expect(buttons[0].querySelector('[aria-label="Research running"]')).not.toBeNull();
+    expect(buttons[1].textContent).toContain('4');
+
+    act(() => { buttons[1].click(); });
+    expect(setView).toHaveBeenCalledWith('lore');
+    act(() => { buttons[2].click(); });
+    expect(setView).toHaveBeenCalledWith('settings');
+  });
 });

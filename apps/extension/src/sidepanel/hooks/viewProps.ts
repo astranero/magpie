@@ -65,10 +65,15 @@ export async function gradeQuizAnswer(
 export function buildHeaderProps(ctrl: SidepanelController) {
   return {
     view: ctrl.panel.view,
+    setView: ctrl.panel.setView,
     editingProjectId: ctrl.workspace.editingProjectId,
     activeProjectId: ctrl.workspace.activeProjectId,
     projects: ctrl.workspace.projects,
     confirmDeleteProjectId: ctrl.workspace.confirmDeleteProjectId,
+    activeSourceCount: ctrl.workspace.documents.filter((d) => d.enabled !== false).length,
+    researching: ctrl.research.researching,
+    chatScrollTopRef: ctrl.panel.chatScrollTopRef,
+    chatScrollToBottomRef: ctrl.panel.chatScrollToBottomRef,
     setEditingProjectId: ctrl.workspace.setEditingProjectId,
     setActiveProjectId: ctrl.workspace.setActiveProjectId,
     handleProjectRenameSubmit: ctrl.workspace.handleProjectRenameSubmit,
@@ -228,16 +233,5 @@ export function buildSettingsViewProps(ctrl: SidepanelController) {
     workspaceName: activeProject?.title || 'this workspace',
     workspaceRules: activeProject?.rules || '',
     saveWorkspaceRules: ctrl.workspace.saveWorkspaceRules,
-  };
-}
-
-export function buildNavbarProps(ctrl: SidepanelController) {
-  return {
-    view: ctrl.panel.view,
-    setView: ctrl.panel.setView,
-    activeProjectId: ctrl.workspace.activeProjectId,
-    researching: ctrl.research.researching,
-    chatScrollTopRef: ctrl.panel.chatScrollTopRef,
-    chatScrollToBottomRef: ctrl.panel.chatScrollToBottomRef,
   };
 }

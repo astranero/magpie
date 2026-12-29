@@ -189,9 +189,9 @@ const SlicedHighlightView: React.FC<{
       {before && <MarkdownBlock components={mdComponents}>{formatSegment(before)}</MarkdownBlock>}
       <div
         ref={highlightRef}
-        className="rounded-lg border border-primary/50 bg-primary/5 shadow-card p-3 my-2 transition-all duration-500"
+        className="rounded-r-xl border border-primary/25 border-l-2 border-l-primary bg-primary/[0.07] px-3.5 py-2.5 my-3 transition-all duration-300"
       >
-        <div className="text-xs font-medium text-primary mb-2 pb-1.5 border-b-2 border-primary/20">
+        <div className="inline-flex items-center px-1.5 py-0.5 rounded bg-primary/15 text-primary font-mono text-[10px] font-semibold tracking-wide mb-2">
           [CITED]
         </div>
         <MarkdownBlock components={mdComponents}>{formatSegment(highlighted)}</MarkdownBlock>

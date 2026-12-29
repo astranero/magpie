@@ -3,7 +3,7 @@ import { Input as InputPrimitive } from "@base-ui/react/input"
 
 import { cn } from "@/lib/utils"
 
-// Magpie plumage design language: soft corners, crisp 1px border, visible focus ring.
+// Vesper precision design language: crisp 1px border, visible focus ring.
 function Input({ className, type, ...props }: React.ComponentProps<"input">) {
   return (
     <InputPrimitive

@@ -17,9 +17,9 @@ const DOUBLE_QUOTE_ESCAPES = new Set(['\\', '"', '$', '`']);
 
 // v1.4 — defense-in-depth local hardening:
 //  * Binds strictly to 127.0.0.1 (loopback only — never LAN-exposed).
-//  * Auth token is REQUIRED by default: uses MAGPIE_COMPANION_TOKEN / --token,
-//    or auto-generates a 24-byte hex ephemeral token unless
-//    --allow-unauthenticated is explicitly passed.
+//  * Auth token is REQUIRED by default: uses VESPER_COMPANION_TOKEN (or legacy
+//    MAGPIE_COMPANION_TOKEN) / --token, or auto-generates a 24-byte hex
+//    ephemeral token unless --allow-unauthenticated is explicitly passed.
 //  * Validates Host header against loopback hosts (blocks DNS rebinding) and
 //    rejects non-extension browser Origin headers on RPC calls (blocks CSRF).
 //  * Enforces a 2 MB request body cap (HTTP 413) and strict JSON-RPC parameter
@@ -29,7 +29,9 @@ const DOUBLE_QUOTE_ESCAPES = new Set(['\\', '"', '$', '`']);
 //    unquoted shell operators. Provides pure-Node `detect_clis` PATH probing.
 
 function readCliConfig(argv = process.argv, env = process.env) {
-  let token = env.MAGPIE_COMPANION_TOKEN ? env.MAGPIE_COMPANION_TOKEN.trim() : '';
+  let token = env.VESPER_COMPANION_TOKEN
+    ? env.VESPER_COMPANION_TOKEN.trim()
+    : (env.MAGPIE_COMPANION_TOKEN ? env.MAGPIE_COMPANION_TOKEN.trim() : '');
   const idx = argv.indexOf('--token');
   if (!token && idx !== -1 && argv[idx + 1]) {
     token = argv[idx + 1].trim();

@@ -6,17 +6,15 @@ import { THEMES } from '../lib/theme';
 
 const extRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
-describe('DESIGN.md accuracy against live UI primitives and themes (XC-19-06..10)', () => {
+describe('DESIGN.md accuracy against live Vesper UI primitives and themes (XC-19-06..10)', () => {
   const designDoc = readFileSync(resolve(extRoot, 'DESIGN.md'), 'utf8');
 
-  it('documents all four palettes including .ghibli and all five bundled fonts', () => {
-    expect(THEMES).toContain('ghibli');
-    expect(designDoc).toContain('Four palettes ship');
-    expect(designDoc).toContain('`.ghibli`');
-    expect(designDoc).not.toContain('Single family throughout');
-    for (const font of ['Geist Variable', 'Space Grotesk Variable', 'Lora Variable', 'Caveat', 'Klee One']) {
-      expect(designDoc, `DESIGN.md missing bundled font ${font}`).toContain(font);
-    }
+  it('documents Vesper Linear / Arc Precision palettes and bundled Geist Variable font', () => {
+    expect(THEMES).toEqual(['dark', 'light', 'system']);
+    expect(designDoc).toContain('Obsidian Dark');
+    expect(designDoc).toContain('Crisp Daylight');
+    expect(designDoc).toContain('Geist Variable');
+    expect(designDoc).toContain('Zero bottom navigation bar');
   });
 
   it('documents current rounded-lg border primitive defaults without legacy AGENT_WORKSPACE warnings', () => {
@@ -32,7 +30,7 @@ describe('DESIGN.md accuracy against live UI primitives and themes (XC-19-06..10
     expect(designDoc).toContain('Replace answer?');
     expect(designDoc).toContain('3.5 s');
 
-    expect(designDoc).toContain('FlyingMagpie');
+    expect(designDoc).toContain('VesperPulse');
     expect(designDoc).toContain('PhaseRail');
     expect(designDoc).toContain('SourceTally');
     expect(designDoc).toContain('ReadingProgress');

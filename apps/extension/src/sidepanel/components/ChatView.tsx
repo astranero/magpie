@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import { SlashCommand } from '../../lib/commands';
 import { ChatMessage, LocalDocument, QuizQuestion, ResearchPlan, ResolvedCitation } from '../types';
 import { ChatComposer, type ChatComposerProps } from './chat/ChatComposer';
-import { ChatContextBar } from './chat/ChatContextBar';
 import { ChatTimeline, type ChatTimelineProps } from './chat/ChatTimeline';
 import { ImageLightbox } from './chat/ChatTimelineExtras';
 import { useChatScroll } from './chat/useChatScroll';
@@ -140,6 +139,12 @@ function buildComposerProps(props: ChatViewProps, activeSourceCount: number): Ch
     setInput: props.setInput,
     send: props.send,
     cancelTask: props.cancelTask,
+    clearChat: props.clearChat,
+    hasMessages: props.messages.length > 0,
+    llmEndpointLocal: props.llmEndpointLocal ?? false,
+    pageContextTitle: props.pageContextTitle ?? null,
+    pageContextEnabled: props.pageContextEnabled ?? false,
+    onTogglePageContext: props.onTogglePageContext,
     isGenerating: !!props.generating[props.activeChatId],
     hasDraftPlan: props.messages.some(m => m.plan && (m.plan.status === 'draft' || m.plan.status === 'refining')),
     activeSourceCount,
@@ -203,14 +208,6 @@ export const ChatView: React.FC<ChatViewProps> = (props) => {
   return (
     <div className="flex-1 flex flex-col h-full bg-transparent overflow-hidden relative">
       <ImageLightbox src={zoomImage} onClose={() => setZoomImage(null)} />
-      <ChatContextBar
-        activeSourceCount={activeSourceCount}
-        llmEndpointLocal={props.llmEndpointLocal ?? false}
-        pageContextTitle={props.pageContextTitle ?? null}
-        pageContextEnabled={props.pageContextEnabled ?? false}
-        onTogglePageContext={props.onTogglePageContext}
-        onClearChat={props.clearChat}
-      />
       <ChatTimeline {...buildTimelineProps(props, scroll, setZoomImage, handlePickFollowUp)} />
       <ChatComposer {...buildComposerProps(props, activeSourceCount)} />
     </div>

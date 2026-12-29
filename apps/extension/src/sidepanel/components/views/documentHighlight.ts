@@ -274,7 +274,7 @@ export function formatBibtex(doc: LocalDocument): string {
   if (doc.bibtex) return doc.bibtex;
   const year = new Date(doc.capturedAt).getFullYear() || new Date().getFullYear();
   const accessed = new Date(doc.capturedAt).toLocaleDateString();
-  return `@misc{magpie-ref-${doc.id.slice(0, 8)},
+  return `@misc{vesper-ref-${doc.id.slice(0, 8)},
   title = {${doc.title}},
   howpublished = {\\url{${doc.url || ''}}},
   year = {${year}},

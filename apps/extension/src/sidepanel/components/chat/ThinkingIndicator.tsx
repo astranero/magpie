@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { reasoningTail } from '../../../lib/reasoning-stream';
-import { FlyingMagpie } from '../FlyingMagpie';
+import { VesperPulse } from '../FlyingMagpie';
 
 function formatElapsed(elapsed: number): string {
   return elapsed < 60 ? `${elapsed}s` : `${Math.floor(elapsed / 60)}m ${elapsed % 60}s`;
@@ -57,10 +57,10 @@ export const ThinkingIndicator: React.FC<{ phase?: string; reasoning: string }> 
 
   return (
     <div className="flex justify-start">
-      <div className="max-w-[85%] min-w-0 rounded-lg rounded-bl-sm border bg-card border-border text-card-foreground text-sm shadow-card overflow-hidden">
-        <div className="px-4 py-3">
+      <div className="max-w-[85%] min-w-0 rounded-xl border bg-card border-border/80 text-card-foreground text-sm shadow-card overflow-hidden">
+        <div className="px-3.5 py-2.5">
           <div className="flex items-center gap-2">
-            <FlyingMagpie size={22} className="-ml-0.5" />
+            <VesperPulse size={18} />
             <span className="text-xs text-muted-foreground font-medium" aria-live="polite">{label}</span>
             {elapsed >= 3 && (
               <span className="text-[10px] font-mono text-muted-foreground/70 tabular-nums" aria-hidden="true">

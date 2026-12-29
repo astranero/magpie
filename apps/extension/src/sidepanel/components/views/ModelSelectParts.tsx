@@ -109,14 +109,14 @@ export function useModelDropdownState(
 
 function getTriggerClassName(variant: 'field' | 'pill', compact: boolean): string {
   if (variant === 'pill') {
-    return 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-border bg-card hover:bg-accent text-xs font-semibold text-foreground shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors';
+    return 'inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-transparent hover:border-border/70 bg-transparent hover:bg-accent/70 text-[11.5px] font-medium text-foreground/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors';
   }
   const sizeClass = compact ? 'h-7 px-2 text-[11px]' : 'h-9 px-3 text-xs';
   return `w-full flex items-center justify-between gap-2 rounded-lg border border-border bg-background text-left font-mono ${sizeClass} hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus:border-primary transition-colors`;
 }
 
 function getTriggerLabelClassName(variant: 'field' | 'pill', hasValue: boolean): string {
-  if (variant === 'pill') return 'truncate max-w-[130px] font-sans font-semibold';
+  if (variant === 'pill') return 'truncate max-w-[140px] font-sans font-medium';
   return `truncate ${hasValue ? 'text-foreground' : 'text-muted-foreground'}`;
 }
 

@@ -34,7 +34,7 @@ interface ImportBroadcastPayload {
   title?: string;
 }
 
-const MAGPIE_IMG_REF_RE = /magpie-img:\/\/([^\s)"'>]+)/g;
+const INTERNAL_IMG_REF_RE = /(?:vesper|magpie)-img:\/\/([^\s)"'>]+)/g;
 
 export function rewriteDocImageRefs(
   docId: string,
@@ -49,16 +49,16 @@ export function rewriteDocImageRefs(
     pathById.set(im.imgId, `images/${name}`);
     images.push({ name, dataUrl: im.dataUrl });
   }
-  const out = content.replace(MAGPIE_IMG_REF_RE, (match, id: string) => pathById.get(id) ?? match);
+  const out = content.replace(INTERNAL_IMG_REF_RE, (match, id: string) => pathById.get(id) ?? match);
   return { content: out, images };
 }
 
-/** Resolve magpie-img:// refs to real image files for export. */
+/** Resolve vesper-img:// and legacy magpie-img:// refs to real image files for export. */
 export async function materializeDocImages(
   docId: string,
   content: string
 ): Promise<{ content: string; images: ExportImage[] }> {
-  if (!content.includes('magpie-img://')) return { content, images: [] };
+  if (!content.includes('vesper-img://') && !content.includes('magpie-img://')) return { content, images: [] };
   const res = await msg('LIST_DOC_IMAGES', { docId }).catch(() => null);
   const imgs = ((res as { images?: Array<{ imgId: string; dataUrl: string }> } | null)?.images || []);
   return rewriteDocImageRefs(docId, content, imgs);

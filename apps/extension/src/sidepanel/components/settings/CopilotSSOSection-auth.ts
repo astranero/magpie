@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { COPILOT_PENDING_KEY, type CopilotPendingAuth } from '../../../lib/copilot-auth';
+import { COPILOT_PENDING_KEY, LEGACY_COPILOT_PENDING_KEY, type CopilotPendingAuth } from '../../../lib/copilot-auth';
 import { extractErrorMessage } from './storage-helpers';
 
 export type CopilotAuthStatus = 'idle' | 'starting' | 'polling' | 'done' | 'error';
 
-export const COPILOT_AUTH_STORAGE_KEY = 'magpie-copilot-auth';
+export const COPILOT_AUTH_STORAGE_KEY = 'vesper-copilot-auth';
+export const LEGACY_COPILOT_AUTH_STORAGE_KEY = 'magpie-copilot-auth';
 
 interface CopilotMessageResponse {
   configured?: boolean;
@@ -114,12 +115,12 @@ function subscribeCopilotStorage(handlers: {
 }): () => void {
   const onChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
     if (area !== 'local') return;
-    const authChange = changes[COPILOT_AUTH_STORAGE_KEY];
+    const authChange = changes[COPILOT_AUTH_STORAGE_KEY] ?? changes[LEGACY_COPILOT_AUTH_STORAGE_KEY];
     if (authChange) {
       const nextAuth = authChange.newValue as { accessToken?: string } | undefined;
       handlers.onAuthChanged(Boolean(nextAuth?.accessToken));
     }
-    const pendingChange = changes[COPILOT_PENDING_KEY];
+    const pendingChange = changes[COPILOT_PENDING_KEY] ?? changes[LEGACY_COPILOT_PENDING_KEY];
     if (pendingChange) {
       const nextPending = (pendingChange.newValue as CopilotPendingAuth | undefined) || null;
       handlers.onPending(nextPending, !authChange);

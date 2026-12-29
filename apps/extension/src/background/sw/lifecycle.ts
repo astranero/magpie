@@ -5,6 +5,7 @@
 import { resumePendingEmbeds } from '../../lib/db';
 import { ensureOffscreen as ensureOffscreenDoc, recreateOffscreen } from '../../lib/pdf-parser';
 import { setEnsureOffscreen, setRecreateOffscreen, sendToOffscreen } from '../../lib/offscreen-client';
+import { migrateChromeStorageKeys } from '../../lib/storage-migration';
 import { crumb, dumpCrashLog, installCrashHandlers, installCrumbReceiver } from '../../lib/crash-log';
 import {
   sidePanelOpen,
@@ -194,6 +195,7 @@ export async function syncNetObserverRegistration(explicitEnabled?: boolean): Pr
 function registerStartupTasks(): void {
   setEnsureOffscreen(ensureOffscreenDoc);
   setRecreateOffscreen(recreateOffscreen);
+  void migrateChromeStorageKeys().catch(() => {});
   void hydrateSidePanelOpen();
   void sweepStaleOpfsImports();
   startOffscreenHealthCheck();
@@ -202,8 +204,8 @@ function registerStartupTasks(): void {
 
   installCrashHandlers('sw');
   installCrumbReceiver();
-  dumpCrashLog('[Magpie crashlog]').catch(() => {});
-  console.log(`[Magpie] service worker started — build ${__BUILD_STAMP__}`);
+  dumpCrashLog('[Vesper crashlog]').catch(() => {});
+  console.log(`[Vesper] service worker started — build ${__BUILD_STAMP__}`);
   crumb('sw', 'service worker started', { build: __BUILD_STAMP__ });
 
   setTimeout(() => {
@@ -260,7 +262,7 @@ function registerInstallAndAlarmHandlers(): void {
     chrome.alarms.create('sync-workspace', { periodInMinutes: 5 });
     const storage = await chrome.storage.local.get(['driveFolderName']);
     if (storage.driveFolderName === 'AI Research Assistant') {
-      await chrome.storage.local.set({ driveFolderName: 'Magpie' });
+      await chrome.storage.local.set({ driveFolderName: 'Vesper' });
     }
   });
 

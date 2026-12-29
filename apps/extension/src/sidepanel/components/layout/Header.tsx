@@ -1,16 +1,36 @@
 import React, { useEffect, useRef } from 'react';
-import { Edit2, Trash2, PanelRightClose } from 'lucide-react';
-import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '../../../components/ui/select';
+import { useTranslation } from 'react-i18next';
+import {
+  Edit2,
+  Library,
+  MessageSquare,
+  PanelRightClose,
+  SlidersHorizontal,
+  Trash2,
+} from 'lucide-react';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from '../../../components/ui/select';
 import { Project, View } from '../../types';
 import { isImeComposing } from '../../../lib/ime';
-import { MagpieMark } from '../BrandMark';
+import { VesperMark } from '../BrandMark';
 
-interface HeaderProps {
+export interface HeaderProps {
   view: View;
+  setView?: (view: View) => void;
   editingProjectId: string;
   activeProjectId: string;
   projects: Project[];
   confirmDeleteProjectId: string | null;
+  activeSourceCount?: number;
+  researching?: Record<string, boolean>;
+  chatScrollTopRef?: React.MutableRefObject<number | null>;
+  chatScrollToBottomRef?: React.MutableRefObject<(() => void) | null>;
   setEditingProjectId: (val: string) => void;
   setActiveProjectId: (val: string) => void;
   handleProjectRenameSubmit: (val: string) => void;
@@ -22,23 +42,114 @@ const CollapsePanelButton: React.FC = () => (
   <button
     type="button"
     onClick={() => window.close()}
-    className="p-1.5 text-muted-foreground hover:text-foreground hover:bg-accent rounded-lg transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    className="h-7 w-7 inline-flex items-center justify-center text-muted-foreground/80 hover:text-foreground hover:bg-accent/80 rounded-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     title="Collapse side panel"
     aria-label="Collapse side panel"
   >
-    <PanelRightClose size={15} />
+    <PanelRightClose size={14} />
   </button>
 );
 
-const SettingsHeader: React.FC = () => (
-  <header className="card-rule flex items-center justify-between px-3.5 py-2.5 bg-card gap-2 shrink-0">
-    <div className="flex items-center gap-2 min-w-0">
-      <MagpieMark size={18} className="shrink-0" />
-      <span className="text-sm font-semibold text-foreground truncate">Settings</span>
-    </div>
-    <CollapsePanelButton />
-  </header>
+function navIconClass(active: boolean): string {
+  const tone = active
+    ? 'bg-card text-foreground shadow-sm border border-border/70'
+    : 'text-muted-foreground hover:text-foreground border border-transparent';
+  return `relative h-6 inline-flex items-center justify-center gap-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${tone}`;
+}
+
+const ResearchPulseDot: React.FC = () => (
+  <span className="absolute top-0.5 right-0.5 flex h-1.5 w-1.5" aria-label="Research running">
+    <span className="animate-ping motion-reduce:animate-none absolute inline-flex h-full w-full rounded-full bg-primary opacity-75" />
+    <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-primary" />
+  </span>
 );
+
+const SourcesNavButton: React.FC<{
+  active: boolean;
+  label: string;
+  count: number;
+  onClick: () => void;
+}> = ({ active, label, count, onClick }) => {
+  const aria = count > 0 ? `${label} (${count})` : label;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-current={active ? 'page' : undefined}
+      aria-label={aria}
+      title={aria}
+      className={`${navIconClass(active)} ${count > 0 ? 'px-2' : 'w-7'}`}
+    >
+      <Library size={12} aria-hidden="true" />
+      {count > 0 && (
+        <span className="text-[10.5px] font-mono font-medium tabular-nums leading-none">
+          {count}
+        </span>
+      )}
+    </button>
+  );
+};
+
+const TopNavSwitch: React.FC<{
+  view: View;
+  setView?: (view: View) => void;
+  activeProjectId: string;
+  activeSourceCount: number;
+  researching?: Record<string, boolean>;
+  chatScrollTopRef?: React.MutableRefObject<number | null>;
+  chatScrollToBottomRef?: React.MutableRefObject<(() => void) | null>;
+}> = (p) => {
+  const { t } = useTranslation();
+  if (!p.setView) return null;
+
+  const isResearching = Boolean(p.activeProjectId && p.researching?.[p.activeProjectId]);
+  const isChat = p.view === 'chat' || p.view === 'flashcards';
+  const isSources = p.view === 'lore' || p.view === 'document';
+  const isSettings = p.view === 'settings';
+
+  const openChat = () => {
+    if (p.chatScrollTopRef) p.chatScrollTopRef.current = null;
+    p.setView?.('chat');
+    p.chatScrollToBottomRef?.current?.();
+  };
+
+  return (
+    <nav
+      aria-label="Primary navigation"
+      className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-muted/75 border border-border/60 shrink-0"
+    >
+      <button
+        type="button"
+        onClick={openChat}
+        aria-current={isChat ? 'page' : undefined}
+        aria-label={t('nav.chat')}
+        title={t('nav.chat')}
+        className={`${navIconClass(isChat)} w-7`}
+      >
+        <MessageSquare size={12} aria-hidden="true" />
+        {isResearching && <ResearchPulseDot />}
+      </button>
+
+      <SourcesNavButton
+        active={isSources}
+        label={t('nav.lore')}
+        count={p.activeSourceCount}
+        onClick={() => p.setView?.('lore')}
+      />
+
+      <button
+        type="button"
+        onClick={() => p.setView?.('settings')}
+        aria-current={isSettings ? 'page' : undefined}
+        aria-label={t('nav.config')}
+        title={t('nav.config')}
+        className={`${navIconClass(isSettings)} w-7`}
+      >
+        <SlidersHorizontal size={12} aria-hidden="true" />
+      </button>
+    </nav>
+  );
+};
 
 const ProjectRenameInput: React.FC<{
   defaultValue: string;
@@ -51,7 +162,7 @@ const ProjectRenameInput: React.FC<{
       autoFocus
       type="text"
       aria-label="Workspace name"
-      className="flex h-8 w-full rounded-lg border border-primary/50 bg-background px-2.5 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/15"
+      className="flex h-7 w-full rounded-md border border-primary/50 bg-card px-2 text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
       defaultValue={defaultValue}
       onBlur={e => {
         if (settledRef.current) return;
@@ -59,8 +170,6 @@ const ProjectRenameInput: React.FC<{
       }}
       dir="auto"
       onKeyDown={e => {
-        // Enter while an IME is composing confirms a candidate, not the
-        // rename — submitting there saves a half-typed workspace name.
         if (isImeComposing(e)) return;
         if (e.key === 'Enter') {
           e.preventDefault();
@@ -82,17 +191,17 @@ const DeleteWorkspaceButton: React.FC<{
   onDelete: () => void;
 }> = ({ confirming, onDelete }) => {
   const toneClass = confirming
-    ? 'text-destructive bg-destructive/10 hover:bg-destructive hover:text-destructive-foreground'
-    : 'text-muted-foreground hover:text-destructive';
+    ? 'px-1.5 text-[10px] font-medium text-destructive bg-destructive/12 hover:bg-destructive hover:text-destructive-foreground'
+    : 'w-6 text-muted-foreground/65 hover:text-destructive hover:bg-destructive/10';
   return (
     <button
       type="button"
-      className={`shrink-0 px-2 py-1 text-xs font-medium rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${toneClass}`}
+      className={`h-6 inline-flex items-center justify-center shrink-0 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${toneClass}`}
       onClick={onDelete}
       title={confirming ? 'Click again to confirm delete' : 'Delete workspace'}
       aria-label={confirming ? 'Confirm workspace deletion' : 'Delete workspace'}
     >
-      {confirming ? 'Delete?' : <Trash2 size={14} />}
+      {confirming ? 'Delete?' : <Trash2 size={12} />}
     </button>
   );
 };
@@ -118,7 +227,7 @@ const WorkspacePickerBar: React.FC<{
   onStartRename,
   onDeleteProject,
 }) => (
-  <div className="flex items-center flex-1 min-w-0 gap-0.5 rounded-lg hover:bg-accent/70 transition-colors">
+  <div className="group/ws flex items-center flex-1 min-w-0 gap-0.5">
     <Select
       value={activeProjectId || ''}
       onValueChange={(val) => {
@@ -127,36 +236,87 @@ const WorkspacePickerBar: React.FC<{
         else onSelectProject(val as string);
       }}
     >
-      <SelectTrigger className="h-8 border-none shadow-none bg-transparent hover:bg-transparent focus:ring-0 p-0 px-2 min-w-0 w-full text-sm font-semibold">
-        <SelectValue placeholder="Select a workspace…" className="min-w-0 truncate block">
-          {activeTitle || 'Select a workspace…'}
+      <SelectTrigger className="h-7 border-none shadow-none bg-transparent hover:bg-accent/70 focus:ring-0 px-1.5 min-w-0 max-w-full text-[13px] font-medium tracking-[-0.01em] rounded-md gap-1">
+        <SelectValue placeholder="Workspace…" className="min-w-0 truncate block">
+          {activeTitle || 'Workspace…'}
         </SelectValue>
       </SelectTrigger>
       <SelectContent className="border border-border rounded-lg shadow-card">
         {projects.map(p => (
-          <SelectItem key={p.id} value={p.id} className="rounded-md text-sm">{p.title}</SelectItem>
+          <SelectItem key={p.id} value={p.id} className="rounded-md text-xs">{p.title}</SelectItem>
         ))}
         <SelectSeparator className="bg-border" />
-        <SelectItem value="new" className="text-primary font-medium rounded-md text-sm">+ New workspace</SelectItem>
+        <SelectItem value="new" className="text-primary font-medium rounded-md text-xs">+ New workspace</SelectItem>
       </SelectContent>
     </Select>
     {activeProjectId && (
-      <button
-        ref={renameBtnRef}
-        type="button"
-        className="text-muted-foreground hover:text-primary shrink-0 p-2 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        onClick={onStartRename}
-        title="Rename Workspace"
-        aria-label="Rename workspace"
+      <div
+        className={`flex items-center gap-0.5 shrink-0 transition-opacity ${
+          confirmDelete
+            ? 'opacity-100'
+            : 'opacity-0 w-0 overflow-hidden group-hover/ws:opacity-100 group-hover/ws:w-auto group-hover/ws:overflow-visible group-focus-within/ws:opacity-100 group-focus-within/ws:w-auto group-focus-within/ws:overflow-visible'
+        }`}
       >
-        <Edit2 size={14} />
-      </button>
-    )}
-    {activeProjectId && projects.length > 1 && (
-      <DeleteWorkspaceButton confirming={confirmDelete} onDelete={onDeleteProject} />
+        <button
+          ref={renameBtnRef}
+          type="button"
+          className="h-6 w-6 inline-flex items-center justify-center text-muted-foreground/75 hover:text-foreground hover:bg-accent/80 shrink-0 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={onStartRename}
+          title="Rename workspace"
+          aria-label="Rename workspace"
+        >
+          <Edit2 size={11} />
+        </button>
+        {projects.length > 1 && (
+          <DeleteWorkspaceButton confirming={confirmDelete} onDelete={onDeleteProject} />
+        )}
+      </div>
     )}
   </div>
 );
+
+const HeaderLeftSlot: React.FC<{
+  props: HeaderProps;
+  activeTitle?: string;
+  renameBtnRef: React.RefObject<HTMLButtonElement>;
+  restoreFocusRef: React.MutableRefObject<boolean>;
+}> = ({ props, activeTitle, renameBtnRef, restoreFocusRef }) => {
+  if (props.view === 'settings') {
+    return (
+      <span className="text-[13px] font-semibold tracking-[-0.01em] text-foreground truncate px-1">
+        Settings
+      </span>
+    );
+  }
+  if (props.editingProjectId) {
+    return (
+      <ProjectRenameInput
+        defaultValue={activeTitle || ''}
+        onSubmit={(val, restoreFocus) => {
+          restoreFocusRef.current = restoreFocus;
+          props.handleProjectRenameSubmit(val);
+        }}
+        onCancel={() => {
+          restoreFocusRef.current = true;
+          props.setEditingProjectId('');
+        }}
+      />
+    );
+  }
+  return (
+    <WorkspacePickerBar
+      activeProjectId={props.activeProjectId}
+      activeTitle={activeTitle}
+      projects={props.projects}
+      confirmDelete={props.confirmDeleteProjectId === props.activeProjectId}
+      renameBtnRef={renameBtnRef}
+      onSelectProject={props.setActiveProjectId}
+      onCreateProject={props.createNewProject}
+      onStartRename={() => props.setEditingProjectId(props.activeProjectId)}
+      onDeleteProject={props.deleteProject}
+    />
+  );
+};
 
 export const Header: React.FC<HeaderProps> = (props) => {
   const renameBtnRef = useRef<HTMLButtonElement>(null);
@@ -169,37 +329,34 @@ export const Header: React.FC<HeaderProps> = (props) => {
     }
   }, [props.editingProjectId]);
 
-  if (props.view === 'settings') return <SettingsHeader />;
   const activeTitle = props.projects.find(p => p.id === props.activeProjectId)?.title;
+
   return (
-    <header className="card-rule flex items-center px-3.5 py-2.5 bg-card gap-2 shrink-0">
-      <MagpieMark size={18} className="shrink-0" />
-      {props.editingProjectId ? (
-        <ProjectRenameInput
-          defaultValue={activeTitle || ''}
-          onSubmit={(val, restoreFocus) => {
-            restoreFocusRef.current = restoreFocus;
-            props.handleProjectRenameSubmit(val);
-          }}
-          onCancel={() => {
-            restoreFocusRef.current = true;
-            props.setEditingProjectId('');
-          }}
-        />
-      ) : (
-        <WorkspacePickerBar
-          activeProjectId={props.activeProjectId}
+    <header className="h-[42px] flex items-center justify-between px-2.5 bg-background/90 backdrop-blur-md border-b border-border/70 gap-1.5 shrink-0 z-20">
+      <div className="flex items-center gap-1.5 flex-1 min-w-0">
+        <VesperMark size={16} className="shrink-0 text-primary" />
+        <HeaderLeftSlot
+          props={props}
           activeTitle={activeTitle}
-          projects={props.projects}
-          confirmDelete={props.confirmDeleteProjectId === props.activeProjectId}
           renameBtnRef={renameBtnRef}
-          onSelectProject={props.setActiveProjectId}
-          onCreateProject={props.createNewProject}
-          onStartRename={() => props.setEditingProjectId(props.activeProjectId)}
-          onDeleteProject={props.deleteProject}
+          restoreFocusRef={restoreFocusRef}
         />
+      </div>
+
+      {!props.editingProjectId && (
+        <div className="flex items-center gap-1 shrink-0">
+          <TopNavSwitch
+            view={props.view}
+            setView={props.setView}
+            activeProjectId={props.activeProjectId}
+            activeSourceCount={props.activeSourceCount ?? 0}
+            researching={props.researching}
+            chatScrollTopRef={props.chatScrollTopRef}
+            chatScrollToBottomRef={props.chatScrollToBottomRef}
+          />
+          <CollapsePanelButton />
+        </div>
       )}
-      {!props.editingProjectId && <CollapsePanelButton />}
     </header>
   );
 };

@@ -16,12 +16,12 @@ import type { SettingsViewProps } from './settings/types';
 
 function SectionGroupHeader({ title, subtitle }: { title: string; subtitle?: string }) {
   return (
-    <div className="px-4 pt-4 pb-1">
-      <h2 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+    <div className="px-4 pt-5 pb-1.5">
+      <h2 className="text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/85">
         {title}
       </h2>
       {subtitle && (
-        <p className="text-[10px] text-muted-foreground/80 mt-0.5 leading-snug">{subtitle}</p>
+        <p className="text-[11px] text-muted-foreground/75 mt-0.5 leading-snug">{subtitle}</p>
       )}
     </div>
   );
@@ -138,7 +138,7 @@ function AppSettingsGroup() {
       <Section
         id="appearance"
         title="Appearance"
-        subtitle="Pick a palette. Village and Ghibli are illustrated light themes."
+        subtitle="Obsidian dark, crisp daylight, or follow your OS."
       >
         <AppearanceSection />
       </Section>

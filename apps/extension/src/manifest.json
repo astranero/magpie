@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Magpie",
+  "name": "Vesper",
   "version": "2.0.0",
-  "description": "Magpie collects your research like a clever bird \u2014 your personal treasure trove of knowledge to search and chat with. GitHub Copilot SSO or your own API key.",
+  "description": "Vesper — your local-first AI research companion. Capture pages & PDFs, search locally, and get grounded, cited answers. GitHub Copilot SSO or your own API key.",
   "permissions": [
     "sidePanel",
     "activeTab",
@@ -45,7 +45,7 @@
     "default_path": "sidepanel.html"
   },
   "action": {
-    "default_title": "Magpie",
+    "default_title": "Vesper",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
@@ -66,11 +66,11 @@
   "commands": {
     "_execute_action": {
       "suggested_key": {
-        "default": "Alt+M",
-        "mac": "Alt+M"
+        "default": "Alt+V",
+        "mac": "Alt+V"
       },
-      "description": "Toggle the Magpie side panel"
+      "description": "Toggle the Vesper side panel"
     }
   },
-  "short_name": "Magpie"
+  "short_name": "Vesper"
 }

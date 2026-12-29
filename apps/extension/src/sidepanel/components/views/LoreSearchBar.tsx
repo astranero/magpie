@@ -137,15 +137,15 @@ export const LoreSearchBar: React.FC<{
   searchError?: boolean;
   onDocumentClick: (id: string, anchorId?: string) => void;
 }> = ({ searchQuery, setSearchQuery, placeholder, searching, searchHits, searchError, onDocumentClick }) => (
-  <div className="px-4 py-2 border-b border-border bg-card shrink-0">
+  <div className="px-3 py-1.5 border-b border-border/60 bg-transparent shrink-0">
     <div className="relative flex items-center">
-      <Search size={13} className="absolute left-2.5 text-muted-foreground pointer-events-none" aria-hidden="true" />
+      <Search size={13} className="absolute left-2.5 text-muted-foreground/80 pointer-events-none" aria-hidden="true" />
       <input
         type="text"
         value={searchQuery}
         onChange={e => setSearchQuery(e.target.value)}
         placeholder={placeholder}
-        className="w-full h-8 rounded-md border border-border bg-background pl-8 pr-7 text-xs font-mono placeholder:text-muted-foreground focus:outline-none focus:border-primary"
+        className="w-full h-8 rounded-lg border border-border/75 bg-card/80 pl-8 pr-7 text-xs placeholder:text-muted-foreground/75 focus:outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/15 transition-all"
         aria-label="Search library"
       />
       {searchQuery && (

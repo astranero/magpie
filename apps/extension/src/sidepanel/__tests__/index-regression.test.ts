@@ -61,18 +61,6 @@ function hslToRgb(h: number, s: number, l: number): [number, number, number] {
   return [f(0), f(8), f(4)];
 }
 
-function compositeRgb(
-  fg: [number, number, number],
-  alpha: number,
-  bg: [number, number, number],
-): [number, number, number] {
-  return [
-    fg[0] * alpha + bg[0] * (1 - alpha),
-    fg[1] * alpha + bg[1] * (1 - alpha),
-    fg[2] * alpha + bg[2] * (1 - alpha),
-  ];
-}
-
 function relativeLuminance([r, g, b]: [number, number, number]): number {
   const lin = (c: number) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
   return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
@@ -93,33 +81,37 @@ function parseHslVar(block: string, varName: string): [number, number, number] {
   return hslToRgb(Number(m![1]), Number(m![2]), Number(m![3]));
 }
 
-describe('sidepanel/index.css Ghibli contrast & magpie eye theming (XC-14-XC14-02, FILE-26-FILE-26-8)', () => {
-  it('XC-14-XC14-02: .ghibli --primary and --destructive meet WCAG 2.1 AA (>= 4.5:1) over sky and meadow gradients', () => {
+describe('sidepanel/index.css Vesper WCAG AA contrast & pulse indicator theming (XC-14-XC14-02, FILE-26-FILE-26-8)', () => {
+  it('XC-14-XC14-02: both Obsidian Dark (.dark) and Crisp Daylight (:root) meet WCAG 2.1 AA (>= 4.5:1)', () => {
     const css = readFileSync(indexCssPath, 'utf8');
-    const ghibliBlock = css.match(/\.ghibli\s*\{([\s\S]*?)\n\s*\}/)?.[1] ?? '';
-    expect(ghibliBlock.length).toBeGreaterThan(0);
+    const lightBlock = css.match(/:root\s*\{([\s\S]*?)\n\s*\}/)?.[1] ?? '';
+    const darkBlock = css.match(/\.dark\s*\{([\s\S]*?)\n\s*\}/)?.[1] ?? '';
+    expect(lightBlock.length).toBeGreaterThan(0);
+    expect(darkBlock.length).toBeGreaterThan(0);
 
-    const bg = parseHslVar(ghibliBlock, '--background');
-    const primary = parseHslVar(ghibliBlock, '--primary');
-    const primaryFg = parseHslVar(ghibliBlock, '--primary-foreground');
-    const destructive = parseHslVar(ghibliBlock, '--destructive');
-    const destructiveFg = parseHslVar(ghibliBlock, '--destructive-foreground');
+    for (const [label, block] of [['light', lightBlock], ['dark', darkBlock]] as const) {
+      const bg = parseHslVar(block, '--background');
+      const card = parseHslVar(block, '--card');
+      const fg = parseHslVar(block, '--foreground');
+      const mutedFg = parseHslVar(block, '--muted-foreground');
+      const primary = parseHslVar(block, '--primary');
+      const primaryFg = parseHslVar(block, '--primary-foreground');
+      const destructive = parseHslVar(block, '--destructive');
+      const destructiveFg = parseHslVar(block, '--destructive-foreground');
 
-    const skyOverlay = compositeRgb(hslToRgb(203, 62, 82), 0.75, bg);
-    const meadowOverlay = compositeRgb(hslToRgb(140, 38, 74), 0.5, bg);
-
-    expect(contrastRatio(primary, skyOverlay)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(primary, meadowOverlay)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(primary, primaryFg)).toBeGreaterThanOrEqual(4.5);
-
-    expect(contrastRatio(destructive, skyOverlay)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(destructive, meadowOverlay)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(destructive, destructiveFg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(fg, bg), `${label} fg/bg`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(mutedFg, bg), `${label} mutedFg/bg`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(mutedFg, card), `${label} mutedFg/card`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(primary, bg), `${label} primary/bg`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(primary, primaryFg), `${label} primary/primaryFg`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(destructive, bg), `${label} destructive/bg`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(destructive, destructiveFg), `${label} destructive/destructiveFg`).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
-  it('FILE-26-FILE-26-8: defines .magpie-eye with --background default and --ink-panel inside .ink-panel', () => {
+  it('FILE-26-FILE-26-8: defines .vesper-pulse-core with --background default and --ink-panel inside .ink-panel', () => {
     const css = readFileSync(indexCssPath, 'utf8');
-    expect(css).toMatch(/\.magpie-eye\s*\{\s*fill:\s*hsl\(var\(--background\)\);/);
-    expect(css).toMatch(/\.ink-panel\s+\.magpie-eye\s*\{\s*fill:\s*hsl\(var\(--ink-panel\)\);/);
+    expect(css).toMatch(/\.vesper-pulse-core\s*\{\s*fill:\s*hsl\(var\(--background\)\);/);
+    expect(css).toMatch(/\.ink-panel\s+\.vesper-pulse-core\s*\{\s*fill:\s*hsl\(var\(--ink-panel\)\);/);
   });
 });

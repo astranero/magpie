@@ -9,6 +9,9 @@ vi.mock('../../../components/ui/button', () => ({
 }));
 vi.mock('../chat/ChatContextBar', () => ({
   ChatContextBar: () => null,
+  ClearChatButton: () => null,
+  EndpointBadge: () => null,
+  PageContextToggle: () => null,
 }));
 vi.mock('../chat/ErrorRecovery', () => ({
   ErrorRecovery: () => null,

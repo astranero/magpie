@@ -227,7 +227,7 @@ async function openWorkspaceLore(page: Page, workspaceTitle: string) {
   await picker.click();
   await page.getByRole('option', { name: workspaceTitle, exact: true }).click();
   await expect(picker).toContainText(workspaceTitle, { timeout: 10000 });
-  await page.getByRole('button', { name: /lore/i }).first().click();
+  await page.locator('header nav').getByRole('button', { name: /sources/i }).click();
 }
 
 test('UI click-through: chip in a saved report opens the source doc at the cited passage', async () => {

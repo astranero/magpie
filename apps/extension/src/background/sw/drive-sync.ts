@@ -79,7 +79,7 @@ async function verifyCachedFolder(
 
 async function findFolder(auth: DriveAuthSession): Promise<{ id: string | null; folderName: string }> {
   const storage = await chrome.storage.local.get(['driveFolderName', 'driveFolderId']);
-  const folderName = (storage.driveFolderName as string) || 'Magpie';
+  const folderName = (storage.driveFolderName as string) || 'Vesper';
 
   if (storage.driveFolderId) {
     const valid = await verifyCachedFolder(auth, storage.driveFolderId as string, folderName);

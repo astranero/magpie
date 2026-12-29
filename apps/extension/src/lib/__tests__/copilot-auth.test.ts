@@ -193,7 +193,7 @@ describe('getValidCopilotToken — single-flight locking and sign-out safety', (
     expect(t1).toBe('fresh-session-tok');
     expect(t2).toBe('fresh-session-tok');
     expect(t3).toBe('fresh-session-tok');
-    expect((backing['magpie-copilot-auth'] as { sessionToken: string }).sessionToken).toBe('fresh-session-tok');
+    expect((backing['vesper-copilot-auth'] as { sessionToken: string }).sessionToken).toBe('fresh-session-tok');
   });
 
   it('does not resurrect a signed-out session when signOutCopilot runs while refresh is in flight', async () => {

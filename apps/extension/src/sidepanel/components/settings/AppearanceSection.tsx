@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Monitor, Moon, Sun } from 'lucide-react';
 import {
   UI_LANGUAGE_STORAGE_KEY,
   normalizeLanguagePref,
@@ -13,52 +14,39 @@ import {
   THEME_STORAGE_KEY,
   THEME_CHANGED_EVENT,
   getThemeLabel,
-  readThemePref,
+  loadStoredThemePref,
   type ThemePref,
 } from '../../../lib/theme';
 
-const THEME_SWATCH_DOTS: Record<ThemePref, [string, string, string]> = {
-  system: ['hsl(210 33% 98%)', 'hsl(228 24% 8%)', 'hsl(200 85% 34%)'],
-  light: ['hsl(210 33% 98%)', 'hsl(200 85% 34%)', 'hsl(262 65% 56%)'],
-  dark: ['hsl(228 24% 8%)', 'hsl(197 75% 58%)', 'hsl(262 70% 68%)'],
-  village: ['hsl(38 42% 95%)', 'hsl(145 26% 34%)', 'hsl(345 48% 62%)'],
-  ghibli: ['hsl(196 52% 95%)', 'hsl(203 58% 39%)', 'hsl(43 82% 55%)'],
+const THEME_PREVIEW: Record<ThemePref, { bg: string; surface: string; accent: string }> = {
+  dark:   { bg: '#0D0E12', surface: '#181B22', accent: '#808FFF' },
+  light:  { bg: '#F8F9FB', surface: '#FFFFFF', accent: '#3B4BD8' },
+  system: { bg: 'linear-gradient(135deg, #0D0E12 50%, #F8F9FB 50%)', surface: '#181B22', accent: '#7B8AFF' },
 };
 
-function loadInitialTheme(): ThemePref {
-  try {
-    return readThemePref(localStorage.getItem(THEME_STORAGE_KEY));
-  } catch {
-    return 'system';
-  }
-}
+const THEME_ICON: Record<ThemePref, typeof Moon> = {
+  dark: Moon,
+  light: Sun,
+  system: Monitor,
+};
 
-/** Three dots of each palette — background, primary, signature rule. */
-function ThemeSwatch({ theme }: { theme: ThemePref }) {
-  // Literal colors, not tokens: a swatch must show the palette you are NOT
-  // currently in, so it cannot read var(--primary) off the live theme.
+function ThemeMiniPreview({ theme }: { theme: ThemePref }) {
+  const palette = THEME_PREVIEW[theme];
   return (
-    <span className="inline-flex" aria-hidden="true">
-      {THEME_SWATCH_DOTS[theme].map((c, i) => (
-        <span
-          key={i}
-          className="h-2.5 w-2.5 rounded-full border border-foreground/15"
-          style={{ background: c, marginLeft: i ? -3 : 0 }}
-        />
-      ))}
+    <span
+      aria-hidden="true"
+      className="relative flex h-6 w-full items-center justify-between rounded-md border border-foreground/10 px-1.5 overflow-hidden"
+      style={{ background: palette.bg }}
+    >
+      <span
+        className="h-1.5 w-6 rounded-full opacity-80"
+        style={{ background: theme === 'light' ? '#151823' : '#EAECF0' }}
+      />
+      <span className="h-2 w-2 rounded-full" style={{ background: palette.accent }} />
     </span>
   );
 }
 
-/**
- * Theme picker. The preference has existed (and been applied on boot) all
- * along, but nothing ever WROTE it — so the app silently followed the OS and
- * the light/dark tokens were unreachable. This is the missing writer.
- *
- * Self-contained on purpose: it owns its own storage read/write and notifies
- * the applier in main.tsx by event, so no theme state has to be threaded
- * through SettingsView's already-large prop surface.
- */
 function getNextRadioIndex(key: string, current: number, count: number): number | null {
   if (key === 'ArrowRight' || key === 'ArrowDown') return (current + 1) % count;
   if (key === 'ArrowLeft' || key === 'ArrowUp') return (current - 1 + count) % count;
@@ -133,7 +121,7 @@ function LanguagePicker() {
   const { langPref, chooseLanguage } = useLanguagePreferenceState();
 
   return (
-    <div className="space-y-1.5 pt-2 border-t border-border/60">
+    <div className="space-y-2 pt-3 border-t border-border/60">
       <div className="text-xs font-medium text-foreground">{t('settings.language')}</div>
       <div role="group" aria-label={t('settings.language')} className="grid grid-cols-3 gap-1.5">
         {LANGUAGE_OPTIONS.map((opt) => {
@@ -144,10 +132,10 @@ function LanguagePicker() {
               type="button"
               aria-pressed={active}
               onClick={() => chooseLanguage(opt.value)}
-              className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                 active
-                  ? 'border-primary bg-primary/5 text-foreground'
-                  : 'border-border text-muted-foreground hover:bg-accent hover:text-foreground'
+                  ? 'border-primary/70 bg-primary/10 text-foreground'
+                  : 'border-border/75 bg-card/60 text-muted-foreground hover:bg-accent hover:text-foreground'
               }`}
             >
               {opt.value === 'auto' ? t('settings.languageAuto') : opt.label}
@@ -159,9 +147,54 @@ function LanguagePicker() {
   );
 }
 
+function ThemeCardButton({
+  themeOpt,
+  active,
+  label,
+  buttonRef,
+  onSelect,
+  onKeyDown,
+}: {
+  themeOpt: ThemePref;
+  active: boolean;
+  label: string;
+  buttonRef: (el: HTMLButtonElement | null) => void;
+  onSelect: () => void;
+  onKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => void;
+}) {
+  const Icon = THEME_ICON[themeOpt];
+  return (
+    <button
+      ref={buttonRef}
+      type="button"
+      role="radio"
+      aria-checked={active}
+      tabIndex={active ? 0 : -1}
+      onClick={onSelect}
+      onKeyDown={onKeyDown}
+      className={`flex flex-col items-start gap-2 rounded-xl border p-2.5 text-left transition-all ${
+        active
+          ? 'border-primary/75 bg-primary/10 shadow-sm'
+          : 'border-border/75 bg-card/60 hover:bg-accent/70 hover:border-border'
+      }`}
+    >
+      <ThemeMiniPreview theme={themeOpt} />
+      <div className="space-y-0.5 w-full min-w-0">
+        <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+          <Icon size={11} className={active ? 'text-primary' : 'text-muted-foreground'} aria-hidden="true" />
+          <span className="truncate">{label}</span>
+        </span>
+        <span className="block text-[10px] text-muted-foreground truncate">
+          {THEME_LABELS[themeOpt].hint}
+        </span>
+      </div>
+    </button>
+  );
+}
+
 export function AppearanceSection() {
   const { t } = useTranslation();
-  const [theme, setTheme] = useState<ThemePref>(loadInitialTheme);
+  const [theme, setTheme] = useState<ThemePref>(() => loadStoredThemePref());
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const choose = (next: ThemePref) => {
@@ -184,33 +217,18 @@ export function AppearanceSection() {
 
   return (
     <div className="space-y-3">
-      <div role="radiogroup" aria-label={t('settings.theme')} className="grid grid-cols-2 gap-2">
-        {THEMES.map((themeOpt, idx) => {
-          const active = theme === themeOpt;
-          return (
-            <button
-              key={themeOpt}
-              ref={(el) => { buttonRefs.current[idx] = el; }}
-              type="button"
-              role="radio"
-              aria-checked={active}
-              tabIndex={active ? 0 : -1}
-              onClick={() => choose(themeOpt)}
-              onKeyDown={(e) => handleKeyDown(e, idx)}
-              className={`flex flex-col items-start gap-1 rounded-md border px-3 py-2 text-left transition-colors ${
-                active ? 'border-primary bg-primary/5' : 'border-border hover:bg-accent'
-              }`}
-            >
-              <span className="flex items-center gap-1.5 text-xs font-medium">
-                <ThemeSwatch theme={themeOpt} />
-                {getThemeLabel(themeOpt, t)}
-              </span>
-              <span className="text-[10px] font-mono text-muted-foreground leading-normal">
-                {THEME_LABELS[themeOpt].hint}
-              </span>
-            </button>
-          );
-        })}
+      <div role="radiogroup" aria-label={t('settings.theme')} className="grid grid-cols-3 gap-2">
+        {THEMES.map((themeOpt, idx) => (
+          <ThemeCardButton
+            key={themeOpt}
+            themeOpt={themeOpt}
+            active={theme === themeOpt}
+            label={getThemeLabel(themeOpt, t)}
+            buttonRef={(el) => { buttonRefs.current[idx] = el; }}
+            onSelect={() => choose(themeOpt)}
+            onKeyDown={(e) => handleKeyDown(e, idx)}
+          />
+        ))}
       </div>
       <LanguagePicker />
     </div>

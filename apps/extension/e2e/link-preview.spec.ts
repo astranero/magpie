@@ -88,8 +88,8 @@ test('/follow previews a link in-panel and captures it to the workspace', async 
   await expect(page.getByText('Captured to workspace')).toBeVisible({ timeout: 20_000 });
   await page.getByRole('button', { name: /^close$/i }).click();
 
-  // The captured page is now a workspace document in Lore
-  await page.getByRole('button', { name: /lore/i }).click();
+  // The captured page is now a workspace document in Sources
+  await page.locator('header nav').getByRole('button', { name: /sources/i }).click();
   await expect(page.getByText('The Winter Habits of Magpies').first()).toBeVisible({ timeout: 10_000 });
 
   await page.close();

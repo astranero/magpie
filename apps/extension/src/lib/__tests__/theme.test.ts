@@ -1,48 +1,65 @@
 import { describe, it, expect } from 'vitest';
-import { getThemeLabel, readThemePref, resolveTheme, sceneOf, THEMES, THEME_LABELS, SCENE_THEMES } from '../theme';
+import {
+  getThemeLabel,
+  LEGACY_THEME_STORAGE_KEY,
+  loadStoredThemePref,
+  readThemePref,
+  resolveTheme,
+  THEMES,
+  THEME_LABELS,
+  THEME_STORAGE_KEY,
+} from '../theme';
 
 describe('readThemePref', () => {
   it('accepts every declared theme', () => {
     for (const t of THEMES) expect(readThemePref(t)).toBe(t);
   });
 
-  it('falls back to system for absent or unknown values', () => {
-    // A stale key from an older build must not wedge the panel in no-theme land.
-    expect(readThemePref(null)).toBe('system');
-    expect(readThemePref(undefined)).toBe('system');
-    expect(readThemePref('')).toBe('system');
-    expect(readThemePref('sepia')).toBe('system');
+  it('defaults to dark (dark-first) for absent or unknown values', () => {
+    expect(readThemePref(null)).toBe('dark');
+    expect(readThemePref(undefined)).toBe('dark');
+    expect(readThemePref('')).toBe('dark');
+    expect(readThemePref('sepia')).toBe('dark');
+  });
+
+  it('migrates legacy Magpie illustrated light palettes (village, ghibli) safely to light', () => {
+    expect(readThemePref('village')).toBe('light');
+    expect(readThemePref('ghibli')).toBe('light');
+  });
+});
+
+describe('loadStoredThemePref', () => {
+  function memStorage(seed: Record<string, string>): Storage {
+    const map = new Map(Object.entries(seed));
+    return {
+      get length() { return map.size; },
+      clear: () => map.clear(),
+      getItem: (k: string) => map.get(k) ?? null,
+      key: (i: number) => Array.from(map.keys())[i] ?? null,
+      removeItem: (k: string) => { map.delete(k); },
+      setItem: (k: string, v: string) => { map.set(k, v); },
+    };
+  }
+
+  it('prefers vesper-theme over legacy magpie-theme and falls back when unset', () => {
+    expect(loadStoredThemePref(memStorage({}))).toBe('dark');
+    expect(loadStoredThemePref(memStorage({ [LEGACY_THEME_STORAGE_KEY]: 'ghibli' }))).toBe('light');
+    expect(loadStoredThemePref(memStorage({ [LEGACY_THEME_STORAGE_KEY]: 'system' }))).toBe('system');
+    expect(
+      loadStoredThemePref(memStorage({ [LEGACY_THEME_STORAGE_KEY]: 'light', [THEME_STORAGE_KEY]: 'dark' })),
+    ).toBe('dark');
   });
 });
 
 describe('resolveTheme', () => {
   it('follows the OS only for system', () => {
-    expect(resolveTheme('system', true)).toEqual({ dark: true, village: false, ghibli: false });
-    expect(resolveTheme('system', false)).toEqual({ dark: false, village: false, ghibli: false });
+    expect(resolveTheme('system', true)).toEqual({ dark: true });
+    expect(resolveTheme('system', false)).toEqual({ dark: false });
   });
 
   it('honours an explicit light/dark choice over the OS', () => {
-    expect(resolveTheme('dark', false)).toEqual({ dark: true, village: false, ghibli: false });
-    expect(resolveTheme('light', true)).toEqual({ dark: false, village: false, ghibli: false });
-  });
-
-  it('treats the scene palettes as LIGHT themes — never two classes at once', () => {
-    // .village, .ghibli and .dark are all single-class selectors keyed on the
-    // same tokens; if two landed on <html> the winner would be CSS source
-    // order, not the user's choice.
-    expect(resolveTheme('village', true)).toEqual({ dark: false, village: true, ghibli: false });
-    expect(resolveTheme('village', false)).toEqual({ dark: false, village: true, ghibli: false });
-    expect(resolveTheme('ghibli', true)).toEqual({ dark: false, village: false, ghibli: true });
-    expect(resolveTheme('ghibli', false)).toEqual({ dark: false, village: false, ghibli: true });
-  });
-
-  it('never returns more than one flag, for any theme and any OS setting', () => {
-    for (const t of THEMES) {
-      for (const osDark of [true, false]) {
-        const r = resolveTheme(t, osDark);
-        expect([r.dark, r.village, r.ghibli].filter(Boolean).length).toBeLessThanOrEqual(1);
-      }
-    }
+    expect(resolveTheme('dark', false)).toEqual({ dark: true });
+    expect(resolveTheme('light', true)).toEqual({ dark: false });
   });
 });
 
@@ -55,30 +72,8 @@ describe('THEME_LABELS', () => {
   });
 });
 
-describe('sceneOf', () => {
-  it('names the illustrated palettes and nothing else', () => {
-    expect(sceneOf('village')).toBe('village');
-    expect(sceneOf('ghibli')).toBe('ghibli');
-    for (const t of ['system', 'light', 'dark'] as const) expect(sceneOf(t)).toBeNull();
-  });
-
-  it('agrees with resolveTheme about which palettes are scenes', () => {
-    // A scene must be exactly a theme that sets its own class. If these ever
-    // disagree, the flying-magpie decoration renders over a palette that has
-    // no artwork behind it.
-    for (const t of THEMES) {
-      const r = resolveTheme(t, false);
-      expect(sceneOf(t) !== null).toBe(r.village || r.ghibli);
-    }
-  });
-
-  it('every scene has a label, so the picker cannot render a blank row', () => {
-    for (const s of SCENE_THEMES) expect(THEME_LABELS[s].label).toBeTruthy();
-  });
-});
-
 describe('getThemeLabel (XC-12-02)', () => {
-  it('translates system/light/dark via settings.theme* keys and keeps scene labels intact', () => {
+  it('translates dark/light/system via settings.theme* keys', () => {
     const fiMap: Record<string, string> = {
       'settings.themeSystem': 'Järjestelmä',
       'settings.themeLight': 'Vaalea',
@@ -89,8 +84,6 @@ describe('getThemeLabel (XC-12-02)', () => {
     expect(getThemeLabel('system', t)).toBe('Järjestelmä');
     expect(getThemeLabel('light', t)).toBe('Vaalea');
     expect(getThemeLabel('dark', t)).toBe('Tumma');
-    expect(getThemeLabel('village', t)).toBe('Village');
-    expect(getThemeLabel('ghibli', t)).toBe('Ghibli');
-    expect(getThemeLabel('system')).toBe('System');
+    expect(getThemeLabel('dark')).toBe('Dark');
   });
 });

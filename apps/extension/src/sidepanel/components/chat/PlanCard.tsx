@@ -35,14 +35,16 @@ const PlanPipelineStrip: React.FC<{ stages?: number; estMinutes?: number }> = ({
   const gatherLabel = `Gather${(stages ?? 1) > 1 ? ` ×${stages}` : ''}`;
   const phases = [gatherLabel, 'Analyze', 'Report'];
   return (
-    <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+    <div className="flex items-center gap-1.5 text-[10.5px] text-muted-foreground">
       {phases.map((phase, i) => (
         <React.Fragment key={phase}>
-          {i > 0 && <span className="text-border" aria-hidden="true">—</span>}
-          <span className="rounded-full bg-muted px-2 py-0.5 font-medium text-foreground/75">{phase}</span>
+          {i > 0 && <span className="text-muted-foreground/40" aria-hidden="true">→</span>}
+          <span className="rounded-md bg-muted/80 border border-border/60 px-2 py-0.5 font-medium text-foreground/80">
+            {phase}
+          </span>
         </React.Fragment>
       ))}
-      {estMinutes && <span className="ml-auto">~{estMinutes} min</span>}
+      {estMinutes && <span className="ml-auto font-mono tabular-nums text-[10px]">~{estMinutes} min</span>}
     </div>
   );
 };
@@ -145,10 +147,10 @@ export const PlanCard: React.FC<PlanCardProps> = ({ msgId, plan, onStart, onCanc
 
   return (
     <div className={`w-full rounded-xl border bg-card shadow-card overflow-hidden transition-opacity animate-in fade-in slide-in-from-bottom-2 motion-reduce:animate-none ${cardBorder}`}>
-      <div className="card-rule-thin flex items-center gap-2 px-3.5 pt-2.5 pb-2 bg-card">
+      <div className="card-rule-thin flex items-center gap-2 px-3.5 py-2.5 bg-card">
         <Icon size={13} className="text-primary shrink-0" aria-hidden="true" />
-        <span className="text-xs font-medium text-muted-foreground flex-1">{modeName} · Plan</span>
-        <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${badge.className}`}>
+        <span className="text-[11.5px] font-medium text-muted-foreground flex-1">{modeName} · Plan</span>
+        <span className={`text-[10.5px] font-medium px-2 py-0.5 rounded-md ${badge.className}`}>
           {badge.label}
         </span>
       </div>

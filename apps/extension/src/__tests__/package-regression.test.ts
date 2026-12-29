@@ -25,7 +25,8 @@ describe('Monorepo and extension package.json hygiene (XC-18-01, XC-18-04, XC-18
     expect(rootPkg.dependencies?.['@fontsource-variable/space-grotesk']).toBeUndefined();
 
     const importedFontPkgs = [...css.matchAll(/@import\s+["'](@fontsource[^/"']*\/[^/"']+)/g)].map((m) => m[1]);
-    expect(importedFontPkgs.length).toBeGreaterThanOrEqual(5);
+    expect(importedFontPkgs.length).toBeGreaterThanOrEqual(1);
+    expect(importedFontPkgs).toContain('@fontsource-variable/geist');
     for (const pkg of new Set(importedFontPkgs)) {
       expect(extPkg.dependencies?.[pkg], `Missing font package ${pkg} in apps/extension/package.json`).toBeTruthy();
     }

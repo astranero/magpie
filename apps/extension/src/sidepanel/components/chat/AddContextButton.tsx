@@ -115,12 +115,12 @@ export const AddContextButton: React.FC<{
   };
 
   return (
-    <div ref={containerRef} className="relative shrink-0 self-center pl-2">
+    <div ref={containerRef} className="relative shrink-0">
       <button
         ref={triggerRef}
         type="button"
         onClick={() => setIsOpen(v => !v)}
-        className="h-8 w-8 flex items-center justify-center rounded-lg border border-border hover:bg-accent text-muted-foreground hover:text-foreground transition-all duration-200 motion-reduce:transition-none shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="h-7 w-7 flex items-center justify-center rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent/80 transition-colors duration-150 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         title="Add files"
         aria-label="Add files"
         aria-expanded={isOpen}
@@ -130,7 +130,7 @@ export const AddContextButton: React.FC<{
         <Paperclip
           size={14}
           aria-hidden="true"
-          className={`transition-transform duration-200 motion-reduce:transition-none ${isOpen ? 'rotate-45 text-primary' : ''}`}
+          className={`transition-transform duration-150 motion-reduce:transition-none ${isOpen ? 'rotate-45 text-primary' : ''}`}
         />
       </button>
 

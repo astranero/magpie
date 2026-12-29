@@ -9,23 +9,20 @@ const DocActiveSwitch: React.FC<{
   toggleDoc: (id: string, checked: boolean) => void;
 }> = ({ doc, toggleDoc }) => {
   const enabled = doc.enabled !== false;
-  const trackClass = enabled ? 'bg-primary border-primary' : 'bg-muted border-muted-foreground/45';
+  const trackClass = enabled ? 'bg-primary border-primary/80' : 'bg-muted border-border';
   const knobClass = enabled ? 'translate-x-3.5' : 'translate-x-0.5';
   return (
-    <div className="flex items-center gap-1.5 shrink-0 self-center" title={enabled ? 'Active in Chat' : 'Muted in Chat'}>
-      <span className={`text-[10px] font-semibold tracking-tight ${enabled ? 'text-primary' : 'text-muted-foreground'}`}>
-        {enabled ? 'Active' : 'Muted'}
-      </span>
+    <div className="flex items-center shrink-0 self-center" title={enabled ? 'Active in Chat' : 'Muted in Chat'}>
       <button
         type="button"
         role="switch"
         aria-checked={enabled}
         aria-label={`${enabled ? 'Mute' : 'Activate'} ${doc.title} in chat`}
         onClick={() => toggleDoc(doc.id, !enabled)}
-        className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${trackClass}`}
+        className={`relative inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${trackClass}`}
       >
         <span
-          className={`pointer-events-none block h-2.5 w-2.5 rounded-full bg-background shadow-sm transition-transform duration-200 ease-in-out motion-reduce:transition-none ${knobClass}`}
+          className={`pointer-events-none block h-2.5 w-2.5 rounded-full bg-background shadow-sm transition-transform duration-150 ease-in-out motion-reduce:transition-none ${knobClass}`}
         />
       </button>
     </div>
@@ -38,12 +35,12 @@ const DocCardHeader: React.FC<{
   toggleDoc: (id: string, checked: boolean) => void;
   onDocumentClick: (id: string) => void;
 }> = ({ doc, showLore, toggleDoc, onDocumentClick }) => (
-  <div className="flex items-center gap-2.5 min-w-0">
+  <div className="flex items-start gap-2.5 min-w-0">
     {doc.favicon ? (
-      <img className="w-5 h-5 object-contain rounded shrink-0 bg-background p-0.5 shadow-sm" src={doc.favicon} alt="" />
+      <img className="w-4 h-4 mt-0.5 object-contain rounded shrink-0 bg-muted/60 p-0.5" src={doc.favicon} alt="" />
     ) : (
-      <div className="w-5 h-5 flex items-center justify-center rounded bg-muted text-muted-foreground shrink-0 shadow-sm">
-        <FileText size={11} />
+      <div className="w-4 h-4 mt-0.5 flex items-center justify-center rounded bg-muted/80 text-muted-foreground shrink-0">
+        <FileText size={10} />
       </div>
     )}
     <div className="flex-1 min-w-0">
@@ -53,7 +50,7 @@ const DocCardHeader: React.FC<{
         onClick={() => onDocumentClick(doc.id)}
         title="Read Document"
       >
-        <span className="block font-semibold text-xs text-foreground leading-tight group-hover/btn:underline break-words">
+        <span className="block font-medium text-[12.5px] text-foreground leading-snug group-hover/btn:text-primary break-words line-clamp-2">
           {doc.title}
         </span>
       </button>
@@ -205,21 +202,21 @@ export const LoreDocumentCard: React.FC<LoreDocumentCardProps> = ({
   onDeleteClick,
 }) => {
   const cardTone = doc.enabled !== false
-    ? 'border-primary/20 bg-primary/[0.01] shadow-sm'
-    : 'border-border bg-card/40 opacity-80 hover:opacity-100';
+    ? 'border-border/75 bg-card/80 hover:bg-card hover:border-primary/35'
+    : 'border-border/50 bg-card/35 opacity-70 hover:opacity-100 hover:border-border';
   return (
-    <div className={`group relative flex flex-col gap-1.5 p-2.5 rounded-lg border transition-all duration-200 ${cardTone} hover:border-primary/35 hover:shadow-sm`}>
+    <div className={`group relative flex flex-col gap-1.5 px-3 py-2.5 rounded-xl border transition-all duration-150 ${cardTone}`}>
       <DocCardHeader doc={doc} showLore={showLore} toggleDoc={toggleDoc} onDocumentClick={onDocumentClick} />
-      <div className="flex items-center justify-between min-h-[22px] text-[10px] text-muted-foreground font-mono">
+      <div className="flex items-center justify-between min-h-[20px] pl-[26px] text-[10.5px] text-muted-foreground font-mono tabular-nums">
         <div className="flex items-center gap-1.5 truncate mr-2">
-          <span className="bg-muted px-1.5 py-0.5 rounded text-[10px] font-semibold text-foreground/80">
+          <span className="text-foreground/75 font-medium">
             {doc.wordCount.toLocaleString()}w
           </span>
-          <span>•</span>
+          <span className="opacity-45">·</span>
           <span>{timeAgo(doc.capturedAt)}</span>
           {doc.url && (
             <>
-              <span>•</span>
+              <span className="opacity-45">·</span>
               <span className="truncate max-w-[120px]" title={doc.url}>
                 {doc.url.replace(/^https?:\/\/(www\.)?/, '')}
               </span>
@@ -261,7 +258,7 @@ export interface LoreDocumentListProps {
 }
 
 export const LoreDocumentList: React.FC<LoreDocumentListProps> = (props) => (
-  <div className="flex-1 overflow-y-auto no-scrollbar p-4">
+  <div className="flex-1 overflow-y-auto no-scrollbar p-3">
     {props.isEmpty ? (
       <LoreEmptyState
         searchQuery={props.searchQuery}
@@ -269,7 +266,7 @@ export const LoreDocumentList: React.FC<LoreDocumentListProps> = (props) => (
         onClearSearch={props.onClearSearch}
       />
     ) : (
-      <div className="space-y-3">
+      <div className="space-y-2">
         {props.curatedDocs.map(doc => (
           <LoreDocumentCard
             key={doc.id}

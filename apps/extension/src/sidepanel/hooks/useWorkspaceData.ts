@@ -43,18 +43,18 @@ function clearConfirmDeleteTimer(timerRef: MutableRefObject<ReturnType<typeof se
   }
 }
 
-const MAGPIE_IMG_REF_RE = /magpie-img:\/\/([^\s)"'>]+)/g;
+const INTERNAL_IMG_REF_RE = /(?:vesper|magpie)-img:\/\/([^\s)"'>]+)/g;
 
 async function resolveFullDocContent(doc: LocalDocument): Promise<string> {
   let content = doc.content || '';
   const res = await msg('GET_DOCUMENT', { docId: doc.id });
   const fullContent = res.success ? (res.document as LocalDocument | undefined)?.content : undefined;
   if (fullContent) content = fullContent;
-  if (!content || !content.includes('magpie-img://')) return content;
+  if (!content || (!content.includes('vesper-img://') && !content.includes('magpie-img://'))) return content;
   const imgRes = await msg('LIST_DOC_IMAGES', { docId: doc.id }).catch(() => null);
   const imgs = ((imgRes as { images?: Array<{ imgId: string; dataUrl: string }> } | null)?.images || []);
   const dataUrlById = new Map(imgs.map((im) => [im.imgId, im.dataUrl]));
-  return content.replace(MAGPIE_IMG_REF_RE, (match, id: string) => dataUrlById.get(id) ?? match);
+  return content.replace(INTERNAL_IMG_REF_RE, (match, id: string) => dataUrlById.get(id) ?? match);
 }
 
 function triggerMarkdownDownload(title: string, content: string): void {

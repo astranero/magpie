@@ -188,14 +188,14 @@ describe('reindex regression guards', () => {
 
     // Migration check fires while non-forced re-index is active
     await checkEmbeddingModelMigration();
-    expect(storageData['magpie-embedding-model']).toBeUndefined();
+    expect(storageData['vesper-embedding-model']).toBeUndefined();
 
     // Let the non-forced pass finish (skipping existing 384-dim chunks)
     releaseFirstDoc([{ anchorId: 'doc-ol-1', text: 'hello multilingual', embedding: new Array(384).fill(0.5) }]);
 
     // Wait for the queued forced migration pass to execute
     await vi.waitFor(() => {
-      expect(storageData['magpie-embedding-model']).toBe('multilingual-e5-small');
+      expect(storageData['vesper-embedding-model']).toBe('multilingual-e5-small');
     });
 
     // Verify a forced pass actually re-embedded the doc after the skipped non-forced pass
@@ -210,7 +210,7 @@ describe('reindex regression guards', () => {
     expect(mocks.getDocumentCount).toHaveBeenCalledTimes(1);
     expect(mocks.listDocumentIds).not.toHaveBeenCalled();
     expect(mocks.getDocument).not.toHaveBeenCalled();
-    expect(storageData['magpie-embedding-model']).toBe('multilingual-e5-small');
+    expect(storageData['vesper-embedding-model']).toBe('multilingual-e5-small');
 
     // runReindexPass skips docs deleted between listDocumentIds and getDocument
     mocks.listDocumentIds.mockResolvedValueOnce(['doc-present', 'doc-deleted']);

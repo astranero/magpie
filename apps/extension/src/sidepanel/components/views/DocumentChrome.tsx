@@ -237,16 +237,16 @@ const CiteButton: React.FC<{ document: LocalDocument }> = ({ document }) => {
 
   return (
     <Button
-      variant="outline"
-      size="sm"
-      className="shrink-0 font-mono text-xs rounded-lg"
+      variant="ghost"
+      size="xs"
+      className="shrink-0 h-7 px-2 font-mono text-[11px] rounded-md text-muted-foreground hover:text-foreground border border-border/60 bg-card/70"
       title="Copy BibTeX citation to clipboard"
       onClick={handleCopy}
     >
       {citeCopied ? (
-        <><Check size={13} className="mr-1" aria-hidden="true" /> Copied</>
+        <><Check size={12} className="mr-1 text-emerald-500" aria-hidden="true" /> Copied</>
       ) : (
-        <><FileText size={13} className="mr-1" aria-hidden="true" /> Cite</>
+        <><FileText size={12} className="mr-1" aria-hidden="true" /> Cite</>
       )}
     </Button>
   );
@@ -260,39 +260,46 @@ export const DocumentHeader: React.FC<{
 }> = ({ document, hostname, timeAgo, onBack }) => {
   const externalUrl = hostname ? safeHttpUrl(document.url) : null;
   return (
-    <div className="flex items-center gap-2 px-3.5 py-2.5 border-b border-border bg-card shrink-0">
-      <Button variant="outline" size="sm" onClick={onBack} className="border border-primary/50 rounded-lg">
-        <ArrowLeft className="w-4 h-4 mr-2" />
+    <div className="flex items-center gap-2 px-3 py-2 border-b border-border/70 bg-background/90 backdrop-blur-sm shrink-0">
+      <Button
+        variant="ghost"
+        size="xs"
+        onClick={onBack}
+        className="h-7 px-2 rounded-md text-muted-foreground hover:text-foreground shrink-0"
+      >
+        <ArrowLeft className="w-3.5 h-3.5 mr-1" />
         Back
       </Button>
-      {(document.bibtex || document.title) && <CiteButton document={document} />}
-      <div className="flex-1 min-w-0">
-        <h2 className="font-bold text-lg truncate" title={document.title}>
+      <div className="flex-1 min-w-0 px-0.5">
+        <h2 className="font-semibold text-[13px] tracking-[-0.01em] truncate text-foreground" title={document.title}>
           {document.title}
         </h2>
-        <div className="text-xs text-muted-foreground flex gap-2 items-center mt-1">
-          {document.favicon && <img src={document.favicon} alt="" className="w-3 h-3 rounded-md" />}
+        <div className="text-[10.5px] text-muted-foreground flex gap-1.5 items-center mt-0.5">
+          {document.favicon && <img src={document.favicon} alt="" className="w-3 h-3 rounded-sm shrink-0" />}
           {hostname ? (
             <span className="truncate">{hostname}</span>
           ) : (
             <span className="truncate font-mono text-[10px]">Local</span>
           )}
-          <span>•</span>
-          <span>{timeAgo(document.capturedAt)}</span>
+          <span className="opacity-45">·</span>
+          <span className="shrink-0">{timeAgo(document.capturedAt)}</span>
         </div>
       </div>
-      {externalUrl && (
-        <a
-          href={externalUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="p-2 hover:bg-muted transition-colors rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          title="Open original URL"
-          aria-label="Open original URL"
-        >
-          <ExternalLink className="w-4 h-4 text-muted-foreground" />
-        </a>
-      )}
+      <div className="flex items-center gap-1 shrink-0">
+        {(document.bibtex || document.title) && <CiteButton document={document} />}
+        {externalUrl && (
+          <a
+            href={externalUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="h-7 w-7 inline-flex items-center justify-center hover:bg-accent text-muted-foreground hover:text-foreground transition-colors rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            title="Open original URL"
+            aria-label="Open original URL"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+        )}
+      </div>
     </div>
   );
 };

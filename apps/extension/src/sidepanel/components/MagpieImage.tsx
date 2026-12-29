@@ -21,10 +21,16 @@ function requestDocImage(
   return () => { alive = false; };
 }
 
+function stripInternalImageScheme(src: string): string | null {
+  if (src.startsWith('vesper-img://')) return src.slice('vesper-img://'.length);
+  if (src.startsWith('magpie-img://')) return src.slice('magpie-img://'.length);
+  return null;
+}
+
 function useMagpieImage(
   src: string | undefined,
   docId: string | undefined,
-  isMagpie: boolean,
+  imgId: string | null,
 ): { dataUrl: string | null; failed: boolean } {
   const [dataUrl, setDataUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -32,31 +38,31 @@ function useMagpieImage(
   useEffect(() => {
     setDataUrl(null);
     setFailed(false);
-    if (!isMagpie || !src) return undefined;
-    const imgId = src.slice('magpie-img://'.length);
+    if (imgId === null || !src) return undefined;
     if (!docId || !imgId) { setFailed(true); return undefined; }
 
     return requestDocImage(docId, imgId, url => {
       if (url) setDataUrl(url);
       else setFailed(true);
     });
-  }, [src, docId, isMagpie]);
+  }, [src, docId, imgId]);
 
   return { dataUrl, failed };
 }
 
 /**
- * Renders `magpie-img://{imgId}` image refs: extracted PDF figures and inlined
- * import images live as Blobs in the docImages store (never inline in the
- * markdown), resolved on demand through the service worker.
+ * Renders `vesper-img://{imgId}` (and legacy `magpie-img://{imgId}`) image refs:
+ * extracted PDF figures and inlined import images live as Blobs in the docImages
+ * store (never inline in the markdown), resolved on demand through the service worker.
  */
 export const MagpieImage: React.FC<{ src?: string; alt?: string; docId?: string; className?: string }> = ({
   src, alt, docId, className,
 }) => {
-  const isMagpie = typeof src === 'string' && src.startsWith('magpie-img://');
-  const { dataUrl, failed } = useMagpieImage(src, docId, isMagpie);
+  const imgId = typeof src === 'string' ? stripInternalImageScheme(src) : null;
+  const isInternal = imgId !== null;
+  const { dataUrl, failed } = useMagpieImage(src, docId, imgId);
 
-  if (!isMagpie) {
+  if (!isInternal) {
     // Plain image (data: URL or http) — render directly.
     return <img src={src} alt={alt || ''} className={className} />;
   }
@@ -77,7 +83,7 @@ export const MagpieImage: React.FC<{ src?: string; alt?: string; docId?: string;
   return <img src={dataUrl} alt={alt || ''} className={className} />;
 };
 
-/** urlTransform allowlist extension for the magpie-img scheme. */
+/** urlTransform allowlist extension for vesper-img:// and legacy magpie-img:// schemes. */
 export function allowMagpieImgUrl(url: string): string {
-  return url.startsWith('magpie-img://') ? url : '';
+  return url.startsWith('vesper-img://') || url.startsWith('magpie-img://') ? url : '';
 }

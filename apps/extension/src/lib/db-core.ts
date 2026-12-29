@@ -5,9 +5,20 @@
 
 import { BRAND } from './brand';
 import type { Chunk } from './db-types';
+import { migrateIndexedDBIfNeeded } from './storage-migration';
 
 const DB_NAME = BRAND.dbNameMain;
+const LEGACY_DB_NAME = BRAND.legacyDbNameMain;
 const DB_VERSION = 5;
+const MIGRATED_STORES = [
+  'projects',
+  'chats',
+  'documents',
+  'chunks',
+  'settings',
+  'docImages',
+  'chatHistory',
+] as const;
 
 // ── Shared Types ──
 
@@ -261,10 +272,16 @@ export function openDB(): Promise<IDBDatabase> {
     };
     request.onsuccess = (event) => {
       const db = (event.target as IDBOpenDBRequest).result;
-      dbInstance = db;
-      if (openPromise === pending) openPromise = null;
       attachDbLifecycleHandlers(db);
-      resolve(db);
+      migrateIndexedDBIfNeeded(db, { legacyDbName: LEGACY_DB_NAME, stores: MIGRATED_STORES })
+        .catch((err) => {
+          console.warn('[DB] Legacy MagpieDB migration skipped:', err);
+        })
+        .finally(() => {
+          dbInstance = db;
+          if (openPromise === pending) openPromise = null;
+          resolve(db);
+        });
     };
     request.onerror = () => {
       if (openPromise === pending) openPromise = null;

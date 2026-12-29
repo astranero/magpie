@@ -475,7 +475,7 @@ async function announceResumedResearch(job: any, attemptCount: number): Promise<
     await saveChatMessage({
       chatId: job.chatId,
       role: 'system',
-      text: `↻ Resuming your earlier research on “${job.effectiveTopic || job.topic}”. Chrome restarts the extension's background worker about every 5 minutes, which interrupts long runs — Magpie picks them back up from where they stopped. If you didn't mean to continue this, press Stop in the field log.`,
+      text: `↻ Resuming your earlier research on “${job.effectiveTopic || job.topic}”. Chrome restarts the extension's background worker about every 5 minutes, which interrupts long runs — Vesper picks them back up from where they stopped. If you didn't mean to continue this, press Stop in the field log.`,
       timestamp: new Date().toISOString(),
       provider: 'custom',
     }).catch(() => {});

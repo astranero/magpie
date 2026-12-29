@@ -66,33 +66,33 @@ describe('i18n runtime language synchronization (XC-12-01 runtime layer)', () =>
     await Promise.resolve();
     await Promise.resolve();
     expect(i18n.language).toBe('fi');
-    expect(memoryStorage.getItem('magpie-ui-language')).toBe('fi');
+    expect(memoryStorage.getItem('vesper-ui-language')).toBe('fi');
     expect(storageListeners).toHaveLength(1);
 
     // Dynamic update to 'en' via chrome.storage.onChanged
-    storageListeners[0]({ 'magpie-ui-language': { oldValue: 'fi', newValue: 'en' } }, 'local');
+    storageListeners[0]({ 'vesper-ui-language': { oldValue: 'fi', newValue: 'en' } }, 'local');
     await Promise.resolve();
     expect(i18n.language).toBe('en');
-    expect(memoryStorage.getItem('magpie-ui-language')).toBe('en');
+    expect(memoryStorage.getItem('vesper-ui-language')).toBe('en');
 
     // Non-local storage area is ignored
-    storageListeners[0]({ 'magpie-ui-language': { oldValue: 'en', newValue: 'fi' } }, 'sync');
+    storageListeners[0]({ 'vesper-ui-language': { oldValue: 'en', newValue: 'fi' } }, 'sync');
     await Promise.resolve();
     expect(i18n.language).toBe('en');
 
     // Clearing the override (auto / undefined) removes stale localStorage key and falls back to browser UI language
-    storageListeners[0]({ 'magpie-ui-language': { oldValue: 'en', newValue: 'fi' } }, 'local');
+    storageListeners[0]({ 'vesper-ui-language': { oldValue: 'en', newValue: 'fi' } }, 'local');
     await Promise.resolve();
     expect(i18n.language).toBe('fi');
 
-    storageListeners[0]({ 'magpie-ui-language': { oldValue: 'fi', newValue: undefined } }, 'local');
+    storageListeners[0]({ 'vesper-ui-language': { oldValue: 'fi', newValue: undefined } }, 'local');
     await Promise.resolve();
-    expect(memoryStorage.getItem('magpie-ui-language')).toBeNull();
+    expect(memoryStorage.getItem('vesper-ui-language')).toBeNull();
     expect(i18n.language).toBe('en');
   });
 
   it('clears stale localStorage override on load when chrome.storage.local has no override', async () => {
-    memoryStorage.setItem('magpie-ui-language', 'fi');
+    memoryStorage.setItem('vesper-ui-language', 'fi');
     vi.stubGlobal('chrome', {
       i18n: { getUILanguage: () => 'en-GB' },
       storage: {
@@ -108,11 +108,11 @@ describe('i18n runtime language synchronization (XC-12-01 runtime layer)', () =>
     const mod = await import('../index');
     await Promise.resolve();
     await Promise.resolve();
-    expect(memoryStorage.getItem('magpie-ui-language')).toBeNull();
+    expect(memoryStorage.getItem('vesper-ui-language')).toBeNull();
     expect(mod.default.language).toBe('en');
   });
 
-  it('setLanguagePreference persists/removes magpie-ui-language and translateChatStatus translates chat.* keys (XC-12-01, XC-12-04)', async () => {
+  it('setLanguagePreference persists/removes vesper-ui-language and translateChatStatus translates chat.* keys (XC-12-01, XC-12-04)', async () => {
     const setMock = vi.fn().mockResolvedValue(undefined);
     const removeMock = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('chrome', {
@@ -142,8 +142,8 @@ describe('i18n runtime language synchronization (XC-12-01 runtime layer)', () =>
     // Switch to Finnish
     expect(mod.setLanguagePreference('fi')).toBe('fi');
     await Promise.resolve();
-    expect(setMock).toHaveBeenCalledWith({ 'magpie-ui-language': 'fi' });
-    expect(memoryStorage.getItem('magpie-ui-language')).toBe('fi');
+    expect(setMock).toHaveBeenCalledWith({ 'vesper-ui-language': 'fi' });
+    expect(memoryStorage.getItem('vesper-ui-language')).toBe('fi');
     expect(mod.default.language).toBe('fi');
     expect(mod.readLanguagePreference()).toBe('fi');
     expect(mod.translateChatStatus('chat.searchingSources')).toBe('Haetaan lähteistäsi…');
@@ -154,8 +154,8 @@ describe('i18n runtime language synchronization (XC-12-01 runtime layer)', () =>
     // Switch back to auto -> clears storage override and restores browser UI language
     expect(mod.setLanguagePreference('auto')).toBe('en');
     await Promise.resolve();
-    expect(removeMock).toHaveBeenCalledWith('magpie-ui-language');
-    expect(memoryStorage.getItem('magpie-ui-language')).toBeNull();
+    expect(removeMock).toHaveBeenCalledWith('vesper-ui-language');
+    expect(memoryStorage.getItem('vesper-ui-language')).toBeNull();
     expect(mod.readLanguagePreference()).toBe('auto');
     expect(mod.default.language).toBe('en');
   });

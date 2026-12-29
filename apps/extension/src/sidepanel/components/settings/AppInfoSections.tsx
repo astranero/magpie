@@ -22,11 +22,11 @@ export const ShortcutsSection: React.FC = () => (
           <p className="text-[10px] text-muted-foreground font-mono mt-0.5 leading-normal">
             Press{' '}
             <kbd className="px-1.5 py-0.5 rounded bg-muted border border-border text-[9px] font-sans font-bold shadow-sm">
-              Alt + M
+              Alt + V
             </kbd>{' '}
             (Mac:{' '}
             <kbd className="px-1.5 py-0.5 rounded bg-muted border border-border text-[9px] font-sans font-bold shadow-sm">
-              Option + M
+              Option + V
             </kbd>
             ).
           </p>

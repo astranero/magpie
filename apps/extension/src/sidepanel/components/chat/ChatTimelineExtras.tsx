@@ -148,14 +148,14 @@ export const FollowUpChips: React.FC<{
 }> = ({ questions, onPick }) => {
   if (questions.length === 0) return null;
   return (
-    <div className="flex flex-wrap gap-1.5 pt-1" aria-label="Suggested follow-up questions">
+    <div className="flex flex-col gap-1.5 pt-1" aria-label="Suggested follow-up questions">
       {questions.map((q, i) => (
         <button
           key={i}
           type="button"
           dir="auto"
           onClick={() => onPick(q)}
-          className="text-left text-[11px] leading-snug px-2.5 py-1.5 rounded-full border border-border bg-card hover:bg-accent hover:border-primary/40 text-muted-foreground hover:text-foreground transition-colors max-w-full"
+          className="text-left text-[11.5px] leading-snug px-3 py-2 rounded-xl border border-border/75 bg-card/70 hover:bg-accent/80 hover:border-primary/35 text-muted-foreground hover:text-foreground transition-colors max-w-full"
         >
           {q}
         </button>

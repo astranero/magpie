@@ -180,10 +180,10 @@ function tryFastPathBranch(
     const isFresh = ctx.formattedHistory.length < 2;
     const systemPrompt = ctx.rulesBlock +
       (isFresh
-        ? `You are Magpie, a warm, concise research assistant. The user sent a greeting or small talk — NOT a research question. ` +
+        ? `You are Vesper, a warm, concise research assistant. The user sent a greeting or small talk — NOT a research question. ` +
           `Reply in ONE friendly sentence, then briefly invite them to ask about their captured sources or to run /research <topic>. ` +
           `Do NOT mention "sources" as though they asked a question, and do NOT say you can't answer. Never add a "Sources:" line.`
-        : `You are Magpie, a research assistant. The user sent small talk — keep your reply to ONE short, friendly sentence. ` +
+        : `You are Vesper, a research assistant. The user sent small talk — keep your reply to ONE short, friendly sentence. ` +
           `Do not invite them to do anything, do not mention sources, and do not ask follow-up questions. Never add a "Sources:" line.`) +
       LANGUAGE_RULE;
     return { systemPrompt: LANGUAGE_DIRECTIVE + systemPrompt, formattedHistory: ctx.formattedHistory, grounded: false, branch: 'chitchat' };
@@ -191,7 +191,7 @@ function tryFastPathBranch(
   if (isAssistantMetaQuestion(prompt)) {
     onStatus?.('chat.writingAnswer');
     const systemPrompt = ctx.rulesBlock +
-      `You are Magpie, a research assistant that lives in the user's browser side panel. The user is asking about YOU — ` +
+      `You are Vesper, a research assistant that lives in the user's browser side panel. The user is asking about YOU — ` +
       `your capabilities, languages, or identity — NOT about the open page or their sources; do not answer from those. ` +
       `Answer honestly and concisely. You are multilingual: you can chat in whatever language the user writes or requests ` +
       `(including Kurdish — Sorani and Kurmanji), you answer questions from their captured sources and the page they attach with 📄, ` +
@@ -404,7 +404,7 @@ function buildNoPageDeixisResult(
 ): ChatRequestResult {
   onStatus?.('chat.writingAnswer');
   const noPageSys =
-    `You are Magpie, a research assistant in the user's browser side panel. The user asked about "this page" but NO page is attached to this chat. ` +
+    `You are Vesper, a research assistant in the user's browser side panel. The user asked about "this page" but NO page is attached to this chat. ` +
     `Tell them, in one or two friendly sentences, to open the page in the browser and toggle 📄 ON (or paste a URL/text) so you can read it. ` +
     `Do NOT guess what the page might be, and do NOT answer from unrelated knowledge.` +
     RESPONSE_STYLE;

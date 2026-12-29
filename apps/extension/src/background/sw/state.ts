@@ -26,7 +26,8 @@ export const liveChatStreams = new Map<string, string>();
 // Per-tab open state and live lifecycle ports for the side panel.
 export const sidePanelOpen = new Map<number, boolean>();
 export const sidePanelPorts = new Map<number, Set<chrome.runtime.Port>>();
-export const SIDEPANEL_SESSION_KEY = 'magpie_sidepanel_open_tabs';
+export const SIDEPANEL_SESSION_KEY = 'vesper_sidepanel_open_tabs';
+const LEGACY_SIDEPANEL_SESSION_KEY = 'magpie_sidepanel_open_tabs';
 
 function persistSidePanelOpen(): void {
   const session = typeof chrome !== 'undefined' ? chrome.storage?.session : undefined;
@@ -76,8 +77,8 @@ export async function hydrateSidePanelOpen(): Promise<void> {
   const session = typeof chrome !== 'undefined' ? chrome.storage?.session : undefined;
   if (!session?.get) return;
   try {
-    const data = await session.get([SIDEPANEL_SESSION_KEY]);
-    const stored = data?.[SIDEPANEL_SESSION_KEY];
+    const data = await session.get([SIDEPANEL_SESSION_KEY, LEGACY_SIDEPANEL_SESSION_KEY]);
+    const stored = data?.[SIDEPANEL_SESSION_KEY] ?? data?.[LEGACY_SIDEPANEL_SESSION_KEY];
     if (!Array.isArray(stored)) return;
     for (const rawId of stored) {
       if (typeof rawId === 'number' && !sidePanelOpen.has(rawId)) {

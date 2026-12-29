@@ -30,10 +30,10 @@ export const RegenerateButton: React.FC<{ onConfirm: () => void; disabled?: bool
       disabled={disabled}
       onClick={handleClick}
       onBlur={() => setArmed(false)}
-      className={`inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded border shadow-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+      className={`inline-flex items-center gap-1 text-[10.5px] font-medium px-2 py-0.5 rounded-md border transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
         armed
           ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-highlight'
-          : 'bg-muted/50 border-border/50 text-muted-foreground hover:text-foreground'
+          : 'bg-transparent border-transparent hover:bg-accent/80 hover:border-border/60 text-muted-foreground hover:text-foreground'
       }`}
       title={armed ? 'Click again to replace this answer' : 'Ask again and replace this answer'}
       aria-label={armed ? 'Confirm regenerate — replaces this answer' : 'Regenerate answer'}
@@ -80,7 +80,7 @@ export const CopyButton: React.FC<{ text: string }> = ({ text }) => {
     <button
       type="button"
       onClick={handleCopy}
-      className="inline-flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground transition-colors px-1.5 py-0.5 rounded bg-muted/50 border border-border/50 shadow-sm"
+      className="inline-flex items-center gap-1 text-[10.5px] font-medium text-muted-foreground hover:text-foreground transition-colors px-2 py-0.5 rounded-md border border-transparent hover:bg-accent/80 hover:border-border/60"
       title="Copy message text"
     >
       {copied ? (

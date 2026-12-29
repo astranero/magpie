@@ -20,7 +20,6 @@ vi.mock('../../components/ui/button', () => ({
     React.createElement('button', { type: 'button', ...rest }, children),
 }));
 vi.mock('../components/layout/Header', () => ({ Header: () => null }));
-vi.mock('../components/layout/Navbar', () => ({ Navbar: () => null }));
 vi.mock('../hooks/useSidepanelController', () => ({
   useSidepanelController: () => appMocks.controllerRef.current,
 }));

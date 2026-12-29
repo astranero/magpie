@@ -47,10 +47,10 @@ describe('AppearanceSection radiogroup roving tabIndex and arrow-key navigation 
     });
 
     const radios = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
-    expect(radios).toHaveLength(5);
+    expect(radios).toHaveLength(3);
 
-    // Default theme is 'system' (index 0): only index 0 is in the tab order.
-    expect(radios.map((r) => r.tabIndex)).toEqual([0, -1, -1, -1, -1]);
+    // Default theme is 'dark' (index 0, dark-first): only index 0 is in the tab order.
+    expect(radios.map((r) => r.tabIndex)).toEqual([0, -1, -1]);
     expect(radios[0].getAttribute('aria-checked')).toBe('true');
 
     radios[0].focus();
@@ -61,36 +61,36 @@ describe('AppearanceSection radiogroup roving tabIndex and arrow-key navigation 
     });
     expect(document.activeElement).toBe(radios[1]);
     expect(radios[1].getAttribute('aria-checked')).toBe('true');
-    expect(radios.map((r) => r.tabIndex)).toEqual([-1, 0, -1, -1, -1]);
+    expect(radios.map((r) => r.tabIndex)).toEqual([-1, 0, -1]);
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('light');
 
-    // End jumps to last theme ('ghibli', index 4).
+    // End jumps to last theme ('system', index 2).
     act(() => {
       radios[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
     });
-    expect(document.activeElement).toBe(radios[4]);
-    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('ghibli');
-
-    // ArrowDown wraps around to index 0 ('system').
-    act(() => {
-      radios[4].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
-    });
-    expect(document.activeElement).toBe(radios[0]);
+    expect(document.activeElement).toBe(radios[2]);
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('system');
 
-    // ArrowLeft wraps backward to index 4 ('ghibli').
+    // ArrowDown wraps around to index 0 ('dark').
+    act(() => {
+      radios[2].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(radios[0]);
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark');
+
+    // ArrowLeft wraps backward to index 2 ('system').
     act(() => {
       radios[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
     });
-    expect(document.activeElement).toBe(radios[4]);
-    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('ghibli');
+    expect(document.activeElement).toBe(radios[2]);
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('system');
 
-    // Home jumps back to index 0 ('system').
+    // Home jumps back to index 0 ('dark').
     act(() => {
-      radios[4].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+      radios[2].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
     });
     expect(document.activeElement).toBe(radios[0]);
-    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('system');
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark');
   });
 
   it('persists UI language selection (auto/en/fi) and updates i18n theme/language labels live (XC-12-01, XC-12-02)', async () => {
@@ -124,7 +124,7 @@ describe('AppearanceSection radiogroup roving tabIndex and arrow-key navigation 
 
       const themeGroup = container.querySelector('[role="radiogroup"]');
       expect(themeGroup?.getAttribute('aria-label')).toBe('Theme');
-      expect(container.querySelectorAll('[role="radio"]')).toHaveLength(5);
+      expect(container.querySelectorAll('[role="radio"]')).toHaveLength(3);
 
       const langGroup = container.querySelector('[role="group"][aria-label="Language"]');
       expect(langGroup).not.toBeNull();

@@ -223,14 +223,16 @@ export interface CopilotAuth {
   apiEndpoint?: string;
 }
 
-const STORAGE_KEY = 'magpie-copilot-auth';
+const STORAGE_KEY = 'vesper-copilot-auth';
+const LEGACY_STORAGE_KEY = 'magpie-copilot-auth';
 
 // Pending device-flow state, shared across every side panel so any of them can
 // display the same user code and observe completion. Written by the background
 // service worker (which owns the poll loop), read by each panel via
 // chrome.storage.onChanged. Never contains a long-lived secret — only the
 // short-lived device_code and the user-facing user_code.
-export const COPILOT_PENDING_KEY = 'magpie-copilot-pending';
+export const COPILOT_PENDING_KEY = 'vesper-copilot-pending';
+export const LEGACY_COPILOT_PENDING_KEY = 'magpie-copilot-pending';
 
 export interface CopilotPendingAuth {
   userCode: string;
@@ -248,14 +250,18 @@ export async function setCopilotPending(pending: CopilotPendingAuth | null): Pro
   if (pending) {
     await chrome.storage.local.set({ [COPILOT_PENDING_KEY]: pending });
   } else {
-    await chrome.storage.local.remove(COPILOT_PENDING_KEY);
+    await chrome.storage.local.remove([COPILOT_PENDING_KEY, LEGACY_COPILOT_PENDING_KEY]);
   }
 }
 
 /** Read the current pending device-flow status (if a sign-in is in progress). */
 export async function getCopilotPending(): Promise<CopilotPendingAuth | null> {
-  const s = await chrome.storage.local.get(COPILOT_PENDING_KEY);
-  return (s[COPILOT_PENDING_KEY] as CopilotPendingAuth | undefined) ?? null;
+  const s = await chrome.storage.local.get([COPILOT_PENDING_KEY, LEGACY_COPILOT_PENDING_KEY]);
+  return (
+    (s[COPILOT_PENDING_KEY] as CopilotPendingAuth | undefined) ??
+    (s[LEGACY_COPILOT_PENDING_KEY] as CopilotPendingAuth | undefined) ??
+    null
+  );
 }
 
 /** Start the device-code flow: returns codes for the user to enter in their browser. */
@@ -338,8 +344,8 @@ export async function getCopilotSessionToken(accessToken: string): Promise<{ tok
     headers: {
       'Authorization': `token ${accessToken}`,
       'Accept': 'application/json',
-      'Editor-Version': 'Magpie/1.0',
-      'Editor-Plugin-Version': 'magpie-research-assistant/1.0',
+      'Editor-Version': 'Vesper/2.0',
+      'Editor-Plugin-Version': 'vesper-research-assistant/2.0',
     },
   });
   if (!res.ok) {
@@ -358,12 +364,16 @@ export async function getCopilotSessionToken(accessToken: string): Promise<{ tok
 // Deduplicate concurrent session-token refreshes per GitHub access token.
 const inflightTokenRefresh = new Map<string, Promise<string>>();
 
+async function readStoredCopilotAuth(): Promise<CopilotAuth | undefined> {
+  const s = await chrome.storage.local.get([STORAGE_KEY, LEGACY_STORAGE_KEY]);
+  return (s[STORAGE_KEY] as CopilotAuth | undefined) ?? (s[LEGACY_STORAGE_KEY] as CopilotAuth | undefined);
+}
+
 async function refreshCopilotSession(auth: CopilotAuth): Promise<string> {
   const { token, expiresAt, apiEndpoint } = await getCopilotSessionToken(auth.accessToken);
   // Re-read storage before persisting so a concurrent signOutCopilot() or
   // account switch is never overwritten/resurrected.
-  const latest = await chrome.storage.local.get([STORAGE_KEY]);
-  const current = latest[STORAGE_KEY] as CopilotAuth | undefined;
+  const current = await readStoredCopilotAuth();
   if (!current || current.accessToken !== auth.accessToken) {
     throw new Error('Not signed in to GitHub Copilot');
   }
@@ -380,8 +390,7 @@ async function refreshCopilotSession(auth: CopilotAuth): Promise<string> {
 
 /** Get a valid Copilot session token (auto-refreshes if expired). */
 export async function getValidCopilotToken(): Promise<string> {
-  const s = await chrome.storage.local.get([STORAGE_KEY]);
-  const auth = s[STORAGE_KEY] as CopilotAuth | undefined;
+  const auth = await readStoredCopilotAuth();
   if (!auth?.accessToken) throw new Error('Not signed in to GitHub Copilot');
 
   // Token still fresh? (5-min buffer)
@@ -447,8 +456,8 @@ export async function saveCopilotAuth(accessToken: string): Promise<void> {
  *  on transient failure and never overwrites BYOK `customModels` while BYOK is active. */
 export async function refreshCopilotModels(): Promise<{ models: string[]; apiBase: string }> {
   const token = await getValidCopilotToken();
-  const s = await chrome.storage.local.get([STORAGE_KEY, 'activeProvider', 'customKey']);
-  const auth = s[STORAGE_KEY] as CopilotAuth | undefined;
+  const s = await chrome.storage.local.get([STORAGE_KEY, LEGACY_STORAGE_KEY, 'activeProvider', 'customKey']);
+  const auth = (s[STORAGE_KEY] as CopilotAuth | undefined) ?? (s[LEGACY_STORAGE_KEY] as CopilotAuth | undefined);
   const endpoints = await getGithubEndpoints();
   const apiBase = resolveCopilotApiBase(endpoints, auth?.apiEndpoint);
   const { models, anySucceeded, lastError } = await fetchCopilotModelsDetailed(apiBase, token);
@@ -466,8 +475,8 @@ export async function refreshCopilotModels(): Promise<{ models: string[]; apiBas
 
 /** Check if Copilot SSO is configured. */
 export async function isCopilotConfigured(): Promise<boolean> {
-  const s = await chrome.storage.local.get([STORAGE_KEY]);
-  return !!(s[STORAGE_KEY] as CopilotAuth | undefined)?.accessToken;
+  const auth = await readStoredCopilotAuth();
+  return !!auth?.accessToken;
 }
 
 async function restoreByokAfterSignOut(s: Record<string, unknown>): Promise<boolean> {
@@ -492,7 +501,14 @@ async function restoreByokAfterSignOut(s: Record<string, unknown>): Promise<bool
 /** Sign out of Copilot and restore saved BYOK credentials when present. */
 export async function signOutCopilot(): Promise<void> {
   inflightTokenRefresh.clear();
-  await chrome.storage.local.remove([STORAGE_KEY, COPILOT_PENDING_KEY, 'copilotApiBase', 'copilotModels']);
+  await chrome.storage.local.remove([
+    STORAGE_KEY,
+    LEGACY_STORAGE_KEY,
+    COPILOT_PENDING_KEY,
+    LEGACY_COPILOT_PENDING_KEY,
+    'copilotApiBase',
+    'copilotModels',
+  ]);
   const s = await chrome.storage.local.get([
     'customKey', 'activeProvider', 'byokUrl', 'byokKey', 'byokModel', 'byokModels',
   ]);

@@ -4,7 +4,7 @@ import { Cloud, CloudDownload, ExternalLink, Library, BookOpen, FileUp, FolderUp
 import { Button } from '../../../components/ui/button';
 import { LocalDocument } from '../../types';
 import { contentHasTag, parseFrontmatterFields, splitFrontmatter } from '../../../lib/frontmatter';
-import { MagpieEmptyIllustration } from '../BrandMark';
+import { VesperEmptyMark } from '../BrandMark';
 import { safeHttpUrl } from './documentHighlight';
 
 // Machine-gathered research sources (a deep run captures dozens) collapse into
@@ -58,33 +58,45 @@ export const LoreTabToggle: React.FC<{
   globalLabel: string;
   onSelect: (global: boolean) => void;
 }> = ({ showLore, workspaceLabel, globalLabel, onSelect }) => (
-  <div className="flex gap-2 p-4 border-b border-border bg-card shrink-0">
-    <Button
-      variant={!showLore ? 'default' : 'secondary'}
-      className="flex-1 h-8 text-xs"
-      aria-pressed={!showLore}
-      onClick={() => onSelect(false)}
-    >
-      <BookOpen className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" /> {workspaceLabel}
-    </Button>
-    <Button
-      variant={showLore ? 'default' : 'secondary'}
-      className="flex-1 h-8 text-xs"
-      aria-pressed={showLore}
-      onClick={() => onSelect(true)}
-    >
-      <Library className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" /> {globalLabel}
-    </Button>
+  <div className="px-3 pt-2.5 pb-1.5 bg-transparent shrink-0">
+    <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-muted/75 border border-border/60">
+      <button
+        type="button"
+        aria-pressed={!showLore}
+        onClick={() => onSelect(false)}
+        className={`h-7 inline-flex items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          !showLore
+            ? 'bg-card text-foreground shadow-sm border border-border/70'
+            : 'text-muted-foreground hover:text-foreground border border-transparent'
+        }`}
+      >
+        <BookOpen className="w-3.5 h-3.5" aria-hidden="true" /> {workspaceLabel}
+      </button>
+      <button
+        type="button"
+        aria-pressed={showLore}
+        onClick={() => onSelect(true)}
+        className={`h-7 inline-flex items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          showLore
+            ? 'bg-card text-foreground shadow-sm border border-border/70'
+            : 'text-muted-foreground hover:text-foreground border border-transparent'
+        }`}
+      >
+        <Library className="w-3.5 h-3.5" aria-hidden="true" /> {globalLabel}
+      </button>
+    </div>
   </div>
 );
 
 function isImportSectionOpen(): boolean {
-  return typeof localStorage === 'undefined' || localStorage.getItem('magpie-section-import') !== 'false';
+  if (typeof localStorage === 'undefined') return true;
+  const val = localStorage.getItem('vesper-section-import') ?? localStorage.getItem('magpie-section-import');
+  return val !== 'false';
 }
 
 function saveImportSectionOpen(open: boolean): void {
   try {
-    localStorage.setItem('magpie-section-import', String(open));
+    localStorage.setItem('vesper-section-import', String(open));
   } catch {
     /* ignore */
   }
@@ -97,40 +109,40 @@ export const LoreImportTools: React.FC<{
   importPdfFiles: () => void;
 }> = ({ importing, importMarkdownFiles, importMarkdownFolder, importPdfFiles }) => (
   <details
-    className="border-b border-border bg-card shrink-0"
+    className="border-b border-border/60 bg-transparent shrink-0"
     open={isImportSectionOpen()}
     onToggle={e => saveImportSectionOpen((e.target as HTMLDetailsElement).open)}
   >
-    <summary className="px-4 py-1.5 text-xs font-medium text-muted-foreground cursor-pointer select-none hover:text-foreground">
-      Import Tools
+    <summary className="px-3 py-1 text-[10.5px] font-medium text-muted-foreground cursor-pointer select-none hover:text-foreground">
+      Import
     </summary>
-    <div className="flex gap-2 px-4 pb-2">
+    <div className="grid grid-cols-3 gap-1.5 px-3 pb-2.5">
       <Button
         variant="outline"
-        className="flex-1 h-7 text-[10px] rounded-lg font-medium"
+        className="h-7 text-[11px] rounded-lg font-medium border-border/70 bg-card/70 hover:bg-accent"
         onClick={importMarkdownFiles}
         disabled={importing}
         title="Import local .md files"
       >
-        <FileUp className="w-3 h-3 mr-1.5" /> {importing ? 'Importing…' : 'Import .md'}
+        <FileUp className="w-3 h-3 mr-1" /> {importing ? 'Importing…' : '.md'}
       </Button>
       <Button
         variant="outline"
-        className="flex-1 h-7 text-[10px] rounded-lg font-medium"
+        className="h-7 text-[11px] rounded-lg font-medium border-border/70 bg-card/70 hover:bg-accent"
         onClick={importMarkdownFolder}
         disabled={importing}
         title="Import a folder of .md files — relative images are embedded"
       >
-        <FolderUp className="w-3 h-3 mr-1.5" /> {importing ? 'Importing…' : 'Folder'}
+        <FolderUp className="w-3 h-3 mr-1" /> {importing ? 'Importing…' : 'Folder'}
       </Button>
       <Button
         variant="outline"
-        className="flex-1 h-7 text-[10px] rounded-lg font-medium"
+        className="h-7 text-[11px] rounded-lg font-medium border-border/70 bg-card/70 hover:bg-accent"
         onClick={importPdfFiles}
         disabled={importing}
         title="Import PDFs — text extracted by code, scanned pages read by vision model"
       >
-        <FileText className="w-3 h-3 mr-1.5" /> PDF
+        <FileText className="w-3 h-3 mr-1" /> PDF
       </Button>
     </div>
   </details>
@@ -183,8 +195,8 @@ export const LoreEmptyState: React.FC<{
   showLore: boolean;
   onClearSearch: () => void;
 }> = ({ searchQuery, showLore, onClearSearch }) => (
-  <div className="flex flex-col items-center justify-center h-full text-center p-8 space-y-4">
-    <MagpieEmptyIllustration size={84} className="text-muted-foreground" />
+  <div className="flex flex-col items-center justify-center h-full text-center p-8 space-y-3.5">
+    <VesperEmptyMark size={46} className="shadow-card rounded-xl" />
     <LoreEmptyBody searchQuery={searchQuery} showLore={showLore} onClearSearch={onClearSearch} />
   </div>
 );

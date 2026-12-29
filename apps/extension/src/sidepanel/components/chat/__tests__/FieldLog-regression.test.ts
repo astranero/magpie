@@ -2,8 +2,6 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import postcss from 'postcss';
-import tailwindcss from 'tailwindcss';
 import { FieldLog, resolvePhaseRailState } from '../FieldLog';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -91,7 +89,7 @@ describe('FieldLog semantics, contrast, wrapping, and terminal phases (FILE-76-4
     }
   });
 
-  it('meets WCAG contrast classes on ink-panel and compiles village highlight override', async () => {
+  it('meets WCAG contrast classes on ink-panel', () => {
     act(() => {
       root.render(
         React.createElement(FieldLog, {
@@ -112,13 +110,7 @@ describe('FieldLog semantics, contrast, wrapping, and terminal phases (FILE-76-4
     expect(html).toContain('text-white/60');
     expect(html).toContain('opacity-70');
     const panelEl = container.firstElementChild as HTMLElement;
-    expect(panelEl.className).toContain('[.village_&]:[--highlight:24_85%_64%]');
-
-    const result = await postcss([
-      tailwindcss({
-        content: [{ raw: `<div class="${panelEl.className}"></div>`, extension: 'html' }],
-      }),
-    ]).process('@tailwind utilities;', { from: undefined });
-    expect(result.css).toMatch(/\.village\s+[^\s{]+\s*\{[^}]*--highlight:\s*24 85% 64%/);
+    expect(panelEl.className).toContain('ink-panel');
+    expect(panelEl.className).toContain('border-white/10');
   });
 });

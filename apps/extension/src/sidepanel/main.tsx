@@ -4,9 +4,14 @@ import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { installCrashHandlers, crumb } from '../lib/crash-log';
 import { createMemoryCrumbGate, readPerformanceMemorySample } from './main-mem-monitor';
-import { THEME_STORAGE_KEY, THEME_CHANGED_EVENT, readThemePref, resolveTheme } from '../lib/theme';
+import { migrateLocalStorageKeys } from '../lib/storage-migration';
+import { THEME_CHANGED_EVENT, loadStoredThemePref, resolveTheme } from '../lib/theme';
 import { isExtensionOriginSender } from '../lib/sender-guard';
 import '../i18n'; // Initialize i18n before rendering
+
+// Migrate legacy Magpie localStorage preferences (theme, language, UI flags)
+// once before reading theme so existing users keep their settings seamlessly.
+migrateLocalStorageKeys();
 
 // The sidepanel shares a renderer process with the offscreen doc and can crash on
 // its own (OOM while rendering a huge report, or an uncaught error). Capture
@@ -70,23 +75,14 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
   );
 }
 
-// Theme: follows the OS by default; the Theme setting (Settings → Appearance)
-// overrides with an explicit choice. Toggles the class the design tokens are
-// keyed on (previously the theme was dead code — nothing ever applied it).
-//
-// 'village' and 'ghibli' are scene palettes, not points on a light/dark axis:
-// both are light themes, so choosing either turns .dark off. resolveTheme
-// guarantees at most one class is ever on — they key the same tokens, so two at
-// once would be settled by CSS source order instead of by the user.
+// Theme: Obsidian Dark by default (dark-first); Settings → Appearance switches
+// live between Dark, Light, and System (OS synced).
 function applyThemePref(): void {
-  let raw: string | null = null;
-  try { raw = localStorage.getItem(THEME_STORAGE_KEY); } catch { /* private mode */ }
   const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const { dark, village, ghibli } = resolveTheme(readThemePref(raw), prefersDark);
+  const { dark } = resolveTheme(loadStoredThemePref(), prefersDark);
   document.documentElement.classList.toggle('dark', dark);
-  document.documentElement.classList.toggle('village', village);
-  document.documentElement.classList.toggle('ghibli', ghibli);
 }
+
 if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   applyThemePref();
   try {

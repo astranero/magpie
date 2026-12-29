@@ -38,13 +38,13 @@ export function sanitizeMarkdownLink(rawUrl: string): string {
   return allowParsedOrRelative(input.normalized, input.trimmed, SAFE_LINK_SCHEMES);
 }
 
-/** Sanitize a markdown image src. Allows https/http/blob, internal magpie-img://, and safe raster base64 data URIs (blocks SVG and //). */
+/** Sanitize a markdown image src. Allows https/http/blob, internal vesper-img:// (and legacy magpie-img://), and safe raster base64 data URIs (blocks SVG and //). */
 export function sanitizeMarkdownImage(rawUrl: string): string {
   const input = normalizeUrlInput(rawUrl);
   if (!input) return '';
   const { trimmed, normalized } = input;
 
-  if (/^magpie-img:\/\/[a-z0-9_.-]+$/i.test(normalized)) return trimmed;
+  if (/^(?:vesper|magpie)-img:\/\/[a-z0-9_.-]+$/i.test(normalized)) return trimmed;
   if (/^data:/i.test(normalized)) return SAFE_RASTER_DATA_IMAGE.test(normalized) ? trimmed : '';
   if (normalized.startsWith('/')) return trimmed;
   return allowParsedOrRelative(normalized, trimmed, SAFE_IMAGE_SCHEMES);

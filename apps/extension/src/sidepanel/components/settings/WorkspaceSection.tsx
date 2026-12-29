@@ -35,7 +35,7 @@ export const WorkspaceRulesSection: React.FC<{
         value={rulesDraft}
         onChange={(e) => setRulesDraft(e.target.value)}
         onBlur={handleBlur}
-        placeholder="Tell Magpie your baseline rules (e.g. stack, formatting preferences, coding rules)."
+        placeholder="Tell Vesper your baseline rules (e.g. stack, formatting preferences, coding rules)."
         rows={4}
         className="w-full rounded-lg border border-border bg-background px-3 py-2 text-xs leading-relaxed resize-y focus:outline-none focus:ring-2 focus:ring-ring"
       />

@@ -23,7 +23,7 @@ import {
   PHASE_ORDER,
   type ResearchPhase,
 } from '../../../lib/research-activity';
-import { FlyingMagpie } from '../FlyingMagpie';
+import { VesperPulse } from '../FlyingMagpie';
 
 const PHASE_ICON: Record<string, LucideIcon> = {
   WEB: Globe,
@@ -195,9 +195,9 @@ export const FieldLog: React.FC<{ log: string[]; onStop: () => void }> = ({ log,
   const iconTone = PHASE_ICON_TONE[act.phase] ?? 'text-highlight';
 
   return (
-    <div className="w-full max-w-[95%] rounded-xl ink-panel [.village_&]:[--highlight:24_85%_64%] shadow-card overflow-hidden animate-in fade-in motion-reduce:animate-none">
+    <div className="w-full max-w-[95%] rounded-xl ink-panel border border-white/10 shadow-card overflow-hidden animate-in fade-in motion-reduce:animate-none">
       <div className="flex items-center gap-2 px-3.5 py-2 border-b border-white/10">
-        <FlyingMagpie size={20} className="shrink-0" />
+        <VesperPulse size={18} className="shrink-0" />
         <span className="text-xs font-medium opacity-80 flex-1">Field log — chat stays open</span>
         <button
           type="button"

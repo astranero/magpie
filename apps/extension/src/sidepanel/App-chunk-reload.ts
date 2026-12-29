@@ -1,4 +1,4 @@
-export const CHUNK_RELOAD_KEY = 'magpie-chunk-reload';
+export const CHUNK_RELOAD_KEY = 'vesper-chunk-reload';
 
 export interface ChunkReloadDeps {
   getStorage?: () => Storage | null;

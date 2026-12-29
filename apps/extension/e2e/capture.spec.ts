@@ -58,10 +58,10 @@ test('imported document is searchable and opens at the matched passage', async (
 
   // Reload so the sidepanel picks up the new project + document
   await page.reload();
-  await page.getByRole('button', { name: /lore/i }).first().click().catch(() => {});
+  await page.locator('header nav').getByRole('button', { name: /sources/i }).click();
 
   // Library search finds the doc by content
-  const search = page.getByPlaceholder(/Search your lore/i);
+  const search = page.getByPlaceholder(/Search sources/i);
   await expect(search).toBeVisible({ timeout: 8000 });
   await search.fill('photogenic marsupials');
   await expect(page.getByText(/quokka-facts/i).first()).toBeVisible({ timeout: 10000 });

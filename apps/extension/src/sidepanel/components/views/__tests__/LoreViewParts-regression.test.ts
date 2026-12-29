@@ -203,12 +203,12 @@ describe('LoreEmptyState i18n integration (XC-12-04)', () => {
         }),
       );
     });
-    expect(container.textContent).toContain('No documents yet');
+    expect(container.textContent).toContain('No sources yet');
 
     await act(async () => {
       await i18n.changeLanguage('fi');
     });
-    expect(container.textContent).toContain('Ei dokumentteja vielä');
+    expect(container.textContent).toContain('Ei lähteitä vielä');
     expect(container.textContent).toContain('Kaappaa');
 
     act(() => {
@@ -220,6 +220,6 @@ describe('LoreEmptyState i18n integration (XC-12-04)', () => {
         }),
       );
     });
-    expect(container.textContent).toContain('Ei dokumentteja vielä');
+    expect(container.textContent).toContain('Ei lähteitä vielä');
   });
 });

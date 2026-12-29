@@ -32,7 +32,7 @@ describe('sidepanel index.css prefers-reduced-motion guard (XC13-11)', () => {
     expect(block).toContain('animation-iteration-count: 1 !important');
     expect(block).toContain('transition-duration: 0.01ms !important');
     expect(block).toContain('scroll-behavior: auto !important');
-    expect(block).toContain('.magpie-flap');
-    expect(block).toContain('.magpie-thinker svg');
+    expect(block).toContain('.vesper-pulse-star');
+    expect(block).toContain('.vesper-pulse-ring');
   });
 });

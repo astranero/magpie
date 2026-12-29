@@ -190,7 +190,7 @@ export async function osmSearch(query: string, signal?: AbortSignal): Promise<Se
   const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=json&limit=3&addressdetails=1`;
   const res = await fetch(url, {
     signal,
-    headers: { 'User-Agent': 'MagpieResearchAssistant/2.0' },
+    headers: { 'User-Agent': 'VesperResearchAssistant/2.0' },
   });
   if (!res.ok) return [];
   const data = await res.json();
@@ -321,7 +321,7 @@ export async function redditSearch(query: string, signal?: AbortSignal, clientId
     signal,
     headers: {
       'Authorization': `Bearer ${token}`,
-      'User-Agent': 'MagpieResearchAssistant/2.0 (by /u/magpie)',
+      'User-Agent': 'VesperResearchAssistant/2.0 (by /u/vesper)',
     },
   });
   if (!res.ok) return [];
@@ -427,7 +427,7 @@ export async function githubSearch(query: string, signal?: AbortSignal): Promise
   const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&sort=stars&per_page=5`;
   const res = await fetch(url, {
     signal,
-    headers: { 'Accept': 'application/vnd.github.v3+json', 'User-Agent': 'MagpieResearchAssistant/2.0' },
+    headers: { 'Accept': 'application/vnd.github.v3+json', 'User-Agent': 'VesperResearchAssistant/2.0' },
   });
   if (!res.ok) return [];
   const data = await res.json();

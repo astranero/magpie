@@ -205,7 +205,7 @@ const CitationChip: React.FC<{
   return (
     <button
       type="button"
-      className="inline-flex items-center justify-center px-1.5 mx-0.5 text-[10px] font-mono font-bold rounded bg-primary/10 text-primary border border-primary/30 cursor-pointer hover:bg-primary/20 transition-colors no-underline align-super focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1"
+      className="inline-flex items-center justify-center px-1.5 py-[0.5px] mx-0.5 text-[10px] font-mono font-semibold rounded-md bg-primary/12 text-primary border border-primary/25 cursor-pointer hover:bg-primary/22 transition-colors no-underline align-super focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1"
       aria-label={ariaLabel}
       title={title}
       onClick={onActivate}
@@ -274,20 +274,22 @@ const ResolvedSourcesFooter: React.FC<{
   groups: CitationGroup[];
   onOpenDocument?: (docId: string, anchorId?: string) => void;
 }> = ({ groups, onOpenDocument }) => (
-  <div className="mt-3 pt-2 border-t border-border/60">
-    <div className="text-xs font-medium text-muted-foreground mb-1.5">Sources</div>
+  <div className="mt-3.5 pt-2.5 border-t border-border/60">
+    <div className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-muted-foreground/80 mb-1.5">
+      Sources
+    </div>
     <ol className="space-y-1 list-none p-0 m-0">
       {groups.map(group => {
         const nums = [...new Set(group.entries.map(e => e.num))].sort((a, b) => a - b);
         const firstAnchor = group.entries[0].anchor;
         return (
-          <li key={group.docId} className="flex items-start gap-1.5 text-[11px] text-muted-foreground">
-            <span className="font-semibold text-primary shrink-0 tabular-nums">
+          <li key={group.docId} className="flex items-start gap-1.5 text-[11.5px] text-muted-foreground">
+            <span className="font-mono text-[10.5px] font-semibold text-primary shrink-0 tabular-nums">
               {nums.map(n => `[${n}]`).join('')}
             </span>
             <button
               onClick={() => group.docId && onOpenDocument?.(group.docId, firstAnchor)}
-              className="text-left cursor-pointer bg-transparent border-none p-0 hover:text-primary hover:underline transition-colors leading-snug truncate max-w-[300px]"
+              className="text-left cursor-pointer bg-transparent border-none p-0 hover:text-foreground hover:underline transition-colors leading-snug truncate max-w-[310px]"
               title="Click to view source"
             >
               {group.docTitle}
@@ -303,15 +305,17 @@ const FallbackSourcesFooter: React.FC<{
   sources: Array<{ docId: string; docTitle: string; url?: string }>;
   onOpenDocument?: (docId: string, anchorId?: string) => void;
 }> = ({ sources, onOpenDocument }) => (
-  <div className="mt-3 pt-2 border-t border-border/60">
-    <div className="text-xs font-medium text-muted-foreground mb-1.5">Sources</div>
+  <div className="mt-3.5 pt-2.5 border-t border-border/60">
+    <div className="text-[10.5px] font-medium uppercase tracking-[0.06em] text-muted-foreground/80 mb-1.5">
+      Sources
+    </div>
     <ol className="space-y-1 list-none p-0 m-0">
       {sources.map((src, idx) => (
-        <li key={src.docId || idx} className="flex items-start gap-1.5 text-[11px] text-muted-foreground">
-          <span className="font-semibold text-primary shrink-0 tabular-nums">[{idx + 1}]</span>
+        <li key={src.docId || idx} className="flex items-start gap-1.5 text-[11.5px] text-muted-foreground">
+          <span className="font-mono text-[10.5px] font-semibold text-primary shrink-0 tabular-nums">[{idx + 1}]</span>
           <button
             onClick={() => src.docId && onOpenDocument?.(src.docId)}
-            className="text-left cursor-pointer bg-transparent border-none p-0 hover:text-primary hover:underline transition-colors leading-snug truncate max-w-[300px]"
+            className="text-left cursor-pointer bg-transparent border-none p-0 hover:text-foreground hover:underline transition-colors leading-snug truncate max-w-[310px]"
             title="Click to view source"
           >
             {src.docTitle}

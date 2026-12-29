@@ -4,7 +4,7 @@ import { Select as SelectPrimitive } from "@base-ui/react/select"
 import { cn } from "../../lib/utils"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 
-// Magpie plumage design language: soft corners, crisp 1px borders.
+// Vesper precision design language: crisp 1px borders, clean elevation.
 
 const Select = SelectPrimitive.Root
 

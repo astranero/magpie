@@ -351,7 +351,7 @@ function useProviderCatalogState() {
 }
 
 function usePreferenceState() {
-  const [folderName, setFolderName] = useState('Magpie');
+  const [folderName, setFolderName] = useState('Vesper');
   const [syncResearchSources, setSyncResearchSources] = useState(false);
   const [routeChatThroughCli, setRouteChatThroughCli] = useState<string>('disabled');
   const [cliCommandTemplate, setCliCommandTemplate] = useState('auto');

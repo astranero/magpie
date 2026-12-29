@@ -25,7 +25,8 @@ import { runCliChat } from './cli-chat';
 
 const NO_SOURCES_SENTINEL = 'NO_SOURCES_IN_WORKSPACE';
 const NO_SOURCES_REPLACEMENT = 'This information was not found in your sources.';
-const UI_LANGUAGE_STORAGE_KEY = 'magpie-ui-language';
+const UI_LANGUAGE_STORAGE_KEY = 'vesper-ui-language';
+const LEGACY_UI_LANGUAGE_STORAGE_KEY = 'magpie-ui-language';
 const SW_LOCALES = { en: enLocale, fi: fiLocale } as const;
 
 type SwLang = keyof typeof SW_LOCALES;
@@ -40,8 +41,9 @@ function normalizeSwLang(raw: unknown): SwLang | null {
 
 async function resolveWorkerLanguage(): Promise<SwLang> {
   try {
-    const stored = await chrome?.storage?.local?.get?.([UI_LANGUAGE_STORAGE_KEY]);
-    const pref = normalizeSwLang((stored as Record<string, unknown> | undefined)?.[UI_LANGUAGE_STORAGE_KEY]);
+    const stored = await chrome?.storage?.local?.get?.([UI_LANGUAGE_STORAGE_KEY, LEGACY_UI_LANGUAGE_STORAGE_KEY]);
+    const rec = stored as Record<string, unknown> | undefined;
+    const pref = normalizeSwLang(rec?.[UI_LANGUAGE_STORAGE_KEY] ?? rec?.[LEGACY_UI_LANGUAGE_STORAGE_KEY]);
     if (pref) return pref;
   } catch { /* ignore */ }
   try {

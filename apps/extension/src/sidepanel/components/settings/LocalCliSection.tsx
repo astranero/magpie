@@ -267,7 +267,8 @@ export const CompanionTokenField: React.FC<{ visible: boolean }> = ({ visible })
       </label>
       <p className="text-[10px] text-muted-foreground font-mono leading-normal">
         Paste the ephemeral token printed by <code>companion-mcp.js</code> at startup, or generate
-        one here and start the companion with the same <code>MAGPIE_COMPANION_TOKEN</code>.
+        one here and start the companion with the same <code>VESPER_COMPANION_TOKEN</code> (legacy{' '}
+        <code>MAGPIE_COMPANION_TOKEN</code> also supported).
       </p>
       <div className="flex gap-1.5">
         <Input

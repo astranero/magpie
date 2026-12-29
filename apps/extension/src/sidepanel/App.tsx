@@ -5,7 +5,6 @@ import { FileText } from 'lucide-react';
 import type { ChatViewProps } from './components/ChatView';
 import { CHAT_STREAM_PORT, RUNTIME_ACTION } from '../lib/messages';
 import { Header } from './components/layout/Header';
-import { Navbar } from './components/layout/Navbar';
 import { Button } from '../components/ui/button';
 import { timeAgo } from '../lib/format';
 import type { TabInfo, View } from './types';
@@ -16,7 +15,6 @@ import {
   buildChatViewProps,
   buildHeaderProps,
   buildLoreViewProps,
-  buildNavbarProps,
   buildSettingsViewProps,
 } from './hooks/viewProps';
 
@@ -70,16 +68,16 @@ function LoreTabContextBar({ view, tabInfo, capturing, onCapture, t }: {
 }) {
   if (view !== 'lore' || !tabInfo) return null;
   return (
-    <div className="flex items-center gap-3 p-3 border-b border-border bg-muted/40 shrink-0">
+    <div className="flex items-center gap-2.5 px-3 py-2 border-b border-border/70 bg-card/60 shrink-0">
       {tabInfo.favIconUrl ? (
-        <img src={tabInfo.favIconUrl} className="w-4 h-4 object-contain grayscale opacity-80" alt="" />
+        <img src={tabInfo.favIconUrl} className="w-3.5 h-3.5 object-contain rounded-sm opacity-85 shrink-0" alt="" />
       ) : (
-        <div className="w-4 h-4 flex items-center justify-center text-muted-foreground">
-          <FileText size={14} />
+        <div className="w-3.5 h-3.5 flex items-center justify-center text-muted-foreground shrink-0">
+          <FileText size={13} />
         </div>
       )}
-      <div className="text-sm truncate font-medium flex-1 text-foreground">{tabInfo.title}</div>
-      <Button size="sm" onClick={onCapture} disabled={capturing} variant="default" className="shrink-0 h-8 text-xs rounded-lg font-semibold">
+      <div className="text-xs truncate font-medium flex-1 text-foreground/90">{tabInfo.title}</div>
+      <Button size="xs" onClick={onCapture} disabled={capturing} variant="default" className="shrink-0 h-6 px-2.5 text-[11px] rounded-md font-medium">
         {capturing ? t('lore.capturing') : t('lore.capture')}
       </Button>
     </div>
@@ -272,7 +270,6 @@ export default function App() {
         />
       </main>
       <SidepanelOverlays ctrl={ctrl} />
-      <Navbar {...buildNavbarProps(ctrl)} />
     </div>
   );
 }

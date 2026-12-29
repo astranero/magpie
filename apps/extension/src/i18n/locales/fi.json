@@ -1,11 +1,11 @@
 {
   "app": {
-    "name": "Magpie",
-    "tagline": "Tekoäly-tutkimusavustaja"
+    "name": "Vesper",
+    "tagline": "Tutkimuskumppanisi"
   },
   "nav": {
     "chat": "Keskustelu",
-    "lore": "Tietokanta",
+    "lore": "Lähteet",
     "config": "Asetukset"
   },
   "chat": {
@@ -15,7 +15,7 @@
     "stop": "Pysäytä generointi",
     "you": "Sinä",
     "system": "Järjestelmä",
-    "assistant": "Magpie-avustaja",
+    "assistant": "Vesper",
     "noSources": "Työtilasta ei löytynyt vastausta — vastataan yleistiedolla.",
     "searchingSources": "Haetaan lähteistäsi…",
     "readingPage": "Luetaan sivua…",
@@ -25,14 +25,14 @@
   "lore": {
     "capture": "Kaappaa",
     "capturing": "Kaapataan…",
-    "search": "Hae aarteistasi…",
-    "noDocuments": "Ei dokumentteja vielä",
+    "search": "Hae lähteistä…",
+    "noDocuments": "Ei lähteitä vielä",
     "workspace": "Työtila",
-    "globalLore": "Globaali tietokanta"
+    "globalLore": "Kaikki lähteet"
   },
   "settings": {
     "provider": "Tekoälypalvelun asetukset",
-    "providerSub": "Määritä tekoälypalvelu (tai käytä Copilotia yllä).",
+    "providerSub": "Määritä tekoälypalvelu (tai käytä Copilotia alla).",
     "copilot": "GitHub Copilot",
     "copilotSub": "Kirjaudu enterprise GitHub-tililläsi.",
     "copilotConnected": "Yhdistetty GitHub Copilotiin",

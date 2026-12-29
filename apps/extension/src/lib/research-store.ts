@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────
-// Research Job Store — Magpie
+// Research Job Store — Vesper
 // ─────────────────────────────────────────────
 // Crash-safe research job state:
 //   - job state (topic, plan, phase, logs)  → chrome.storage.local (small)
@@ -8,7 +8,10 @@
 // The service worker can die at any time. Every mutation is written to
 // persistent storage so `resumePendingResearch` can pick up where we left off.
 
-export const JOB_KEY = 'magpie-research-job';
+import { BRAND } from './brand';
+
+export const JOB_KEY = 'vesper-research-job';
+const LEGACY_JOB_KEY = 'magpie-research-job';
 export const HEARTBEAT_STALE_MS = 3 * 60 * 1000;      // 3 min — stale heartbeat → resumable
 export const JOB_MAX_AGE_MS = 12 * 60 * 60 * 1000;    // 12 h — hard age ceiling
 
@@ -73,8 +76,8 @@ function serialized<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 export async function getJob(): Promise<ResearchJob | null> {
-  const s = await chrome.storage.local.get([JOB_KEY]);
-  return (s[JOB_KEY] as ResearchJob) ?? null;
+  const s = await chrome.storage.local.get([JOB_KEY, LEGACY_JOB_KEY]);
+  return (s[JOB_KEY] as ResearchJob) ?? (s[LEGACY_JOB_KEY] as ResearchJob) ?? null;
 }
 
 /** Start (or replace) the current research job. */
@@ -118,7 +121,7 @@ export async function appendJobLog(line: string): Promise<void> {
 
 /** Clear the current job entirely. */
 export async function clearJob(): Promise<void> {
-  return serialized(() => chrome.storage.local.remove(JOB_KEY));
+  return serialized(() => chrome.storage.local.remove([JOB_KEY, LEGACY_JOB_KEY]));
 }
 
 /** Mark the job as actively running and refresh heartbeat. */
@@ -173,7 +176,7 @@ export async function isJobStale(): Promise<boolean> {
 
 // ── Scraped page cache (own IndexedDB — independent of the main app DB) ──
 
-const DB_NAME = 'MagpieResearchCacheDB';
+const DB_NAME = BRAND.dbNameResearchCache;
 const STORE = 'pages';
 let dbPromise: Promise<IDBDatabase> | null = null;
 

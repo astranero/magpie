@@ -1,6 +1,7 @@
 import React from 'react';
-import { BookOpen, Loader2, Pencil, Sparkles, StopCircle, User, XCircle } from 'lucide-react';
+import { BookOpen, Loader2, Pencil, StopCircle, XCircle } from 'lucide-react';
 import { ChatMessage, Flashcard, QuizQuestion, ResearchPlan, ResolvedCitation } from '../../types';
+import { VesperMark } from '../BrandMark';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { CollapsibleMessage } from './CollapsibleMessage';
 import { ErrorRecovery } from './ErrorRecovery';
@@ -48,16 +49,11 @@ const MessageSenderHeader: React.FC<{
   assistantLabel: string;
 }> = ({ message, customModel, youLabel, systemLabel, assistantLabel }) => {
   if (message.role === 'user') {
-    return (
-      <div className="flex items-center gap-1.5 px-1 text-[11px] font-semibold text-muted-foreground">
-        <span>{youLabel}</span>
-        <User size={10} className="text-muted-foreground/70" />
-      </div>
-    );
+    return <span className="sr-only">{youLabel}</span>;
   }
   if (message.role === 'system') {
     return (
-      <div className="flex items-center gap-1.5 px-1 text-[11px] font-semibold text-muted-foreground">
+      <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
         {message.streaming && <Loader2 size={10} className="text-muted-foreground/60 animate-spin motion-reduce:animate-none" />}
         <span>{systemLabel}</span>
       </div>
@@ -66,12 +62,12 @@ const MessageSenderHeader: React.FC<{
   const modelLabel =
     message.provider && message.provider !== 'custom' ? message.provider : customModel || null;
   return (
-    <div className="flex items-center gap-1.5 px-1 text-[11px] font-semibold text-muted-foreground">
-      <Sparkles size={10} className="text-primary shrink-0" />
+    <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-foreground/85">
+      <VesperMark size={13} className="text-primary shrink-0" />
       <span>{assistantLabel}</span>
       {modelLabel && (
-        <span className="font-mono text-[9px] px-1.5 py-0.5 rounded bg-muted border border-border text-muted-foreground">
-          {modelLabel}
+        <span className="font-mono text-[10px] text-muted-foreground/75 truncate max-w-[200px]">
+          · {modelLabel}
         </span>
       )}
     </div>
@@ -233,10 +229,10 @@ const UserMessageFooter: React.FC<{ props: MessageRowProps }> = ({ props }) => {
 function messageBubbleClass(m: ChatMessage): string {
   if (m.role === 'user') {
     const queuedCls = m.queued ? 'opacity-70' : '';
-    return `[contain:layout] w-full max-w-[70%] rounded-xl border px-3 py-2 text-sm bg-primary/10 border-primary/20 text-foreground ${queuedCls}`;
+    return `[contain:layout] max-w-[82%] rounded-2xl rounded-br-sm border px-3.5 py-2 text-[13.5px] bg-secondary/85 border-border/70 text-foreground ${queuedCls}`;
   }
   if (m.role === 'system') {
-    return '[contain:layout] w-full bg-muted/40 border-border/60 text-muted-foreground rounded-lg';
+    return '[contain:layout] w-full bg-muted/40 border border-border/60 text-muted-foreground rounded-xl px-3 py-2';
   }
   return '[contain:layout] w-full text-foreground';
 }

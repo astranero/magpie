@@ -13,7 +13,8 @@ let reindexRunning = false;
 let pendingEmbeddingMigration = false;
 let migrationRunning = false;
 const REINDEX_EMBED_BATCH = 64;
-const EMBED_MODEL_STORAGE_KEY = 'magpie-embedding-model';
+const EMBED_MODEL_STORAGE_KEY = 'vesper-embedding-model';
+const LEGACY_EMBED_MODEL_STORAGE_KEY = 'magpie-embedding-model';
 const CURRENT_EMBED_MODEL = 'multilingual-e5-small';
 
 function formatReindexError(err: unknown): string {
@@ -152,8 +153,13 @@ export async function handleReindexLibrary(request?: Record<string, unknown>): P
 
 export async function checkEmbeddingModelMigration(): Promise<void> {
   try {
-    const s = await chrome.storage.local.get([EMBED_MODEL_STORAGE_KEY]);
-    if (s[EMBED_MODEL_STORAGE_KEY] === CURRENT_EMBED_MODEL) return;
+    const s = await chrome.storage.local.get([EMBED_MODEL_STORAGE_KEY, LEGACY_EMBED_MODEL_STORAGE_KEY]);
+    if (s[EMBED_MODEL_STORAGE_KEY] === CURRENT_EMBED_MODEL || s[LEGACY_EMBED_MODEL_STORAGE_KEY] === CURRENT_EMBED_MODEL) {
+      if (s[EMBED_MODEL_STORAGE_KEY] !== CURRENT_EMBED_MODEL) {
+        await chrome.storage.local.set({ [EMBED_MODEL_STORAGE_KEY]: CURRENT_EMBED_MODEL });
+      }
+      return;
+    }
     const docCount = await getDocumentCount();
     if (docCount === 0) {
       await chrome.storage.local.set({ [EMBED_MODEL_STORAGE_KEY]: CURRENT_EMBED_MODEL });

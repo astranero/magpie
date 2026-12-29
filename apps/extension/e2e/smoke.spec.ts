@@ -37,17 +37,21 @@ test('chat empty state surfaces starter commands', async () => {
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
   await page.getByRole('button', { name: /chat/i }).click();
-  await expect(page.getByText('START HERE')).toBeVisible({ timeout: 8000 });
+  await expect(page.getByText(/start here/i)).toBeVisible({ timeout: 8000 });
   await expect(page.getByText('/research')).toBeVisible();
   await page.close();
 });
 
-test('bottom nav switches between Lore, Chat, Config', async () => {
+test('unified top-bar nav switches between Sources, Chat, and Settings without a bottom nav', async () => {
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
-  await page.getByRole('button', { name: /config/i }).click();
+  const headerBox = (await page.locator('header').boundingBox())!;
+  expect(headerBox.height).toBeLessThanOrEqual(52);
+  await page.locator('header nav').getByRole('button', { name: /settings/i }).click();
   await expect(page.getByText(/AI Provider Configuration/i)).toBeVisible({ timeout: 8000 });
-  await page.getByRole('button', { name: /chat/i }).click();
+  await page.locator('header nav').getByRole('button', { name: /sources/i }).click();
+  await expect(page.getByPlaceholder(/Search sources/i)).toBeVisible({ timeout: 8000 });
+  await page.locator('header nav').getByRole('button', { name: /chat/i }).click();
   await expect(page.getByPlaceholder(/Ask a question/i)).toBeVisible();
   await page.close();
 });
@@ -135,7 +139,7 @@ test('provider sections coexist: BYOK model picker searches without touching Cop
     page = await context.newPage();
     // Now load the actual sidepanel with the pre-seeded storage.
     await page.goto(`chrome-extension://${extensionId}/sidepanel.html`);
-    await page.getByRole('button', { name: /config/i }).click();
+    await page.locator('header nav').getByRole('button', { name: /settings/i }).click();
 
     // Both sections render side by side.
     await expect(page.getByText(/GitHub Copilot/i).first()).toBeVisible({ timeout: 8000 });

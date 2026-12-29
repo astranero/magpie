@@ -73,7 +73,7 @@ test('markdown renders tables, code, and KaTeX math (no raw markup leaks)', asyn
   await expect(workspace).toBeVisible({ timeout: 10000 });
   await workspace.click();
   await page.getByRole('option', { name: projectTitle, exact: true }).click();
-  await page.getByRole('button', { name: /lore/i }).first().click().catch(() => {});
+  await page.locator('header nav').getByRole('button', { name: /sources/i }).click();
   const renderCheckDoc = page.getByText(/render-check/i).first();
   await expect(renderCheckDoc).toBeVisible({ timeout: 10000 });
   await renderCheckDoc.click();
