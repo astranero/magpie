@@ -51,16 +51,24 @@ function hasRawImagePayload(img: any): boolean {
   return Boolean(img && typeof img.width === 'number' && typeof img.height === 'number' && img.data);
 }
 
+function unwrapImageBitmap(img: unknown): ImageBitmap | null {
+  if (typeof ImageBitmap === 'undefined' || !img || typeof img !== 'object') return null;
+  if (img instanceof ImageBitmap) return img;
+  const candidate = (img as { bitmap?: unknown }).bitmap;
+  return candidate instanceof ImageBitmap ? candidate : null;
+}
+
 function renderImageToCanvas(
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
   img: any,
 ): { width: number; height: number } | null {
-  if (typeof ImageBitmap !== 'undefined' && img instanceof ImageBitmap) {
-    canvas.width = img.width;
-    canvas.height = img.height;
-    ctx.drawImage(img, 0, 0);
-    return { width: img.width, height: img.height };
+  const bmp = unwrapImageBitmap(img);
+  if (bmp) {
+    canvas.width = bmp.width;
+    canvas.height = bmp.height;
+    ctx.drawImage(bmp, 0, 0);
+    return { width: bmp.width, height: bmp.height };
   }
   if (!hasRawImagePayload(img)) return null;
   canvas.width = img.width;
@@ -91,12 +99,33 @@ function isImagePaintOp(fn: number, OPS: any): boolean {
   );
 }
 
+const IMAGE_OBJ_TIMEOUT_MS = 3000;
+
 function resolvePageImageObject(page: any, fn: number, arg: any, OPS: any): Promise<any> {
   if (fn === OPS.paintInlineImageXObject) return Promise.resolve(arg);
   if (typeof arg !== 'string') return Promise.resolve(null);
+  const store = arg.startsWith('g_') ? page?.commonObjs : page?.objs;
+  if (!store || typeof store.get !== 'function') return Promise.resolve(null);
   return new Promise<any>(res => {
-    try { page.objs.get(arg, res); } catch { res(null); }
-    setTimeout(() => res(null), 3000);
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const settle = (val: any) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      res(val);
+    };
+    try {
+      store.get(arg, settle);
+    } catch {
+      settle(null);
+    }
+    if (!settled) {
+      timer = setTimeout(() => settle(null), IMAGE_OBJ_TIMEOUT_MS);
+    }
   });
 }
 

@@ -14,6 +14,8 @@
 //   5. Use session token as Bearer against api.githubcopilot.com/chat/completions
 //   6. Session token expires (~30 min) — auto-refresh using stored access_token
 
+import { isAllowedProviderUrl } from './settings';
+
 // Copilot's registered OAuth app client_id (public — same one `gh` CLI uses).
 // GitHub Enterprise deployments can register their own OAuth app; override it
 // via the `githubClientId` setting.
@@ -79,6 +81,16 @@ export interface GithubEndpoints {
   copilotApiUrl: string;
 }
 
+function ensureAllowedEndpointUrl(raw: string, label: string): string {
+  const trimmed = raw.trim();
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  const candidate = hasScheme ? trimmed : `https://${trimmed}`;
+  if (!isAllowedProviderUrl(candidate)) {
+    throw new Error(`${label} must use https:// (plain http:// is only allowed for loopback hosts)`);
+  }
+  return candidate.replace(/\/+$/, '');
+}
+
 /**
  * Derive every GitHub/Copilot endpoint from a base host so the same flow works
  * against github.com AND a GitHub Enterprise Server instance. Exported for tests.
@@ -94,20 +106,21 @@ export function resolveGithubEndpoints(
   copilotApiUrl?: string,
   clientId?: string,
 ): GithubEndpoints {
-  const withHttps = (raw: string) => /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
-  const normalizeBase = (raw: string) => withHttps(raw.trim()).replace(/\/+$/, '');
+  const rawBase = baseUrl?.trim() || DEFAULT_GITHUB_BASE_URL;
+  const base = ensureAllowedEndpointUrl(rawBase, 'GitHub base URL');
+  const isDotCom = /^https:\/\/github\.com$/i.test(base);
+  const apiBase = isDotCom ? 'https://api.github.com' : `${base}/api/v3`;
   // Public Copilot needs the /v1 path (see normalizeCopilotApiBase); an
   // enterprise proxy's own base is used exactly as the user provides it.
-  const normalizeApi = (raw: string) => normalizeCopilotApiBase(withHttps(raw.trim()));
-  const base = normalizeBase(baseUrl || DEFAULT_GITHUB_BASE_URL);
-  const isDotCom = /^https?:\/\/github\.com$/i.test(base);
-  const apiBase = isDotCom ? 'https://api.github.com' : `${base}/api/v3`;
+  const resolvedApiUrl = copilotApiUrl?.trim()
+    ? normalizeCopilotApiBase(ensureAllowedEndpointUrl(copilotApiUrl, 'Copilot API URL'))
+    : COPILOT_API_URL;
   return {
-    clientId: (clientId || COPILOT_CLIENT_ID).trim(),
+    clientId: clientId?.trim() || COPILOT_CLIENT_ID,
     deviceCodeUrl: `${base}/login/device/code`,
     tokenUrl: `${base}/login/oauth/access_token`,
     copilotTokenUrl: `${apiBase}/copilot_internal/v2/token`,
-    copilotApiUrl: copilotApiUrl?.trim() ? normalizeApi(copilotApiUrl) : COPILOT_API_URL,
+    copilotApiUrl: resolvedApiUrl,
   };
 }
 
@@ -284,6 +297,29 @@ export async function getCopilotSessionToken(accessToken: string): Promise<{ tok
   };
 }
 
+// Deduplicate concurrent session-token refreshes per GitHub access token.
+const inflightTokenRefresh = new Map<string, Promise<string>>();
+
+async function refreshCopilotSession(auth: CopilotAuth): Promise<string> {
+  const { token, expiresAt, apiEndpoint } = await getCopilotSessionToken(auth.accessToken);
+  // Re-read storage before persisting so a concurrent signOutCopilot() or
+  // account switch is never overwritten/resurrected.
+  const latest = await chrome.storage.local.get([STORAGE_KEY]);
+  const current = latest[STORAGE_KEY] as CopilotAuth | undefined;
+  if (!current || current.accessToken !== auth.accessToken) {
+    throw new Error('Not signed in to GitHub Copilot');
+  }
+  await chrome.storage.local.set({
+    [STORAGE_KEY]: {
+      ...current,
+      sessionToken: token,
+      sessionExpiresAt: expiresAt,
+      apiEndpoint: apiEndpoint || current.apiEndpoint,
+    },
+  });
+  return token;
+}
+
 /** Get a valid Copilot session token (auto-refreshes if expired). */
 export async function getValidCopilotToken(): Promise<string> {
   const s = await chrome.storage.local.get([STORAGE_KEY]);
@@ -295,10 +331,16 @@ export async function getValidCopilotToken(): Promise<string> {
     return auth.sessionToken;
   }
 
-  // Refresh
-  const { token, expiresAt, apiEndpoint } = await getCopilotSessionToken(auth.accessToken);
-  await chrome.storage.local.set({ [STORAGE_KEY]: { ...auth, sessionToken: token, sessionExpiresAt: expiresAt, apiEndpoint: apiEndpoint || auth.apiEndpoint } });
-  return token;
+  const existing = inflightTokenRefresh.get(auth.accessToken);
+  if (existing) return existing;
+
+  const promise = refreshCopilotSession(auth).finally(() => {
+    if (inflightTokenRefresh.get(auth.accessToken) === promise) {
+      inflightTokenRefresh.delete(auth.accessToken);
+    }
+  });
+  inflightTokenRefresh.set(auth.accessToken, promise);
+  return promise;
 }
 
 /** Save the access token after successful device-code flow. */
@@ -354,6 +396,7 @@ export async function isCopilotConfigured(): Promise<boolean> {
  *  showing Copilot as the active provider (with a stale model list) after a
  *  sign-out, so the next message failed against a provider the user had left. */
 export async function signOutCopilot(): Promise<void> {
+  inflightTokenRefresh.clear();
   await chrome.storage.local.remove([STORAGE_KEY, COPILOT_PENDING_KEY, 'copilotApiBase', 'copilotModels']);
   const s = await chrome.storage.local.get(['customKey']);
   if (s.customKey === '__copilot_sso__') {

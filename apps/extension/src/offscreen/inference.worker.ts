@@ -49,26 +49,41 @@ export const EMBED_MODEL_TAG = 'multilingual-e5-small'; // storage marker (SW re
 let embedDevice: Device = 'wasm';
 let embedder: any = null;
 let embedderPromise: Promise<any> | null = null;
+let embedderEpoch = 0;
+
+async function loadEmbedderForEpoch(epoch: number, requestedDevice: Device): Promise<any> {
+  let loaded: any;
+  let actualDevice: Device = requestedDevice;
+  try {
+    loaded = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: requestedDevice });
+  } catch (e) {
+    if (requestedDevice !== 'wasm' && epoch === embedderEpoch) {
+      console.warn('[worker] embedder init failed, falling back to wasm:', requestedDevice, e);
+      actualDevice = 'wasm';
+      loaded = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: 'wasm' });
+    } else {
+      throw e;
+    }
+  }
+  if (epoch !== embedderEpoch) {
+    await disposeModel(loaded);
+    throw new Error('Embedder load superseded');
+  }
+  embedDevice = actualDevice;
+  embedder = loaded;
+  return loaded;
+}
+
 async function getEmbedder() {
   if (embedder) return embedder;
   if (!embedderPromise) {
-    embedderPromise = (async () => {
-      try {
-        embedder = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: embedDevice });
-      } catch (e) {
-        if (embedDevice !== 'wasm') {
-          console.warn(`[worker] ${embedDevice} embedder init failed, falling back to wasm:`, e);
-          embedDevice = 'wasm';
-          embedder = await pipeline('feature-extraction', EMBED_MODEL_ID, { device: 'wasm' });
-        } else {
-          throw e;
-        }
-      }
-      return embedder;
-    })().catch((e) => {
-      embedderPromise = null;
+    const epoch = embedderEpoch;
+    const requestedDevice = embedDevice;
+    const loadPromise = loadEmbedderForEpoch(epoch, requestedDevice).catch((e) => {
+      if (embedderPromise === loadPromise) embedderPromise = null;
       throw e;
     });
+    embedderPromise = loadPromise;
   }
   return embedderPromise;
 }
@@ -77,9 +92,11 @@ async function getEmbedder() {
 // subsequent call fails too. Tear the pipeline down so the next getEmbedder()
 // rebuilds a fresh session on a clean heap instead of limping.
 async function resetEmbedder(): Promise<void> {
-  await disposeModel(embedder);
+  embedderEpoch++;
+  const prev = embedder;
   embedder = null;
   embedderPromise = null;
+  await disposeModel(prev);
 }
 
 async function embedSingleText(text: string): Promise<number[]> {
@@ -153,25 +170,40 @@ async function generateEmbeddings(texts: string[], kind: 'query' | 'passage' = '
 let tokenizer: any = null;
 let rerankerModel: any = null;
 let rerankerPromise: Promise<{ tokenizer: any; model: any }> | null = null;
+let rerankerEpoch = 0;
 const RERANK_MODEL_PRIMARY = 'onnx-community/bge-reranker-v2-m3-ONNX';
 const RERANK_MODEL_FALLBACK = 'Xenova/ms-marco-MiniLM-L-6-v2';
+
+async function loadRerankerForEpoch(epoch: number): Promise<{ tokenizer: any; model: any }> {
+  let tok: any;
+  let mod: any;
+  try {
+    tok = await AutoTokenizer.from_pretrained(RERANK_MODEL_PRIMARY);
+    mod = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_PRIMARY);
+  } catch (e) {
+    if (epoch !== rerankerEpoch) throw e;
+    console.warn('[worker] primary reranker load failed, falling back:', RERANK_MODEL_PRIMARY, RERANK_MODEL_FALLBACK, e);
+    tok = await AutoTokenizer.from_pretrained(RERANK_MODEL_FALLBACK);
+    mod = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_FALLBACK);
+  }
+  if (epoch !== rerankerEpoch) {
+    await disposeModel(mod);
+    throw new Error('Reranker load superseded');
+  }
+  tokenizer = tok;
+  rerankerModel = mod;
+  return { tokenizer: tok, model: mod };
+}
+
 async function getReranker() {
   if (tokenizer && rerankerModel) return { tokenizer, model: rerankerModel };
   if (!rerankerPromise) {
-    rerankerPromise = (async () => {
-      try {
-        tokenizer = await AutoTokenizer.from_pretrained(RERANK_MODEL_PRIMARY);
-        rerankerModel = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_PRIMARY);
-      } catch (e) {
-        console.warn(`[worker] ${RERANK_MODEL_PRIMARY} load failed, falling back to ${RERANK_MODEL_FALLBACK}:`, e);
-        tokenizer = await AutoTokenizer.from_pretrained(RERANK_MODEL_FALLBACK);
-        rerankerModel = await AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL_FALLBACK);
-      }
-      return { tokenizer, model: rerankerModel };
-    })().catch((e) => {
-      rerankerPromise = null;
+    const epoch = rerankerEpoch;
+    const loadPromise = loadRerankerForEpoch(epoch).catch((e) => {
+      if (rerankerPromise === loadPromise) rerankerPromise = null;
       throw e;
     });
+    rerankerPromise = loadPromise;
   }
   return rerankerPromise;
 }
@@ -188,15 +220,19 @@ const RERANK_BATCH = 16;
 
 async function resetModelPair(kind: 'rerank' | 'nli'): Promise<void> {
   if (kind === 'rerank') {
-    await disposeModel(rerankerModel);
+    rerankerEpoch++;
+    const prevModel = rerankerModel;
     tokenizer = null;
     rerankerModel = null;
     rerankerPromise = null;
+    await disposeModel(prevModel);
   } else {
-    await disposeModel(nliModel);
+    nliEpoch++;
+    const prevModel = nliModel;
     nliTokenizer = null;
     nliModel = null;
     nliPromise = null;
+    await disposeModel(prevModel);
   }
 }
 
@@ -232,33 +268,39 @@ async function rerank(query: string, passages: string[]): Promise<number[]> {
 let nliTokenizer: any = null;
 let nliModel: any = null;
 let nliPromise: Promise<{ tokenizer: any; model: any }> | null = null;
+let nliEpoch = 0;
+
+async function loadNliForEpoch(epoch: number): Promise<{ tokenizer: any; model: any }> {
+  const modelId = 'Xenova/nli-deberta-v3-small';
+  const tok = await AutoTokenizer.from_pretrained(modelId);
+  const mod = await AutoModelForSequenceClassification.from_pretrained(modelId);
+  if (epoch !== nliEpoch) {
+    await disposeModel(mod);
+    throw new Error('NLI model load superseded');
+  }
+  nliTokenizer = tok;
+  nliModel = mod;
+  return { tokenizer: tok, model: mod };
+}
+
 async function getNliModel() {
   if (nliTokenizer && nliModel) return { tokenizer: nliTokenizer, model: nliModel };
   if (!nliPromise) {
-    nliPromise = (async () => {
-      const model_id = 'Xenova/nli-deberta-v3-small';
-      nliTokenizer = await AutoTokenizer.from_pretrained(model_id);
-      nliModel = await AutoModelForSequenceClassification.from_pretrained(model_id);
-      return { tokenizer: nliTokenizer, model: nliModel };
-    })().catch((e) => {
-      nliPromise = null;
+    const epoch = nliEpoch;
+    const loadPromise = loadNliForEpoch(epoch).catch((e) => {
+      if (nliPromise === loadPromise) nliPromise = null;
       throw e;
     });
+    nliPromise = loadPromise;
   }
   return nliPromise;
 }
 
 async function scoreNliBatch(
-  rawBatch: NliPair[],
+  batch: Array<NliPair | null>,
   nli: { tokenizer: any; model: any },
   indices: NliLabelIndices,
 ): Promise<NliResult[]> {
-  // Non-Latin pairs: keep (neutral) instead of letting an English-only model
-  // hallucinate contradiction/entailment verdicts.
-  const batch = rawBatch.map(p => (isNonLatinPair(p) ? null : p));
-  if (batch.every(b => b === null)) {
-    return batch.map(() => ({ ...NLI_KEEP_RESULT }));
-  }
   try {
     const scoredBatch = batch.map(b => b ?? { premise: '.', claim: '.' });
     const inputs = await nli.tokenizer(scoredBatch.map(b => b.premise), {
@@ -277,12 +319,23 @@ async function scoreNliBatch(
 }
 
 async function classifyNli(pairs: NliPair[]): Promise<NliResult[]> {
+  if (pairs.length === 0) return [];
   const results: NliResult[] = [];
-  const nli = await getNliModel();
-  const indices = resolveNliLabelIndices(nli.model.config?.id2label);
   const NLI_BATCH = 8;
   for (let i = 0; i < pairs.length; i += NLI_BATCH) {
-    results.push(...(await scoreNliBatch(pairs.slice(i, i + NLI_BATCH), nli, indices)));
+    // Non-Latin pairs: keep (neutral) instead of letting an English-only model
+    // hallucinate contradiction/entailment verdicts.
+    const batch = pairs.slice(i, i + NLI_BATCH).map(p => (isNonLatinPair(p) ? null : p));
+    if (batch.every(b => b === null)) {
+      results.push(...batch.map(() => ({ ...NLI_KEEP_RESULT })));
+      continue;
+    }
+    // Resolve per batch (outside scoreNliBatch's try/catch) so a reset on a
+    // failed batch rebuilds a fresh model for the next batch while an initial
+    // model-load failure still propagates loudly.
+    const nli = await getNliModel();
+    const indices = resolveNliLabelIndices(nli.model.config?.id2label);
+    results.push(...(await scoreNliBatch(batch, nli, indices)));
   }
   return results;
 }
@@ -318,8 +371,12 @@ async function dispatchInferenceRequest(
   return null;
 }
 
-self.onmessage = async (e: MessageEvent<Req>) => {
-  const req = e.data;
+// Serialize worker messages through one promise queue so device switches and
+// overlapping inference calls (e.g. after a caller-side timeout) never race on
+// ONNX sessions or dispose a model while another call is using it.
+let messageQueue: Promise<void> = Promise.resolve();
+
+async function processWorkerMessage(req: Req): Promise<void> {
   if (req.type === 'init') { handleInit(req); return; }
   if (req.type === 'set_device') { await handleSetDevice(req.device); return; }
   try {
@@ -332,4 +389,9 @@ self.onmessage = async (e: MessageEvent<Req>) => {
       error: err instanceof Error ? err.message : String(err),
     });
   }
+}
+
+self.onmessage = (e: MessageEvent<Req>) => {
+  const req = e.data;
+  messageQueue = messageQueue.then(() => processWorkerMessage(req)).catch(() => {});
 };

@@ -21,6 +21,23 @@ describe('sanitizeCliOutput', () => {
     const raw = 'Use stdin redirection like `< file` to feed the program.';
     expect(sanitizeCliOutput(raw)).toBe(raw);
   });
+
+  it('strips ST-terminated OSC sequences without consuming the rest of the reply', () => {
+    const raw = '\u001b]0;claude\u001b\\Here is the answer.';
+    const cleaned = sanitizeCliOutput(raw);
+    expect(cleaned).toBe('Here is the answer.');
+    expect(isCliErrorOutput(cleaned)).toBe(false);
+  });
+
+  it('strips ST-terminated OSC 8 hyperlinks while preserving link label text', () => {
+    const raw = 'See \u001b]8;;https://example.com\u001b\\the docs\u001b]8;;\u001b\\ for details.';
+    expect(sanitizeCliOutput(raw)).toBe('See the docs for details.');
+  });
+
+  it('strips BEL-terminated OSC sequences and stops unterminated OSC at newline', () => {
+    expect(sanitizeCliOutput('\u001b]0;title\u0007Real reply')).toBe('Real reply');
+    expect(sanitizeCliOutput('\u001b]0;unterminated\nSecond line answer')).toBe('Second line answer');
+  });
 });
 
 describe('isCliErrorOutput', () => {

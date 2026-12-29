@@ -21,7 +21,15 @@
 import './worker-dom-globals';
 import { DOMParser } from 'linkedom';
 import { Readability } from '@mozilla/readability';
-import { salvageSpecs, readJsonLdBlocks } from '../lib/spec-salvage';
+import {
+  salvageSpecs,
+  readJsonLdBlocks,
+  fromJsonLdDescription,
+  fromDomDescription,
+  dedupeRows,
+  rowsToMarkdown,
+  type SpecRow,
+} from '../lib/spec-salvage';
 import { approxPageText, demoteRunawayHeadings, sanitizeCaptureDom } from '../lib/extraction-quality';
 import {
   applyCoverageFallback,
@@ -33,7 +41,73 @@ import {
 
 interface ParseReq { type: 'parse'; id: number; html: string; url: string }
 
-function extract(html: string, url: string): { title: string; markdown: string; wordCount: number } {
+const MAX_PRE_SALVAGE_ROWS = 500;
+const MAX_SALVAGED_ROWS = 80;
+const MIN_SALVAGED_DESC = 200;
+const MAX_SALVAGED_DESC = 4000;
+
+function stripScriptNodes(doc: any): void {
+  for (const el of Array.from(doc?.querySelectorAll?.('script') || []) as any[]) {
+    try { el.remove?.(); } catch { /* ignore detached node */ }
+  }
+}
+
+function parseDetailRowsFromMarkdown(md: string): SpecRow[] {
+  const marker = '## Details\n\n| | |\n| --- | --- |\n';
+  const start = md.indexOf(marker);
+  if (start === -1) return [];
+  const rows: SpecRow[] = [];
+  for (const line of md.slice(start + marker.length).split('\n')) {
+    if (!line.startsWith('| ') || !line.endsWith(' |')) break;
+    const parts = line.slice(2, -2).split(' | ');
+    if (parts.length === 2) {
+      rows.push({
+        label: parts[0].replace(/\\\|/g, '|'),
+        value: parts[1].replace(/\\\|/g, '|'),
+      });
+    }
+  }
+  return rows;
+}
+
+function capturePreReadabilitySpecs(
+  doc: any,
+  jsonLdBlocks: string[],
+): { rows: SpecRow[]; description: string } {
+  const rawMd = salvageSpecs(doc, jsonLdBlocks, { maxRows: MAX_PRE_SALVAGE_ROWS });
+  const rows = parseDetailRowsFromMarkdown(rawMd);
+  const description = [fromJsonLdDescription(jsonLdBlocks), fromDomDescription(doc)]
+    .reduce((a, b) => (b.length > a.length ? b : a), '');
+  return { rows, description };
+}
+
+function formatSalvagedSpecs(
+  preSpecs: { rows: SpecRow[]; description: string },
+  existingMarkdown: string,
+): string {
+  const deduped = dedupeRows(preSpecs.rows, existingMarkdown).slice(0, MAX_SALVAGED_ROWS);
+  let out = rowsToMarkdown(deduped);
+  if (preSpecs.description.length > MIN_SALVAGED_DESC) {
+    const have = existingMarkdown.replace(/\s+/g, ' ').toLowerCase();
+    const probe = preSpecs.description.slice(0, 120).toLowerCase();
+    if (!have.includes(probe)) {
+      out += `\n\n## Description\n\n${preSpecs.description.slice(0, MAX_SALVAGED_DESC)}\n`;
+    }
+  }
+  return out;
+}
+
+function renderHtmlNodeWithTurndown(turndown: ReturnType<typeof createTurndownService>, htmlContent: string): string {
+  // Pass turndown a NODE, not a string. Turndown's STRING path calls an internal
+  // HTML parser that needs a global DOMParser/document a Worker lacks (the captured
+  // "document is not defined" error). Handing it an already-parsed linkedom node
+  // skips that path entirely — turndown just clones and walks the node.
+  const doc: any = new (DOMParser as any)().parseFromString(`<div id="td-root">${htmlContent}</div>`, 'text/html');
+  const node = doc.getElementById('td-root') || doc.body;
+  return turndown.turndown(node as any);
+}
+
+export function extract(html: string, url: string): { title: string; markdown: string; wordCount: number } {
   // linkedom's DOM types don't line up with lib.dom's; treat the doc as `any`.
   const parsed: any = new (DOMParser as any)().parseFromString(html, 'text/html');
 
@@ -42,39 +116,44 @@ function extract(html: string, url: string): { title: string; markdown: string; 
   base.href = url;
   parsed.head?.prepend(base);
 
+  // Grab JSON-LD BEFORE stripping scripts and before Readability mutates `parsed`.
+  const jsonLdBlocks = readJsonLdBlocks(parsed);
+  stripScriptNodes(parsed);
+
   // Same chat-UI cleanup as the content script (screen-reader labels;
   // role="heading" on a query bubble) before Readability runs.
   sanitizeCaptureDom(parsed);
 
+  // Snapshot pre-Readability body HTML, title, and structured specs because
+  // Readability.parse() mutates `parsed` in place and empties/gutts `parsed.body`.
+  const preBodyHtml: string = parsed.body?.innerHTML || '';
+  const preTitle: string = parsed.title || '';
+  const preSpecs = capturePreReadabilitySpecs(parsed, jsonLdBlocks);
+
   const reader = new Readability(parsed, { keepClasses: true });
   const article = reader.parse();
 
-  const htmlContent: string = article?.content || parsed.body?.innerHTML || '';
-  const rawTitle: string = article?.title || parsed.title || '';
+  const htmlContent: string = article?.content || preBodyHtml;
+  const rawTitle: string = article?.title || preTitle;
 
-  // Pass turndown a NODE, not a string. Turndown's STRING path calls an internal
-  // HTML parser that needs a global DOMParser/document a Worker lacks (the captured
-  // "document is not defined" error). Handing it an already-parsed linkedom node
-  // skips that path entirely — turndown just clones and walks the node. Verified:
-  // the node path works with no window/document globals present.
-  const contentDoc: any = new (DOMParser as any)().parseFromString(`<div id="td-root">${htmlContent}</div>`, 'text/html');
-  const contentNode = contentDoc.getElementById('td-root') || contentDoc.body;
   const turndown = createTurndownService();
-  let markdown = normalizeExtractedMarkdown(turndown.turndown(contentNode as any));
+  let markdown = normalizeExtractedMarkdown(renderHtmlNodeWithTurndown(turndown, htmlContent));
 
-  // Same coverage check as the content script. Here the comparison text is the
-  // raw HTML stripped of tags — an approximation is fine; this is a ratio.
+  // Same coverage check as the content script. Parse the pre-Readability body
+  // snapshot LAZILY inside the callback so a second DOM is built ONLY when
+  // Readability actually failed coverage.
   const pageText = approxPageText(html);
-  if (parsed.body) {
-    // Reuse the document already parsed above. Building a SECOND full DOM here
-    // would defeat the reason this worker exists.
-    markdown = applyCoverageFallback(markdown, pageText, () => turndown.turndown(parsed.body as any));
+  if (preBodyHtml) {
+    markdown = applyCoverageFallback(
+      markdown,
+      pageText,
+      () => renderHtmlNodeWithTurndown(turndown, preBodyHtml),
+    );
   }
 
-  // Same blind spot as the content script: Readability drops specification
-  // grids because they carry no prose. Salvage them from the FULL parsed
-  // document, not from Readability's output — the point is what it removed.
-  markdown += salvageSpecs(parsed, readJsonLdBlocks(parsed), { existingMarkdown: markdown });
+  // Append structured specs + seller description salvaged from the pre-Readability
+  // DOM + JSON-LD blocks, deduped against whatever Readability/fallback kept.
+  markdown += formatSalvagedSpecs(preSpecs, markdown);
 
   // Final pass, after the coverage fallback (which re-runs turndown and can
   // reintroduce a paragraph-as-heading) and every append.
@@ -85,13 +164,15 @@ function extract(html: string, url: string): { title: string; markdown: string; 
   return { title, markdown, wordCount };
 }
 
-self.onmessage = (e: MessageEvent<ParseReq>) => {
-  const req = e.data;
-  if (req?.type !== 'parse') return;
-  try {
-    const { title, markdown, wordCount } = extract(req.html, req.url);
-    (self as any).postMessage({ id: req.id, ok: true, title, markdown, wordCount });
-  } catch (err) {
-    (self as any).postMessage({ id: req.id, ok: false, error: err instanceof Error ? err.message : String(err) });
-  }
-};
+if (typeof self !== 'undefined') {
+  self.onmessage = (e: MessageEvent<ParseReq>) => {
+    const req = e.data;
+    if (req?.type !== 'parse') return;
+    try {
+      const { title, markdown, wordCount } = extract(req.html, req.url);
+      (self as any).postMessage({ id: req.id, ok: true, title, markdown, wordCount });
+    } catch (err) {
+      (self as any).postMessage({ id: req.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  };
+}

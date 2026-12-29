@@ -61,16 +61,6 @@
         "content.js"
       ],
       "run_at": "document_end"
-    },
-    {
-      "matches": [
-        "<all_urls>"
-      ],
-      "js": [
-        "net-observer.js"
-      ],
-      "run_at": "document_start",
-      "world": "MAIN"
     }
   ],
   "commands": {

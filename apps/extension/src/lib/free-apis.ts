@@ -487,7 +487,7 @@ export async function uniprotSearch(query: string, signal?: AbortSignal): Promis
 
 export async function searchFreeAPIs(query: string, signal?: AbortSignal, minTier?: QualityTier): Promise<SearchHit[]> {
   const minLevel = minTier || 'low';
-  const levelOrder: QualityTier[] = ['high', 'medium', 'low'];
+  const levelOrder: QualityTier[] = ['low', 'medium', 'high'];
   const minIdx = levelOrder.indexOf(minLevel);
 
   // Read keyed API keys from storage (same store as Tavily/Brave/Serper).

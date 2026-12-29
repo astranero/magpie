@@ -130,4 +130,43 @@ describe('parsePubMedArticles', () => {
     expect(parsePubMedArticles('')).toEqual([]);
     expect(parsePubMedArticles('<PubmedArticleSet></PubmedArticleSet>')).toEqual([]);
   });
+
+  it('does not confuse prefix-similar tags and preserves Unicode indices', () => {
+    const trickyXml = `<?xml version="1.0"?>
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID Version="1">999999</PMID>
+      <Article>
+        <Journal>
+          <TitleAbbreviation>Nat Med</TitleAbbreviation>
+          <Title>İstanbul Journal of Medicine</Title>
+        </Journal>
+        <ArticleTitle>İstanbul cohort study results.</ArticleTitle>
+        <Abstract>
+          <AbstractText>Longitudinal clinical outcomes across ten thousand patients over five years of follow-up demonstrated sustained benefit.</AbstractText>
+        </Abstract>
+        <AuthorList>
+          <Author><LastName>Yılmaz</LastName><ForeName>İrem</ForeName></Author>
+        </AuthorList>
+        <PubDate><Year>2025</Year></PubDate>
+      </Article>
+    </MedlineCitation>
+  </PubmedArticle>
+</PubmedArticleSet>`;
+
+    const [p] = parsePubMedArticles(trickyXml);
+    expect(p.venue).toBe('İstanbul Journal of Medicine');
+    expect(p.title).toBe('İstanbul cohort study results.');
+    expect(p.authors).toBe('İrem Yılmaz');
+    expect(p.pmid).toBe('999999');
+  });
+
+  it('handles pathological unclosed repeated tags in linear time without ReDoS', () => {
+    const repeated = '<ArticleTitle>'.repeat(5000);
+    const malicious = `<PubmedArticle>${repeated}<Abstract><AbstractText>${'x'.repeat(100)}</AbstractText></Abstract></PubmedArticle>`;
+    const start = Date.now();
+    expect(parsePubMedArticles(malicious)).toEqual([]);
+    expect(Date.now() - start).toBeLessThan(200);
+  });
 });

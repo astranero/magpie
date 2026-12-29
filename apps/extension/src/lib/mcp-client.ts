@@ -96,10 +96,17 @@ export class McpConnection {
     try {
       const response = await fetch(this.config.url, {
         method: 'POST',
+        redirect: 'error',
         headers: this.buildHeaders(),
         signal: controller.signal,
         body: JSON.stringify({ jsonrpc: '2.0', id: this.nextId++, method, params: params ?? {} }),
       });
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        throw new Error(`MCP server ${this.config.name}: redirect blocked (HTTP ${response.status})`);
+      }
+      if (response.url && !isAllowedMcpUrl(response.url)) {
+        throw new Error(`MCP server ${this.config.name}: redirected to blocked URL (${response.url})`);
+      }
       assertFetchOk(response, 'MCP server ' + this.config.name + ': HTTP');
 
       const sid = response.headers.get('Mcp-Session-Id');
@@ -121,6 +128,7 @@ export class McpConnection {
     try {
       await fetch(this.config.url, {
         method: 'POST',
+        redirect: 'error',
         headers: this.buildHeaders(),
         signal: controller.signal,
         body: JSON.stringify({ jsonrpc: '2.0', method }),

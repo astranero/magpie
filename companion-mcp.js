@@ -174,31 +174,49 @@ function detectInstalledClis() {
   };
 }
 
-function runAllowedCommand(argv, stdinData, timeoutMs, cb) {
-  let bin = '';
-  switch (argv[0]) {
-    case 'claude': bin = 'claude'; break;
-    case 'agy': bin = 'agy'; break;
-    case 'copilot': bin = 'copilot'; break;
-    case 'gh': bin = 'gh'; break;
-    case 'echo': bin = 'echo'; break;
-    default:
-      cb(new Error(`executable '${argv[0]}' is not allowed (allowed: ${ALLOWED_BINARIES_LABEL})`), '', '', -1);
-      return;
+function resolveAllowedBinary(name) {
+  switch (name) {
+    case 'claude': return 'claude';
+    case 'agy': return 'agy';
+    case 'copilot': return 'copilot';
+    case 'gh': return 'gh';
+    case 'echo': return 'echo';
+    default: return '';
   }
+}
 
-  const child = spawn(bin, argv.slice(1), {
-    shell: false,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    timeout: Math.min(Math.max(Number(timeoutMs) || 300_000, 1000), 600_000),
-  });
+function runAllowedCommand(argv, stdinData, timeoutMs, cb) {
+  const bin = resolveAllowedBinary(argv[0]);
+  if (!bin) {
+    cb(new Error(`executable '${argv[0]}' is not allowed (allowed: ${ALLOWED_BINARIES_LABEL})`), '', '', -1);
+    return;
+  }
 
   let stdout = '';
   let stderr = '';
+  let settled = false;
+  const done = (err, code) => {
+    if (settled) return;
+    settled = true;
+    cb(err, stdout, stderr, code);
+  };
+
+  let child;
+  try {
+    child = spawn(bin, argv.slice(1), {
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: Math.min(Math.max(Number(timeoutMs) || 300_000, 1000), 600_000),
+    });
+  } catch (err) {
+    done(err, -1);
+    return;
+  }
+
   child.stdout.on('data', (d) => { if (stdout.length < MAX_OUTPUT_BYTES) stdout += d; });
   child.stderr.on('data', (d) => { if (stderr.length < MAX_OUTPUT_BYTES) stderr += d; });
-  child.on('error', (err) => cb(err, stdout, stderr, -1));
-  child.on('close', (code) => cb(null, stdout, stderr, code ?? -1));
+  child.on('error', (err) => done(err, -1));
+  child.on('close', (code) => done(null, code ?? -1));
   child.stdin.on('error', () => {});
 
   if (typeof stdinData === 'string' && stdinData.length > 0) {

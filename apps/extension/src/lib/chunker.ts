@@ -38,6 +38,9 @@ const MIN_CHUNK_CHARS = 50;
 // Aligned to multilingual-e5-small's 512-token context window so full text is embedded.
 const MAX_CHUNK_CHARS = 1400;
 const MAX_CHUNK_SLACK = 1.15;
+// Losslessly partitions text into sentences/segments, preserving both leading
+// punctuation and trailing clauses that lack terminal punctuation.
+const SENTENCE_RE = /[^.!?\n。！？]+(?:[.!?\n。！？]+[\s]*|$)|[.!?\n。！？]+[\s]*/g;
 
 /**
  * Detect paragraphs that carry no citable knowledge: pure markup (images,
@@ -68,7 +71,7 @@ function prependOverlapSentence(subChunks: string[], subIdx: number): string {
   const rawSubText = subChunks[subIdx];
   if (subIdx === 0) return rawSubText;
 
-  const prevSentences = subChunks[subIdx - 1].match(/[^.!?\n。！？]+[.!?\n。！？]+[\s]*/g);
+  const prevSentences = subChunks[subIdx - 1].match(SENTENCE_RE);
   if (!prevSentences || prevSentences.length < 2) return rawSubText;
 
   const lastSent = prevSentences[prevSentences.length - 1].trim();
@@ -262,13 +265,13 @@ function parseSections(content: string): Section[] {
  * Split a long text into chunks at sentence boundaries.
  */
 function splitAtSentences(text: string, maxChars: number): string[] {
-  const sentences = text.match(/[^.!?\n。！？]+[.!?\n。！？]+[\s]*/g) || [text];
+  const sentences = text.match(SENTENCE_RE) || [text];
   const result: string[] = [];
   let current = '';
 
   for (const sentence of sentences) {
     if (current.length + sentence.length > maxChars && current.length > 0) {
-      result.push(current.trim());
+      if (current.trim()) result.push(current.trim());
       current = sentence;
     } else {
       current += sentence;

@@ -1,5 +1,13 @@
-import { describe, it, expect } from 'vitest';
-import { resolveGithubEndpoints, normalizeCopilotApiBase, COPILOT_API_URL, COPILOT_EDITOR_HEADERS, DEFAULT_GITHUB_BASE_URL } from '../copilot-auth';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import {
+  resolveGithubEndpoints,
+  normalizeCopilotApiBase,
+  getValidCopilotToken,
+  signOutCopilot,
+  COPILOT_API_URL,
+  COPILOT_EDITOR_HEADERS,
+  DEFAULT_GITHUB_BASE_URL,
+} from '../copilot-auth';
 import { buildProviderHeaders } from '../../background/llm-client';
 
 describe('resolveGithubEndpoints', () => {
@@ -48,6 +56,29 @@ describe('resolveGithubEndpoints', () => {
   it('honors a custom OAuth client id', () => {
     expect(resolveGithubEndpoints(undefined, undefined, 'Iv1.custom').clientId).toBe('Iv1.custom');
   });
+
+  it('falls back to github.com when baseUrl is whitespace-only', () => {
+    const e = resolveGithubEndpoints('   ', '   ', '   ');
+    expect(e.deviceCodeUrl).toBe('https://github.com/login/device/code');
+    expect(e.tokenUrl).toBe('https://github.com/login/oauth/access_token');
+    expect(e.copilotTokenUrl).toBe('https://api.github.com/copilot_internal/v2/token');
+    expect(e.copilotApiUrl).toBe(COPILOT_API_URL);
+    expect(e.clientId.length).toBeGreaterThan(0);
+  });
+
+  it('rejects plaintext remote http:// GitHub or Copilot API URLs', () => {
+    expect(() => resolveGithubEndpoints('http://github.com')).toThrow(/https/i);
+    expect(() => resolveGithubEndpoints('http://github.acme.com')).toThrow(/https/i);
+    expect(() => resolveGithubEndpoints('https://github.acme.com', 'http://copilot.acme.com')).toThrow(/https/i);
+    expect(() => resolveGithubEndpoints('ftp://github.acme.com')).toThrow(/https/i);
+  });
+
+  it('allows loopback http:// URLs for local mocks consistently with isAllowedProviderUrl', () => {
+    const e = resolveGithubEndpoints('http://127.0.0.1:4000/', 'http://localhost:4001/v1/');
+    expect(e.deviceCodeUrl).toBe('http://127.0.0.1:4000/login/device/code');
+    expect(e.copilotTokenUrl).toBe('http://127.0.0.1:4000/api/v3/copilot_internal/v2/token');
+    expect(e.copilotApiUrl).toBe('http://localhost:4001/v1');
+  });
 });
 
 describe('normalizeCopilotApiBase', () => {
@@ -93,5 +124,99 @@ describe('buildProviderHeaders', () => {
 
   it('omits Authorization when there is no key (keyless local endpoint)', () => {
     expect(buildProviderHeaders('', false)['Authorization']).toBeUndefined();
+  });
+});
+
+describe('getValidCopilotToken — single-flight locking and sign-out safety', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function installMockStorage(initial: Record<string, unknown>) {
+    const backing: Record<string, unknown> = { ...initial };
+    const storageLocal = {
+      get: vi.fn(async (keys?: string | string[]) => {
+        if (!keys) return { ...backing };
+        const list = Array.isArray(keys) ? keys : [keys];
+        const out: Record<string, unknown> = {};
+        for (const k of list) {
+          if (k in backing) out[k] = backing[k];
+        }
+        return out;
+      }),
+      set: vi.fn(async (items: Record<string, unknown>) => {
+        Object.assign(backing, items);
+      }),
+      remove: vi.fn(async (keys: string | string[]) => {
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const k of list) delete backing[k];
+      }),
+    };
+    vi.stubGlobal('chrome', { storage: { local: storageLocal } });
+    return { backing, storageLocal };
+  }
+
+  it('deduplicates concurrent token refreshes into a single exchange request', async () => {
+    const { backing } = installMockStorage({
+      'magpie-copilot-auth': {
+        accessToken: 'ghu_concurrent_token',
+        sessionToken: 'expired-tok',
+        sessionExpiresAt: Date.now() - 1000,
+      },
+    });
+
+    let resolveFetch!: (res: unknown) => void;
+    const fetchMock = vi.fn(() => new Promise(r => { resolveFetch = r; }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const p1 = getValidCopilotToken();
+    const p2 = getValidCopilotToken();
+    const p3 = getValidCopilotToken();
+
+    // Flush microtasks so all callers enter getValidCopilotToken before fetch resolves.
+    await new Promise(r => setTimeout(r, 0));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    resolveFetch({
+      ok: true,
+      json: async () => ({ token: 'fresh-session-tok', expires_at: Math.floor(Date.now() / 1000) + 1800 }),
+    });
+
+    const [t1, t2, t3] = await Promise.all([p1, p2, p3]);
+    expect(t1).toBe('fresh-session-tok');
+    expect(t2).toBe('fresh-session-tok');
+    expect(t3).toBe('fresh-session-tok');
+    expect((backing['magpie-copilot-auth'] as { sessionToken: string }).sessionToken).toBe('fresh-session-tok');
+  });
+
+  it('does not resurrect a signed-out session when signOutCopilot runs while refresh is in flight', async () => {
+    const { backing } = installMockStorage({
+      'magpie-copilot-auth': {
+        accessToken: 'ghu_signout_race',
+        sessionToken: 'expired-tok',
+        sessionExpiresAt: Date.now() - 1000,
+      },
+      customKey: '__copilot_sso__',
+    });
+
+    let resolveFetch!: (res: unknown) => void;
+    const fetchMock = vi.fn(() => new Promise(r => { resolveFetch = r; }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pendingRefresh = getValidCopilotToken();
+    await new Promise(r => setTimeout(r, 0));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await signOutCopilot();
+    expect(backing['magpie-copilot-auth']).toBeUndefined();
+
+    resolveFetch({
+      ok: true,
+      json: async () => ({ token: 'stale-refreshed-tok', expires_at: Math.floor(Date.now() / 1000) + 1800 }),
+    });
+
+    await expect(pendingRefresh).rejects.toThrow(/Not signed in/i);
+    expect(backing['magpie-copilot-auth']).toBeUndefined();
   });
 });

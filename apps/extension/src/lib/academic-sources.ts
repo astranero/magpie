@@ -103,9 +103,25 @@ function stripTags(s: string): string {
   return decodeXmlEntities(s.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
 }
 
-function firstMatch(xml: string, tag: string): string {
-  const m = xml.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, 'i'));
-  return m ? stripTags(m[1]) : '';
+const PUBMED_TAG_PATTERNS = {
+  ArticleTitle: { open: /<ArticleTitle(?:\s[^>]*)?>/i, close: /<\/ArticleTitle>/i },
+  PMID: { open: /<PMID(?:\s[^>]*)?>/i, close: /<\/PMID>/i },
+  Title: { open: /<Title(?:\s[^>]*)?>/i, close: /<\/Title>/i },
+  LastName: { open: /<LastName(?:\s[^>]*)?>/i, close: /<\/LastName>/i },
+  ForeName: { open: /<ForeName(?:\s[^>]*)?>/i, close: /<\/ForeName>/i },
+  Initials: { open: /<Initials(?:\s[^>]*)?>/i, close: /<\/Initials>/i },
+} as const;
+
+type PubMedTag = keyof typeof PUBMED_TAG_PATTERNS;
+
+function firstMatch(xml: string, tag: PubMedTag): string {
+  const { open, close } = PUBMED_TAG_PATTERNS[tag];
+  const openMatch = open.exec(xml);
+  if (!openMatch) return '';
+  const tail = xml.slice(openMatch.index + openMatch[0].length);
+  const closeMatch = close.exec(tail);
+  if (!closeMatch) return '';
+  return stripTags(tail.slice(0, closeMatch.index));
 }
 
 function extractPubMedAbstract(art: string): string {

@@ -161,13 +161,64 @@ export async function tryScrapeAdoBuildLogs(
   return null;
 }
 
-function isLogLikePage(totalText: string): boolean {
-  const preCount = document.querySelectorAll('pre').length;
-  const codeCount = document.querySelectorAll('code').length;
-  const monospaceDensity = totalText.length > 0
-    ? (preCount * 200 + codeCount * 50) / totalText.length
-    : 0;
-  return monospaceDensity > 0.3 || preCount > 20 || totalText.split('\n').length > 500;
+const CI_LOG_DOM_SELECTOR = [
+  'a#__bolt-download',
+  'a[aria-label="View raw log" i]',
+  'a[href*="/_apis/build/builds/"][href*="/logs/"]',
+  '.bolt-log-viewer',
+  'pre.console-output',
+  '.js-build-trace',
+  '[data-testid="job-log"]',
+  '.job-log-viewer',
+].join(', ');
+
+const CI_LOG_PATH_PATTERNS = [
+  /\/actions\/runs\/\d+\/job\/\d+/i,
+  /\/-\/jobs\/\d+/i,
+  /\/job\/[^/]+\/\d+\/console/i,
+  /\.log$/i,
+];
+
+const RAW_LOG_LINK_TEXT_RE = /^(view raw log|raw log|complete raw|download( full)? log)$/i;
+
+function isPlainTextContentType(contentType: string | null | undefined): boolean {
+  const ct = (contentType || '').split(';')[0].trim().toLowerCase();
+  return ct === 'text/plain' || ct === 'text/x-log' || ct === 'text/log';
+}
+
+function hasCiLogViewerMarkers(): boolean {
+  if (document.querySelector(CI_LOG_DOM_SELECTOR)) return true;
+  const pathname = location.pathname || '';
+  if (CI_LOG_PATH_PATTERNS.some(re => re.test(pathname))) return true;
+  return Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href]'))
+    .some(a => RAW_LOG_LINK_TEXT_RE.test((a.textContent || '').trim()));
+}
+
+function measurePreTextStats(): { textLength: number; lineCount: number } {
+  const pres = Array.from(document.querySelectorAll('pre'));
+  let textLength = 0;
+  let lineCount = 0;
+  for (const pre of pres) {
+    if (pre.parentElement?.closest('pre')) continue;
+    const text = (pre.textContent || '').trim();
+    if (!text) continue;
+    textLength += text.length;
+    lineCount += text.split('\n').length;
+  }
+  return { textLength, lineCount };
+}
+
+export function isLogLikePage(totalText: string): boolean {
+  if (isPlainTextContentType(document.contentType)) return true;
+  if (hasCiLogViewerMarkers()) return true;
+
+  const trimmedLen = totalText.trim().length;
+  if (trimmedLen === 0) return false;
+
+  const { textLength, lineCount } = measurePreTextStats();
+  if (textLength === 0) return false;
+  const preRatio = textLength / trimmedLen;
+  return preRatio > 0.6 && (textLength >= 1000 || lineCount >= 20);
 }
 
 async function tryFetchRawLogText(totalText: string): Promise<string | null> {
@@ -176,6 +227,7 @@ async function tryFetchRawLogText(totalText: string): Promise<string | null> {
   try {
     const res = await fetch(rawLogUrl, { credentials: 'include' });
     if (!res.ok) return null;
+    if (!isPlainTextContentType(res.headers?.get?.('content-type'))) return null;
     const rawText = await res.text();
     if (rawText.trim().length >= totalText.trim().length * 0.5) {
       return rawText;
@@ -189,11 +241,12 @@ async function tryFetchRawLogText(totalText: string): Promise<string | null> {
  * Prefers the raw-log endpoint when available, otherwise falls back to innerText.
  */
 export async function tryScrapeLogPage(): Promise<{ markdown: string; wordCount: number } | null> {
-  const totalText = document.body?.innerText || '';
+  const totalText = document.body?.innerText ?? document.body?.textContent ?? '';
   if (!isLogLikePage(totalText)) return null;
 
   const rawText = await tryFetchRawLogText(totalText);
   const source = rawText ?? totalText;
+  if (!source.trim()) return null;
   const wordCount = source.split(/\s+/).filter(w => w.length > 0).length;
   return { markdown: truncateKeepingTail(source, 100000), wordCount };
 }

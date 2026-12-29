@@ -38,4 +38,22 @@ describe('sanitizeMarkdownUrl', () => {
     expect(sanitizeMarkdownUrl('data:text/plain,hello')).toBe('');
     expect(sanitizeMarkdownUrl('https://arxiv.org/abs/2401.00001')).toBe('https://arxiv.org/abs/2401.00001');
   });
+
+  it('blocks protocol-relative (//) and obfuscated slash URLs on links and images', () => {
+    expect(sanitizeMarkdownLink('//evil.example/path')).toBe('');
+    expect(sanitizeMarkdownLink('\u0001//evil.example/path')).toBe('');
+    expect(sanitizeMarkdownLink('/\t/evil.example/path')).toBe('');
+    expect(sanitizeMarkdownLink('/\\evil.example/path')).toBe('');
+    expect(sanitizeMarkdownLink('\\\\evil.example/path')).toBe('');
+    expect(sanitizeMarkdownLink('///evil.example/path')).toBe('');
+
+    expect(sanitizeMarkdownImage('//evil.example/img.png')).toBe('');
+    expect(sanitizeMarkdownImage('\u0001//evil.example/img.png')).toBe('');
+    expect(sanitizeMarkdownImage('/\t/evil.example/img.png')).toBe('');
+    expect(sanitizeMarkdownImage('/\\evil.example/img.png')).toBe('');
+    expect(sanitizeMarkdownImage('/images/local-fig.png')).toBe('/images/local-fig.png');
+
+    expect(sanitizeMarkdownUrl('//evil.example/path')).toBe('');
+    expect(sanitizeMarkdownUrl('//evil.example/img.png', 'src')).toBe('');
+  });
 });

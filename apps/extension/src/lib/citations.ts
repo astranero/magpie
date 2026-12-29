@@ -30,6 +30,8 @@ export interface ParsedResponse {
 // Matches [anchorId] patterns like [d3.s2.p4] or [d3ab01.s0.p1.0]
 export const ANCHOR_PATTERN_SOURCE = '[a-z]\\w{1,8}\\.s\\d+\\.p\\d+(?:\\.\\d+)?';
 export const CITATION_REGEX = /\[([a-z]\w{1,8}\.s\d+\.p\d+(?:\.\d+)?)\]/g;
+const CODE_SPAN_OR_FENCE_RE = /(```[\s\S]*?```|`[^`]*`)/g;
+const LINKIFIED_CITE_RE = /\[\[\d+\]\(#cite:[^)]+\)\]|\[(?:\[\d+\]|\d+)\]\(#cite:[^)]+\)/g;
 
 /**
  * Models sometimes emit grouped citations like [a.s1.p2, b.s3.p4] instead of
@@ -43,8 +45,7 @@ export function normalizeCitations(text: string): string {
     `\\[(${ANCHOR_PATTERN_SOURCE}(?:\\s*,\\s*${ANCHOR_PATTERN_SOURCE})+)\\]`,
     'g'
   );
-  const codeSpanOrFence = /(```[\s\S]*?```|`[^`]*`)/g;
-  const parts = text.split(codeSpanOrFence);
+  const parts = text.split(CODE_SPAN_OR_FENCE_RE);
   for (let i = 0; i < parts.length; i++) {
     if (i % 2 === 1) continue; // preserve code blocks and inline code
     parts[i] = parts[i].replace(groupRegex, (_full, group: string) =>
@@ -218,14 +219,20 @@ export function stripCitations(text: string): string {
 }
 
 /**
- * Strip both raw [anchorId] markers and pre-linkified #cite markdown links
- * so copied clipboard text stays clean and readable.
+ * Strip both raw [anchorId] markers (including grouped anchors) and
+ * pre-linkified #cite markdown links while preserving fenced code blocks and
+ * inline code spans verbatim.
  */
 export function stripCitationsForCopy(text: string): string {
-  return text
-    .replace(/\[(?:\[\d+\]|\d+)\]\(#cite:[^)]+\)/g, '')
-    .replace(CITATION_REGEX, '')
-    .replace(/[ \t]+([.,;:!?])/g, '$1')
-    .replace(/[ \t]{2,}/g, ' ')
-    .trim();
+  if (!text) return '';
+  const parts = text.split(CODE_SPAN_OR_FENCE_RE);
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) continue; // preserve fenced code blocks and inline code spans
+    parts[i] = normalizeCitations(parts[i])
+      .replace(LINKIFIED_CITE_RE, '')
+      .replace(CITATION_REGEX, '')
+      .replace(/[ \t]+([.,;:!?])/g, '$1')
+      .replace(/[ \t]{2,}/g, ' ');
+  }
+  return parts.join('').trim();
 }

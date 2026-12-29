@@ -184,4 +184,38 @@ describe('stripCitationsForCopy', () => {
     const md = 'Finding one [d1.s0.p1] and finding two [[2]](#cite:d2.s1.p3) [3](#cite:d3.s0.p0).';
     expect(stripCitationsForCopy(md)).toBe('Finding one and finding two.');
   });
+
+  it('strips double-bracket report citations [[n](#cite:...)] without leaving empty []', () => {
+    const md = 'Report claim [[1](#cite:d1.s0.p1)] and second claim [[2](#cite:d2.s1.p3)][[3](#cite:d3.s0.p0)].';
+    expect(stripCitationsForCopy(md)).toBe('Report claim and second claim.');
+  });
+
+  it('strips grouped raw anchor citations such as [d1.s0.p1, d2.s1.p3]', () => {
+    const md = 'Grouped finding [d1.s0.p1, d2.s1.p3] and subchunk [d3ab01.s0.p1.0, d9.s2.p4].';
+    expect(stripCitationsForCopy(md)).toBe('Grouped finding and subchunk.');
+  });
+
+  it('preserves fenced code block indentation and anchor-like literals inside code blocks and inline code', () => {
+    const md = [
+      'Use `arr[d1.s0.p1]` and `  spaced  ` here [d1.s0.p1, d2.s1.p3]:',
+      '```python',
+      'def parse():',
+      '    anchor = "[d1.s0.p1]"',
+      '    link = "[[1](#cite:d1.s0.p1)]"',
+      '    return anchor, link',
+      '```',
+      'Summary [[1](#cite:d1.s0.p1)].',
+    ].join('\n');
+
+    expect(stripCitationsForCopy(md)).toBe([
+      'Use `arr[d1.s0.p1]` and `  spaced  ` here:',
+      '```python',
+      'def parse():',
+      '    anchor = "[d1.s0.p1]"',
+      '    link = "[[1](#cite:d1.s0.p1)]"',
+      '    return anchor, link',
+      '```',
+      'Summary.',
+    ].join('\n'));
+  });
 });

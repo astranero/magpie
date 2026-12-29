@@ -249,6 +249,20 @@ describe('flagBrokenFormula', () => {
     expect(flagBrokenFormula('The threshold $ $ is tuned.')).toContain('[formula omitted — see source]');
   });
 
+  it('preserves valid $$...$$ display math, literal $$, and adjacent inline math', () => {
+    expect(flagBrokenFormula('Einstein showed $$E = mc^2$$ holds.')).toBe('Einstein showed $$E = mc^2$$ holds.');
+    const multi = 'Consider:\n$$\nx + y = z\n$$\nwhere all terms are real.';
+    expect(flagBrokenFormula(multi)).toBe(multi);
+    expect(flagBrokenFormula('In bash, $$ expands to the current PID.')).toBe('In bash, $$ expands to the current PID.');
+    expect(flagBrokenFormula('Let $x$ $y$ be integers with $x + y > 0$.')).toBe('Let $x$ $y$ be integers with $x + y > 0$.');
+  });
+
+  it('replaces empty display math and empty \\( \\) spans', () => {
+    expect(flagBrokenFormula('Broken display $$  $$ here.')).toBe('Broken display [formula omitted — see source] here.');
+    expect(flagBrokenFormula('Broken multiline $$\n  \n$$ here.')).toBe('Broken multiline [formula omitted — see source] here.');
+    expect(flagBrokenFormula('Broken parens \\(  \\) here.')).toBe('Broken parens [formula omitted — see source] here.');
+  });
+
   it('leaves a complete formula untouched', () => {
     const t = 'Flag a cycle when its frequency exceeds the mean by k standard deviations.';
     expect(flagBrokenFormula(t)).toBe(t);

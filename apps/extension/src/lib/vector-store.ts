@@ -1,105 +1,57 @@
-import { create, insert, search as oramaSearch } from '@orama/orama';
+import { search as oramaSearch, type AnyOrama } from '@orama/orama';
 import { Chunk, listDocuments, getChunksForDocs, isPrimaryCapture } from './db';
 import { sendToOffscreen } from './offscreen-client';
 import { crumb } from './crash-log';
 import { meaningfulTokens } from './unicode-text';
+import {
+  MAX_SESSION_CHUNKS,
+  LIBRARY_SESSION,
+  currentEpoch,
+  getSessionChunkCount,
+  getIndexedSet,
+  getRehydrating,
+  setRehydrating,
+  clearRehydratingIfMatch,
+  getLibraryRehydrating,
+  setLibraryRehydrating,
+  clearLibraryRehydratingIfMatch,
+  resetSessionIndex,
+  invalidateProjectVectorStore,
+  resetAllSessionIndexes,
+  resetLibraryIndex,
+  getSessionDB,
+  getSessionDBWithEpoch,
+  invalidateDocInVectorStore,
+  reserveAndInsertChunks,
+} from './vector-store-state';
 
-// Hard ceiling on how many chunks the IN-MEMORY index holds per session so deep
-// research runs cannot OOM-kill the MV3 service worker mid-gather. Chunks stay
-// in IndexedDB for capped rehydration.
-export const MAX_SESSION_CHUNKS = 3000;
-const sessionChunkCount = new Map<string, number>();
+export {
+  MAX_SESSION_CHUNKS,
+  getSessionChunkCount,
+  resetSessionIndex,
+  invalidateProjectVectorStore,
+  resetAllSessionIndexes,
+  resetLibraryIndex,
+  getSessionDB,
+  invalidateDocInVectorStore,
+};
 
-export function getSessionChunkCount(sessionId: string): number {
-  return sessionChunkCount.get(sessionId) ?? 0;
-}
+async function waitForInflightRehydration(
+  projectId: string,
+  priorityDocIds?: string[],
+  requiredDocIds?: string[]
+): Promise<boolean> {
+  while (getRehydrating(projectId)) {
+    const epochBefore = currentEpoch(projectId);
+    await getRehydrating(projectId);
+    if (currentEpoch(projectId) !== epochBefore) continue;
 
-// ─────────────────────────────────────────────
-// Session Vector Store (Orama BM25 + Vector)
-// ─────────────────────────────────────────────
-const sessionVectorDBs = new Map<string, any>();
-const sessionInitPromises = new Map<string, Promise<any>>();
-const indexedDocIds = new Map<string, Set<string>>();
-
-export function resetSessionIndex(sessionId: string): void {
-  sessionVectorDBs.delete(sessionId);
-  sessionInitPromises.delete(sessionId);
-  indexedDocIds.delete(sessionId);
-  sessionChunkCount.delete(sessionId);
-}
-
-export function invalidateProjectVectorStore(sessionId: string): void {
-  resetSessionIndex(sessionId);
-}
-
-async function initSessionDB(sessionId: string) {
-  const db = await create({
-    schema: {
-      id: 'string',
-      docId: 'string',
-      anchorId: 'string',
-      text: 'string',
-      heading: 'string',
-      sectionPath: 'string',
-      embedding: 'vector[384]'
-    },
-    components: {
-      tokenizer: {
-        // Exact-token matching avoids mangling non-English compounds; vector + rerank supply fuzziness.
-        stemming: false,
-      }
-    }
-  });
-  sessionVectorDBs.set(sessionId, db);
-  indexedDocIds.set(sessionId, new Set());
-  return db;
-}
-
-export async function getSessionDB(sessionId: string) {
-  const existing = sessionVectorDBs.get(sessionId);
-  if (existing) return existing;
-  let pending = sessionInitPromises.get(sessionId);
-  if (!pending) {
-    pending = initSessionDB(sessionId).finally(() => {
-      sessionInitPromises.delete(sessionId);
-    });
-    sessionInitPromises.set(sessionId, pending);
+    const indexed = getIndexedSet(projectId);
+    const needed = [...(priorityDocIds || []), ...(requiredDocIds || [])].filter(id => !indexed.has(id));
+    if (needed.length === 0) return true;
   }
-  return pending;
+  return false;
 }
-
-function getIndexedSet(sessionId: string): Set<string> {
-  let set = indexedDocIds.get(sessionId);
-  if (!set) {
-    set = new Set();
-    indexedDocIds.set(sessionId, set);
-  }
-  return set;
-}
-
-export function invalidateDocInVectorStore(sessionId: string, docId: string): void {
-  const set = indexedDocIds.get(sessionId);
-  if (set) set.delete(docId);
-}
-
-async function insertChunks(db: any, chunks: Chunk[]) {
-  let n = 0;
-  for (const chunk of chunks) {
-    if (++n % 25 === 0) await new Promise<void>(r => setTimeout(r, 0));
-    await insert(db, {
-      id: chunk.id ?? crypto.randomUUID(),
-      docId: chunk.docId ?? '',
-      anchorId: chunk.anchorId,
-      text: chunk.text,
-      heading: chunk.heading,
-      sectionPath: chunk.sectionPath,
-      embedding: chunk.embedding && chunk.embedding.length === 384 ? chunk.embedding : new Array(384).fill(0)
-    });
-  }
-}
-
-// Prevent concurrent rehydration (chat question + research both calling this)
-const rehydrating = new Map<string, Promise<void>>();
 
 /**
  * Rehydrate the in-memory index with persisted chunks of the project's
@@ -111,21 +63,19 @@ export async function ensureProjectIndexed(
   priorityDocIds?: string[],
   requiredDocIds?: string[]
 ): Promise<void> {
-  // Drain any in-flight rehydration in a loop so multiple concurrent waiters
-  // cannot all wake in the same turn and launch overlapping rehydrations.
-  while (rehydrating.has(projectId)) {
-    await rehydrating.get(projectId);
-    const indexed = getIndexedSet(projectId);
-    const needed = [...(priorityDocIds || []), ...(requiredDocIds || [])].filter(id => !indexed.has(id));
-    if (needed.length === 0) return;
-  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const doneWhileWaiting = await waitForInflightRehydration(projectId, priorityDocIds, requiredDocIds);
+    if (doneWhileWaiting) return;
 
-  const promise = _ensureProjectIndexedInner(projectId, maxChunks, priorityDocIds, requiredDocIds);
-  rehydrating.set(projectId, promise);
-  try {
-    await promise;
-  } finally {
-    if (rehydrating.get(projectId) === promise) rehydrating.delete(projectId);
+    const epoch = currentEpoch(projectId);
+    const promise = _ensureProjectIndexedInner(projectId, maxChunks, epoch, priorityDocIds, requiredDocIds);
+    setRehydrating(projectId, promise);
+    try {
+      await promise;
+    } finally {
+      clearRehydratingIfMatch(projectId, promise);
+    }
+    if (currentEpoch(projectId) === epoch) return;
   }
 }
 
@@ -161,42 +111,21 @@ function interleaveDocChunks(docLists: Chunk[][], explicitIds: Set<string>): Chu
   return ordered;
 }
 
-async function reserveAndInsertProjectChunks(
-  projectId: string,
-  db: any,
-  indexed: Set<string>,
-  orderedChunks: Chunk[],
-  maxChunks: number
-): Promise<void> {
-  // Reserve capacity AND mark docIds synchronously BEFORE awaiting insertChunks
-  // so concurrent addChunksToVectorStore calls cannot duplicate Orama chunk IDs.
-  const cur = sessionChunkCount.get(projectId) ?? 0;
-  const toInsert = orderedChunks.slice(0, Math.max(0, maxChunks - cur));
-  if (toInsert.length === 0) return;
-
-  const claimedDocs = new Set(toInsert.map(c => c.docId).filter(Boolean));
-  claimedDocs.forEach(docId => indexed.add(docId));
-  sessionChunkCount.set(projectId, cur + toInsert.length);
-  try {
-    await insertChunks(db, toInsert);
-  } catch (err) {
-    claimedDocs.forEach(docId => indexed.delete(docId));
-    sessionChunkCount.set(projectId, Math.max(0, (sessionChunkCount.get(projectId) ?? 0) - toInsert.length));
-    throw err;
-  }
-}
-
 async function _ensureProjectIndexedInner(
   projectId: string,
   maxChunks: number,
+  epoch: string,
   priorityDocIds?: string[],
   requiredDocIds?: string[]
 ): Promise<void> {
   const db = await getSessionDB(projectId);
-  const indexed = getIndexedSet(projectId);
+  if (currentEpoch(projectId) !== epoch) return;
 
+  const indexed = getIndexedSet(projectId);
   const explicitIds = new Set<string>([...(priorityDocIds || []), ...(requiredDocIds || [])]);
   const allDocs = await listDocuments(projectId);
+  if (currentEpoch(projectId) !== epoch) return;
+
   // Keep default chat rehydration limited to primary captures, while always
   // honoring explicit research-stage filterDocIds / priorityDocIds (even when
   // tagged isResearchSource) so cross-stage retrieval never wipes out.
@@ -205,10 +134,12 @@ async function _ensureProjectIndexedInner(
   if (missing.length === 0) return;
 
   const rawChunks = await getChunksForDocs(missing);
+  if (currentEpoch(projectId) !== epoch) return;
+
   // Re-filter synchronously AFTER async IDB reads so concurrent adds aren't duplicated.
   const docLists = groupUnindexedChunks(rawChunks, indexed);
   const orderedChunks = interleaveDocChunks(docLists, explicitIds);
-  await reserveAndInsertProjectChunks(projectId, db, indexed, orderedChunks, maxChunks);
+  await reserveAndInsertChunks(projectId, db, epoch, orderedChunks, maxChunks);
 }
 
 /**
@@ -216,34 +147,21 @@ async function _ensureProjectIndexedInner(
  * `docId` assigned (use the chunks returned by `saveDocument`).
  */
 export async function addChunksToVectorStore(sessionId: string, chunks: Chunk[]) {
+  const epoch = currentEpoch(sessionId);
   const db = await getSessionDB(sessionId);
-  const indexed = getIndexedSet(sessionId);
+  if (currentEpoch(sessionId) !== epoch) return;
 
+  const indexed = getIndexedSet(sessionId);
   const newChunks = chunks.filter(c => !c.docId || !indexed.has(c.docId));
   if (newChunks.length === 0) return;
 
-  // Mark docs + reserve capacity synchronously BEFORE awaiting insertChunks
-  // so concurrent workers cannot race and exceed MAX_SESSION_CHUNKS.
-  newChunks.forEach(c => { if (c.docId) indexed.add(c.docId); });
-  const cur = sessionChunkCount.get(sessionId) ?? 0;
-  const room = Math.max(0, MAX_SESSION_CHUNKS - cur);
-  const toInsert = newChunks.slice(0, room);
-  const nextTotal = cur + toInsert.length;
-  sessionChunkCount.set(sessionId, nextTotal);
+  const res = await reserveAndInsertChunks(sessionId, db, epoch, newChunks, MAX_SESSION_CHUNKS);
+  if (currentEpoch(sessionId) !== epoch) return;
 
-  if (toInsert.length > 0) {
-    try {
-      await insertChunks(db, toInsert);
-    } catch (err) {
-      sessionChunkCount.set(sessionId, Math.max(0, (sessionChunkCount.get(sessionId) ?? 0) - toInsert.length));
-      throw err;
-    }
-  }
-
-  if (toInsert.length < newChunks.length) {
-    crumb('vector', 'session index full — capped', { at: nextTotal, dropped: newChunks.length - toInsert.length });
-  } else if ((cur >> 7) !== (nextTotal >> 7)) {
-    crumb('vector', 'session chunks', { n: nextTotal });
+  if (res.dropped > 0) {
+    crumb('vector', 'session index full — capped', { at: res.nextCount, dropped: res.dropped });
+  } else if ((res.prevCount >> 7) !== (res.nextCount >> 7)) {
+    crumb('vector', 'session chunks', { n: res.nextCount });
   }
 }
 
@@ -297,50 +215,73 @@ function appendUniqueChunks(target: Chunk[], incoming: Chunk[]): void {
 }
 
 async function runKeywordFallback(
-  db: any,
+  db: AnyOrama,
   query: string,
   candidates: Chunk[],
-  retrieveLimit: number
+  retrieveLimit: number,
+  filterDocIds?: string[]
 ): Promise<void> {
   const words = meaningfulTokens(query).filter(w => w.length > 3 || /[぀-ヿ㐀-䶿一-鿿]/.test(w));
   if (words.length <= 1) return;
   const perWordLimit = Math.ceil(retrieveLimit / words.length);
   for (const word of words) {
-    const wordResults = await runSearch(db, word, null, perWordLimit, 1);
+    const wordResults = await runSearch(db, word, null, perWordLimit, 1, filterDocIds);
     appendUniqueChunks(candidates, wordResults);
   }
 }
 
-async function runUnindexedDocFallback(
-  sessionId: string,
-  db: any,
+interface UnindexedFallbackContext {
+  sessionId: string;
+  db: AnyOrama;
+  epoch: string;
+  query: string;
+  queryVector: number[] | null;
+  candidates: Chunk[];
+  retrieveLimit: number;
+  filterDocIds?: string[];
+}
+
+function selectMatchingUnindexedDocIds(
+  allDocs: Awaited<ReturnType<typeof listDocuments>>,
+  indexed: Set<string>,
   query: string,
-  queryVector: number[] | null,
-  candidates: Chunk[],
-  retrieveLimit: number
-): Promise<void> {
+  filterDocIds?: string[]
+): string[] {
+  const filterSet = filterDocIds?.length ? new Set(filterDocIds) : null;
+  const unindexedDocs = allDocs.filter(
+    d => !indexed.has(d.id) && (filterSet ? filterSet.has(d.id) : isPrimaryCapture(d))
+  );
+  if (unindexedDocs.length === 0) return [];
+
+  const queryWords = meaningfulTokens(query).map(w => w.toLowerCase()).filter(w => w.length > 2);
+  return unindexedDocs
+    .filter(d => {
+      const text = `${d.title || ''} ${(d as any).summary || ''} ${d.url || ''}`.toLowerCase();
+      return queryWords.some(w => text.includes(w));
+    })
+    .map(d => d.id)
+    .slice(0, 15);
+}
+
+async function runUnindexedDocFallback(ctx: UnindexedFallbackContext): Promise<void> {
+  const { sessionId, db, epoch, query, queryVector, candidates, retrieveLimit, filterDocIds } = ctx;
   try {
     const allDocs = await listDocuments(sessionId);
-    const indexed = getIndexedSet(sessionId);
-    const unindexedDocs = allDocs.filter(d => isPrimaryCapture(d) && !indexed.has(d.id));
-    if (unindexedDocs.length === 0) return;
+    if (currentEpoch(sessionId) !== epoch) return;
 
-    const queryWords = meaningfulTokens(query).map(w => w.toLowerCase()).filter(w => w.length > 2);
-    const matchingDocIds = unindexedDocs
-      .filter(d => {
-        const text = `${d.title || ''} ${(d as any).summary || ''} ${d.url || ''}`.toLowerCase();
-        return queryWords.some(w => text.includes(w));
-      })
-      .map(d => d.id)
-      .slice(0, 15);
+    const indexed = getIndexedSet(sessionId);
+    const matchingDocIds = selectMatchingUnindexedDocIds(allDocs, indexed, query, filterDocIds);
     if (matchingDocIds.length === 0) return;
 
     const freshChunks = await getChunksForDocs(matchingDocIds);
-    if (freshChunks.length === 0) return;
+    if (currentEpoch(sessionId) !== epoch || freshChunks.length === 0) return;
 
-    await insertChunks(db, freshChunks.slice(0, 500));
-    matchingDocIds.forEach(id => indexed.add(id));
-    const newHits = await runSearch(db, query, queryVector, retrieveLimit, 2);
+    const boundedChunks = groupUnindexedChunks(freshChunks, indexed).flat();
+    const fallbackCap = Math.min(MAX_SESSION_CHUNKS, getSessionChunkCount(sessionId) + 500);
+    await reserveAndInsertChunks(sessionId, db, epoch, boundedChunks, fallbackCap);
+    if (currentEpoch(sessionId) !== epoch) return;
+
+    const newHits = await runSearch(db, query, queryVector, retrieveLimit, 2, filterDocIds);
     appendUniqueChunks(candidates, newHits);
   } catch (e) {
     console.warn('Unindexed document fallback search failed:', e);
@@ -381,21 +322,23 @@ export async function searchSessionChunks(
   opts?: SearchSessionOptions
 ): Promise<Chunk[]> {
   await ensureProjectIndexed(sessionId, MAX_SESSION_CHUNKS, opts?.priorityDocIds, filterDocIds);
-  const db = await getSessionDB(sessionId);
+  const { db, epoch } = await getSessionDBWithEpoch(sessionId);
 
   const searchTerms = await resolveHydeSearchTerms(query, opts);
   const queryVector = await fetchQueryEmbedding(searchTerms, !!opts?.priority);
   const retrieveLimit = limit * 3;
 
   // Strategy 1: Full query search with typo tolerance
-  let candidateChunks = await runSearch(db, query, queryVector, retrieveLimit, 2);
+  let candidateChunks = await runSearch(db, query, queryVector, retrieveLimit, 2, filterDocIds);
   // Strategy 2: Individual keyword fallback
   if (candidateChunks.length < limit) {
-    await runKeywordFallback(db, query, candidateChunks, retrieveLimit);
+    await runKeywordFallback(db, query, candidateChunks, retrieveLimit, filterDocIds);
   }
   // Strategy 3: Un-indexed primary document fallback (large libraries)
   if (candidateChunks.length < limit) {
-    await runUnindexedDocFallback(sessionId, db, query, queryVector, candidateChunks, retrieveLimit);
+    await runUnindexedDocFallback({
+      sessionId, db, epoch, query, queryVector, candidates: candidateChunks, retrieveLimit, filterDocIds,
+    });
   }
 
   if (filterDocIds && filterDocIds.length > 0) {
@@ -450,42 +393,47 @@ export function gateRerankedChunks<T>(
 }
 
 // ── Library-wide search ──────────────────────
-const LIBRARY_SESSION = '__library__';
-
 export interface LibrarySearchHit {
   docId: string;
   anchorId: string;
   snippet: string;
 }
 
-let libraryRehydrating: Promise<void> | null = null;
+async function _ensureLibraryIndexedInner(epoch: string): Promise<void> {
+  const db = await getSessionDB(LIBRARY_SESSION);
+  if (currentEpoch(LIBRARY_SESSION) !== epoch) return;
+
+  const indexed = getIndexedSet(LIBRARY_SESSION);
+  const docs = await listDocuments(); // no projectId → all documents
+  if (currentEpoch(LIBRARY_SESSION) !== epoch) return;
+
+  const missing = docs.filter(d => !indexed.has(d.id)).map(d => d.id);
+  if (missing.length === 0) return;
+
+  const rawChunks = await getChunksForDocs(missing);
+  if (currentEpoch(LIBRARY_SESSION) !== epoch) return;
+
+  const unindexedChunks = groupUnindexedChunks(rawChunks, indexed).flat();
+  await reserveAndInsertChunks(LIBRARY_SESSION, db, epoch, unindexedChunks, MAX_SESSION_CHUNKS);
+}
 
 async function ensureLibraryIndexed(): Promise<void> {
-  if (libraryRehydrating) return libraryRehydrating;
-  libraryRehydrating = (async () => {
-    const db = await getSessionDB(LIBRARY_SESSION);
-    const indexed = getIndexedSet(LIBRARY_SESSION);
-    const docs = await listDocuments(); // no projectId → all documents
-    const missing = docs.filter(d => !indexed.has(d.id)).map(d => d.id);
-    if (missing.length === 0) return;
-    const chunks = await getChunksForDocs(missing);
-    const cur = sessionChunkCount.get(LIBRARY_SESSION) ?? 0;
-    const room = Math.max(0, MAX_SESSION_CHUNKS - cur);
-    const toInsert = chunks.slice(0, room);
-    if (toInsert.length === 0) return;
-    sessionChunkCount.set(LIBRARY_SESSION, cur + toInsert.length);
-    try {
-      await insertChunks(db, toInsert);
-    } catch (err) {
-      sessionChunkCount.set(LIBRARY_SESSION, Math.max(0, (sessionChunkCount.get(LIBRARY_SESSION) ?? 0) - toInsert.length));
-      throw err;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    while (getLibraryRehydrating()) {
+      const epochBefore = currentEpoch(LIBRARY_SESSION);
+      await getLibraryRehydrating();
+      if (currentEpoch(LIBRARY_SESSION) === epochBefore) return;
     }
-    const insertedDocs = new Set(toInsert.map(c => c.docId));
-    missing.forEach(id => { if (insertedDocs.has(id)) indexed.add(id); });
-  })().finally(() => {
-    libraryRehydrating = null;
-  });
-  return libraryRehydrating;
+    const epoch = currentEpoch(LIBRARY_SESSION);
+    const promise = _ensureLibraryIndexedInner(epoch);
+    setLibraryRehydrating(promise);
+    try {
+      await promise;
+    } finally {
+      clearLibraryRehydratingIfMatch(promise);
+    }
+    if (currentEpoch(LIBRARY_SESSION) === epoch) return;
+  }
 }
 
 /**
@@ -506,19 +454,6 @@ export async function searchLibrary(query: string, limit: number = 8): Promise<L
     if (perDoc.size >= limit) break;
   }
   return [...perDoc.values()];
-}
-
-/** Drop every in-memory index (project sessions + library). */
-export function resetAllSessionIndexes(): void {
-  sessionVectorDBs.clear();
-  sessionInitPromises.clear();
-  indexedDocIds.clear();
-  sessionChunkCount.clear();
-}
-
-/** New captures/deletions must invalidate the library-wide index too. */
-export function resetLibraryIndex(): void {
-  resetSessionIndex(LIBRARY_SESSION);
 }
 
 /**
@@ -547,22 +482,41 @@ export function reciprocalRankFusion(lexicalHits: Chunk[], vectorHits: Chunk[], 
     .map(x => x.chunk);
 }
 
-async function runLexicalSearch(db: any, term: string, limit: number, tolerance: number): Promise<Chunk[]> {
+function buildDocWhere(filterDocIds?: string[]): { docId: { in: string[] } } | undefined {
+  return filterDocIds && filterDocIds.length > 0 ? { docId: { in: filterDocIds } } : undefined;
+}
+
+async function runLexicalSearch(
+  db: AnyOrama,
+  term: string,
+  limit: number,
+  tolerance: number,
+  filterDocIds?: string[]
+): Promise<Chunk[]> {
   if (!term.trim()) return [];
+  const where = buildDocWhere(filterDocIds);
   const res = await oramaSearch(db, {
     term,
     properties: ['text', 'heading', 'sectionPath'],
     limit,
-    tolerance
+    tolerance,
+    ...(where ? { where } : {}),
   });
   return res.hits.map(hit => hit.document as unknown as Chunk);
 }
 
-async function runVectorSearch(db: any, queryVector: number[], limit: number): Promise<Chunk[]> {
+async function runVectorSearch(
+  db: AnyOrama,
+  queryVector: number[],
+  limit: number,
+  filterDocIds?: string[]
+): Promise<Chunk[]> {
+  const where = buildDocWhere(filterDocIds);
   const res = await oramaSearch(db, {
     mode: 'vector',
     vector: { value: queryVector, property: 'embedding' },
-    limit
+    limit,
+    ...(where ? { where } : {}),
   });
   return res.hits.map(hit => hit.document as unknown as Chunk);
 }
@@ -571,23 +525,30 @@ async function runVectorSearch(db: any, queryVector: number[], limit: number): P
  * Run an Orama search with optional vector and typo tolerance, fused via RRF.
  */
 async function runSearch(
-  db: any,
+  db: AnyOrama,
   term: string,
   queryVector: number[] | null,
   limit: number,
-  tolerance: number = 1
+  tolerance: number = 1,
+  filterDocIds?: string[]
 ): Promise<Chunk[]> {
   try {
     if (queryVector) {
       const [lexicalHits, vectorHits] = await Promise.all([
-        runLexicalSearch(db, term, limit, tolerance).catch(err => { console.warn('Lexical branch failed:', err); return []; }),
-        runVectorSearch(db, queryVector, limit).catch(err => { console.warn('Vector branch failed:', err); return []; })
+        runLexicalSearch(db, term, limit, tolerance, filterDocIds).catch(err => {
+          console.warn('Lexical branch failed:', err);
+          return [];
+        }),
+        runVectorSearch(db, queryVector, limit, filterDocIds).catch(err => {
+          console.warn('Vector branch failed:', err);
+          return [];
+        }),
       ]);
       if (lexicalHits.length === 0) return vectorHits;
       if (vectorHits.length === 0) return lexicalHits;
       return reciprocalRankFusion(lexicalHits, vectorHits).slice(0, limit);
     }
-    return await runLexicalSearch(db, term, limit, tolerance);
+    return await runLexicalSearch(db, term, limit, tolerance, filterDocIds);
   } catch (e) {
     console.warn('Orama search failed for term:', term, e);
     return [];

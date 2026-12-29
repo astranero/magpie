@@ -279,8 +279,13 @@ export function stripStubCodeBlocks(text: string): string {
  */
 export function flagBrokenFormula(text: string): string {
   let out = text || '';
-  // Empty inline-math spans: $  $, \(  \), $$  $$ with only whitespace inside.
-  out = out.replace(/\$\$?\s*\$\$?/g, '[formula omitted — see source]');
+  // Empty display/inline math spans: $$  $$, $  $, \(  \) with only whitespace inside.
+  // Match complete spans so valid $$...$$ display math and literal $$ are never mangled.
+  out = out.replace(
+    /\$\$([\s\S]*?)\$\$|(?<!\$)\$(?!\$)([^$\n]*?)(?<!\$)\$(?!\$)/g,
+    (full, disp: string | undefined, inl: string | undefined) =>
+      ((disp ?? inl ?? '').trim() === '' ? '[formula omitted — see source]' : full),
+  );
   out = out.replace(/\\\(\s*\\\)/g, '[formula omitted — see source]');
   // A dropped variable after Where/Let/and/where leaves "Word␣␣is/represent/be".
   out = out.replace(

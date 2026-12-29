@@ -153,14 +153,27 @@ const OVERLAP_STOP = new Set([
   'week', 'weeks', 'month', 'lot', 'big', 'small', 'best', 'worst', 'top',
 ]);
 
+const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+
+function hasWordBoundaryMatch(hay: string, needle: string): boolean {
+  if (!needle) return false;
+  let idx = hay.indexOf(needle);
+  while (idx !== -1) {
+    const prev = idx > 0 ? hay[idx - 1] : '';
+    const next = idx + needle.length < hay.length ? hay[idx + needle.length] : '';
+    if (!WORD_CHAR_RE.test(prev) && !WORD_CHAR_RE.test(next)) return true;
+    idx = hay.indexOf(needle, idx + 1);
+  }
+  return false;
+}
+
 export function overlapsPage(q: string, pageText: string): boolean {
   const kw = questionKeywords(q).filter(k => !OVERLAP_STOP.has(k));
   if (!kw.length) return false;
   const hay = (pageText || '').toLowerCase();
   return kw.some(k => {
     if (/[぀-ヿ㐀-䶿一-鿿]/.test(k)) return hay.includes(k);
-    try { return new RegExp(`\\b${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(hay); }
-    catch { return hay.includes(k); }
+    return hasWordBoundaryMatch(hay, k);
   });
 }
 

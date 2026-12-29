@@ -1,5 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import http from 'http';
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { createRequire } from 'module';
 
@@ -248,5 +250,58 @@ describe('companion-mcp.js security hardening', () => {
 
     // Unquoted newline / operators
     expect(mod.parseCommandArgv('echo a\necho b').error).toMatch(/shell operators/);
+  });
+
+  it('handles missing allowlisted binary (ENOENT) with a single JSON error response and zero crash', async () => {
+    const mod = require(companionPath);
+    const built = mod.createCompanionServer({ authToken: 'tok-enoent-42' });
+    server = built.server;
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server!.address() as { port: number };
+
+    const emptyPathDir = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-empty-path-'));
+    const prevPath = process.env.PATH;
+    const uncaught: Error[] = [];
+    const onUncaught = (err: Error) => { uncaught.push(err); };
+    process.on('uncaughtException', onUncaught);
+
+    try {
+      process.env.PATH = emptyPathDir;
+      const res = await requestRaw(
+        port,
+        'POST',
+        '/mcp',
+        {
+          'Content-Type': 'application/json',
+          Host: `127.0.0.1:${port}`,
+          Authorization: 'Bearer tok-enoent-42',
+        },
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'execute_command', arguments: { command: 'echo missing-binary-test' } },
+        })
+      );
+
+      // Give Node a moment so any trailing 'close' event after 'error' would surface
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(res.status).toBe(200);
+      const parsed = JSON.parse(res.body);
+      expect(parsed.id).toBe(99);
+      expect(parsed.result.isError).toBe(true);
+      expect(parsed.result.content[0].text).toMatch(/ENOENT/i);
+      expect(uncaught).toEqual([]);
+
+      // Confirm server is still healthy and responsive after spawn failure
+      const health = await requestRaw(port, 'GET', '/health', { Host: `127.0.0.1:${port}` });
+      expect(health.status).toBe(200);
+      expect(JSON.parse(health.body).status).toBe('ok');
+    } finally {
+      process.env.PATH = prevPath;
+      process.off('uncaughtException', onUncaught);
+      fs.rmSync(emptyPathDir, { recursive: true, force: true });
+    }
   });
 });

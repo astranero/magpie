@@ -15,6 +15,8 @@ function makeNonce(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+const UNTRUSTED_TAG_RE = /<\s*(?:\/\s*)?untrusted_source_([0-9a-f]+)\b[^>]*>/gi;
+
 /**
  * Wrap untrusted external content (scraped web pages, PDFs, MCP tool output)
  * in per-call nonce-tagged boundaries so embedded text cannot forge closing
@@ -25,7 +27,13 @@ export function wrapUntrustedContent(label: string, content: string): string {
   const nonce = makeNonce();
   const openTag = `<untrusted_source_${nonce} label="${safeLabel}">`;
   const closeTag = `</untrusted_source_${nonce}>`;
-  const escaped = (content || '').replaceAll(closeTag, `&lt;/untrusted_source_${nonce}&gt;`);
+  const escaped = (content || '').replace(
+    UNTRUSTED_TAG_RE,
+    (match, matchedNonce: string) =>
+      matchedNonce.toLowerCase() === nonce
+        ? `&lt;${match.slice(1, -1)}&gt;`
+        : match
+  );
   return [openTag, escaped, closeTag].join('\n');
 }
 

@@ -40,7 +40,7 @@ export function fixSmallCapsSpacing(text: string): string {
   }).join('\n');
 }
 
-const SECFIG_RE = /\b(?:Sec|Fig|Tab|Eq|Abb|Kap|Kuva|Taulukko)s?\.?\s*\d*|(?:図|表)\s*\d+/g;
+const SECFIG_RE = /\b(?:Sec|Fig|Tab|Eq|Abb|Kap|Kuva|Taulukko)s?(?:\.\s*\d*|\s+\d+\b)|(?:図|表)\s*\d+/g;
 
 /**
  * Score a paragraph for "diagram debris": isolated capital letters (subfigure

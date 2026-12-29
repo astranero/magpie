@@ -52,6 +52,29 @@ function parseXmlTranscript(raw: string): string {
   return transcriptText;
 }
 
+function isYouTubeHost(hostname: string): boolean {
+  const host = (hostname || '').toLowerCase();
+  return host === 'youtube.com' || host.endsWith('.youtube.com');
+}
+
+export function isYouTubeWatchLocation(loc: Pick<Location, 'hostname' | 'pathname'>): boolean {
+  return isYouTubeHost(loc.hostname) && loc.pathname === '/watch';
+}
+
+function resolveSafeTimedtextUrl(baseUrl: unknown): string | null {
+  if (typeof baseUrl !== 'string' || !baseUrl.trim()) return null;
+  try {
+    const origin = typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://www.youtube.com';
+    const parsed = new URL(baseUrl, origin);
+    if (parsed.protocol !== 'https:' || !isYouTubeHost(parsed.hostname)) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Attempt 1: fetch the timedtext caption track from the player response.
  * YouTube increasingly requires a PO token on this endpoint and answers
@@ -62,10 +85,13 @@ export async function fetchTimedtextTranscript(ytResponse: any): Promise<string>
   if (!captionTracks || captionTracks.length === 0) return '';
 
   const track = pickCaptionTrack(captionTracks);
-  const jsonUrl = track.baseUrl + (track.baseUrl.includes('fmt=json3') ? '' : '&fmt=json3');
+  const safeBaseUrl = resolveSafeTimedtextUrl(track?.baseUrl);
+  if (!safeBaseUrl) return '';
+  const sep = safeBaseUrl.includes('?') ? '&' : '?';
+  const jsonUrl = safeBaseUrl + (safeBaseUrl.includes('fmt=json3') ? '' : `${sep}fmt=json3`);
   let transcriptRes = await fetch(jsonUrl, { credentials: 'include' });
   if (!transcriptRes.ok) {
-    transcriptRes = await fetch(track.baseUrl, { credentials: 'include' });
+    transcriptRes = await fetch(safeBaseUrl, { credentials: 'include' });
   }
   const transcriptTextRaw = await transcriptRes.text();
   if (!transcriptTextRaw.trim()) return '';
@@ -153,7 +179,7 @@ export async function tryScrapeYouTubePage(fallbackTitle: string): Promise<{
   kind: 'youtube';
   author: string;
 } | null> {
-  if (!window.location.hostname.includes('youtube.com') || window.location.pathname !== '/watch') {
+  if (!isYouTubeWatchLocation(window.location)) {
     return null;
   }
 

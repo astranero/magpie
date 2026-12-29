@@ -1,11 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const mocks = vi.hoisted(() => ({
-  mockReflectOnStage: vi.fn(),
-  mockSynthesizeSectionedPaper: vi.fn(async () => 'Final synthesized report sectioned'),
-  mockEvaluateAndRefine: vi.fn(async (_, text) => text),
-}));
-
 // 1. Mock Global Chrome API before any imports run
 global.chrome = {
   runtime: {
@@ -90,18 +84,9 @@ global.fetch = vi.fn(async () => {
   } as any;
 });
 
-vi.mock('../../background/deep-researcher', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../background/deep-researcher')>();
-  return {
-    ...actual,
-    reflectOnStage: mocks.mockReflectOnStage,
-    synthesizeSectionedPaper: mocks.mockSynthesizeSectionedPaper,
-    evaluateAndRefine: mocks.mockEvaluateAndRefine,
-  };
-});
-
 import { runDeepResearch } from '../../background/deep-researcher';
 import { getJob } from '../research-store';
+import { searchWithProviders } from '../search-providers';
 
 describe('Dynamic Stop-and-Pivot Deep Research Loop', () => {
   beforeEach(() => {
@@ -138,6 +123,10 @@ describe('Dynamic Stop-and-Pivot Deep Research Loop', () => {
     // It should stop at Stage 1 and not proceed to Stage 2 (or more).
     expect(llm).toHaveBeenCalled();
     expect(onProgress).toHaveBeenCalledWith(expect.stringContaining('[DYNAMIC STOP]'));
+    expect(onProgress).not.toHaveBeenCalledWith(expect.stringContaining('[STAGE 2/'));
+    const searchedQueries = vi.mocked(searchWithProviders).mock.calls.map(c => c[0]);
+    expect(searchedQueries).toEqual(expect.arrayContaining(['q1', 'q2']));
+    expect(searchedQueries).not.toContain('query1');
     expect(result.synthesis).toBe('llm response');
   }, 10000); // 10s timeout
 
@@ -185,5 +174,10 @@ describe('Dynamic Stop-and-Pivot Deep Research Loop', () => {
     await runDeepResearch('project1', 'my topic', llm, onProgress, undefined, 'deep');
 
     expect(onProgress).toHaveBeenCalledWith(expect.stringContaining('[DYNAMIC PIVOT]'));
+    expect(onProgress).toHaveBeenCalledWith(expect.stringContaining('[STAGE 2/'));
+    expect(onProgress).not.toHaveBeenCalledWith(expect.stringContaining('[STAGE 3/'));
+    const searchedQueries = vi.mocked(searchWithProviders).mock.calls.map(c => c[0]);
+    expect(searchedQueries).toContain('resolve contradiction: Source A says 10% but Source B says 50%');
+    expect(searchedQueries).toContain('normal query');
   }, 15000); // 15s timeout
 });

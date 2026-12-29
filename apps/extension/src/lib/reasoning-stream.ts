@@ -5,14 +5,14 @@
 // answer either via a separate SSE field (`delta.reasoning_content` / `delta.reasoning`)
 // or inline in `delta.content` wrapped in `<think>…</think>`.
 
-/** The longest opening/closing tag we recognise — how much tail we must hold. */
-const MAX_TAG = '</think>'.length;
-
 /** Tag pairs seen in the wild. Checked in order; the first opener wins. */
 const TAG_PAIRS: Array<[open: string, close: string]> = [
   ['<think>', '</think>'],
   ['<thinking>', '</thinking>'],
 ];
+
+/** The longest opening/closing tag we recognise — how much tail we must hold. */
+const MAX_TAG = Math.max(...TAG_PAIRS.flat().map(t => t.length));
 
 export interface ThinkSplit {
   /** Text belonging to the answer — safe to show and to persist. */

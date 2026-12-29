@@ -16,12 +16,11 @@ export function semaphore(n: number): Semaphore {
   const acquire = async () => {
     if (active < n) { active++; return; }
     await new Promise<void>(resolve => waiters.push(resolve));
-    active++;
   };
   const release = () => {
-    active--;
     const next = waiters.shift();
     if (next) next();
+    else active--;
   };
   return async <T>(fn: () => Promise<T>): Promise<T> => {
     await acquire();

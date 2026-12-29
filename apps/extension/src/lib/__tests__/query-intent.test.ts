@@ -390,6 +390,14 @@ describe('overlapsPage — word-boundary matching', () => {
     expect(overlapsPage('what is art history?', 'Quick start guide for learners')).toBe(false);
     expect(overlapsPage('what is art history?', 'A history of art through ages')).toBe(true);
   });
+
+  it('finds a whole-word match even when preceded by a substring match, and respects Unicode boundaries', () => {
+    expect(overlapsPage('art', 'Quick start of art')).toBe(true);
+    expect(overlapsPage('über architecture', 'Das über Alles')).toBe(true);
+    expect(overlapsPage('über architecture', 'Drüber gehen')).toBe(false);
+    expect(overlapsPage('self-hosted setup', 'Run a self-hosted! instance')).toBe(true);
+    expect(overlapsPage('(a+)+$ [foo]*', 'plain page content')).toBe(false);
+  });
 });
 
 describe('isRefusalAnswer (escalate a grounded turn to the web)', () => {

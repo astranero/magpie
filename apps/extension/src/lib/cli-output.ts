@@ -11,7 +11,7 @@
 /** ANSI escape sequences (colors, cursor movement, OSC titles) — never render
  *  these. Anchored on the ESC byte so bracketed prose ("[2026]") is untouched. */
 // eslint-disable-next-line no-control-regex
-const ANSI_RE = /\u001b\[[0-9;?]*[A-Za-z]|\u001b\][^\u0007]*(?:\u0007|\u001b\\)?/g;
+const ANSI_RE = /\u001b\[[0-9;?]*[A-Za-z]|\u001b\][^\u0007\u001b\n]*(?:\u0007|\u001b\\)?/g;
 
 /**
  * Noise lines a CLI emits around its actual answer. Matched per-line so a real

@@ -9,6 +9,7 @@ import {
   resolveExtractedTitle,
 } from '../lib/html-extract';
 import { resolveAbsUrl, tryScrapeAdoBuildLogs, tryScrapeLogPage } from './ado-logs';
+import { getSafeFavicon } from './content-favicon';
 import { tryScrapeYouTubePage } from './youtube-transcript';
 import { appendPageExtras } from './page-extras';
 
@@ -129,11 +130,7 @@ async function extractPdf(preferred?: string): Promise<Record<string, unknown>> 
 }
 
 function getFavicon(): string {
-  const link = document.querySelector<HTMLLinkElement>(
-    'link[rel="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"]'
-  );
-  if (link?.href) return link.href;
-  return `${window.location.origin}/favicon.ico`;
+  return getSafeFavicon(document, window.location.href);
 }
 
 interface ScrapedPage {
@@ -154,8 +151,12 @@ function scrapeStandardPage(url: string, favicon: string, fallbackTitle: string)
   elementsToRemove.forEach(el => el.parentNode?.removeChild(el));
   sanitizeCaptureDom(documentClone);
 
+  // Snapshot sanitized DOM and HTML before Readability.parse() mutates/detaches nodes.
+  const salvageClone = documentClone.cloneNode(true) as Document;
+  const fallbackBodyHtml = documentClone.body?.innerHTML ?? '';
+
   const article = new Readability(documentClone, { keepClasses: true }).parse();
-  const htmlContent = (article && article.content) ? article.content : document.body.innerHTML;
+  const htmlContent = (article && article.content) ? article.content : fallbackBodyHtml;
   let title = (article && article.title) ? article.title : fallbackTitle;
 
   const turndownService = createTurndownService();
@@ -163,10 +164,10 @@ function scrapeStandardPage(url: string, favicon: string, fallbackTitle: string)
 
   const pageText = (document.body?.innerText || '').trim();
   if (pageText.length > markdown.length) {
-    markdown = applyCoverageFallback(markdown, pageText, () => turndownService.turndown(document.body.innerHTML));
+    markdown = applyCoverageFallback(markdown, pageText, () => turndownService.turndown(fallbackBodyHtml));
   }
 
-  markdown += salvageSpecs(documentClone, jsonLdBlocks, { existingMarkdown: markdown });
+  markdown += salvageSpecs(salvageClone, jsonLdBlocks, { existingMarkdown: markdown });
   markdown = appendPageExtras(markdown, url);
   markdown = demoteRunawayHeadings(markdown);
   title = resolveExtractedTitle(title, markdown, url);
@@ -243,9 +244,12 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   return false;
 });
 
-function getOrCreateToastContainer(): HTMLElement {
+function getOrCreateToastContainer(): HTMLElement | null {
   let container = document.getElementById('magpie-toast-container');
   if (container) return container;
+
+  const mountTarget = document.body || document.documentElement;
+  if (!mountTarget) return null;
 
   container = document.createElement('div');
   container.id = 'magpie-toast-container';
@@ -257,7 +261,7 @@ function getOrCreateToastContainer(): HTMLElement {
   container.style.flexDirection = 'column';
   container.style.gap = '8px';
   container.style.pointerEvents = 'none';
-  document.body.appendChild(container);
+  mountTarget.appendChild(container);
   return container;
 }
 
@@ -300,6 +304,7 @@ function createToastElement(message: string, isError: boolean): HTMLDivElement {
 
 function showOnPageToast(message: string, isError = false) {
   const container = getOrCreateToastContainer();
+  if (!container) return;
   const toast = createToastElement(message, isError);
   container.appendChild(toast);
 

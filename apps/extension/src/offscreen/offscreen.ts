@@ -16,6 +16,12 @@ import {
   cleanupPdfPage,
   broadcastPdfProgress,
 } from './pdf-image-helpers';
+import {
+  MAX_PDF_URL_MB,
+  MAX_PDF_URL_BYTES,
+  prestripHtml,
+  readResponseBytesWithLimit,
+} from './offscreen-helpers';
 
 export type { EmbeddedImage };
 
@@ -163,30 +169,6 @@ function maybeRecycleParseWorker(): void {
 }
 
 /**
- * Cheap main-thread pre-processing done on the STRING (no DOM) before the HTML is
- * handed to the parse worker: cap the size, and strip the elements that either bloat
- * the DOM or trigger Chrome resource/CSP loads. Kept on the main thread precisely
- * because it's string-only (no heap-heavy DOM) — and it shrinks the payload copied
- * to the worker.
- */
-function prestripHtml(rawHtml: string): string {
-  // A giant scraped page (multi-MB HTML) expands 5–10× as a DOM; 3 MB is ample for
-  // article extraction, so truncate the boilerplate tail.
-  const MAX_HTML = 3_000_000;
-  const html = rawHtml.length > MAX_HTML ? rawHtml.slice(0, MAX_HTML) : rawHtml;
-  // <script>/<link>/<style> would make Chrome fire CSP "script blocked" + preload
-  // fetches even in a DOMParser doc; <svg> sprites/<template>/comments just bloat.
-  return html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<script\b[^>]*\/?>/gi, '')
-    .replace(/<link\b[^>]*>/gi, '')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
-    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, '')
-    .replace(/<template\b[^>]*>[\s\S]*?<\/template>/gi, '')
-    .replace(/<!--[\s\S]*?-->/g, '');
-}
-
-/**
  * DOM-free HTML→text fallback — used ONLY when the parse worker fails. We
  * DELIBERATELY do NOT re-parse a full DOM (DOMParser + Readability) on this main
  * thread here: that is the exact ~500-850 MB/page heap spike the worker exists to
@@ -307,8 +289,6 @@ async function parsePdfOpfs(opfsName: string, silent?: boolean): Promise<{ pages
 // proceedings, a scanned book) buffers entirely in memory here and, with pdf.js
 // structures on top, can OOM the offscreen renderer. Cap it: skip oversize PDFs
 // (the run continues with its other sources) rather than risk the whole process.
-const MAX_PDF_URL_MB = 30;
-
 async function parsePdfUrl(url: string, silent?: boolean): Promise<{ pages: string[]; imagePages: { index: number; dataUrl: string }[]; images: EmbeddedImage[]; bytes: number }> {
   let sizeMb = 0;
   try {
@@ -322,13 +302,10 @@ async function parsePdfUrl(url: string, silent?: boolean): Promise<{ pages: stri
   const timeoutMs = Math.min(300000, 30000 + Math.ceil(sizeMb) * 3000);
   const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error(`PDF fetch failed: HTTP ${res.status}`);
-  const buf = await res.arrayBuffer();
-  // HEAD may lie / be absent — enforce the cap on the real byte length too.
-  if (buf.byteLength > MAX_PDF_URL_MB * 1024 * 1024) {
-    throw new Error(`PDF too large to parse safely (${Math.round(buf.byteLength / 1024 / 1024)} MB)`);
-  }
-  const parsed = await parsePdfData(new Uint8Array(buf), silent);
-  return { ...parsed, bytes: buf.byteLength };
+  // HEAD may lie / be absent — enforce the cap while streaming the GET body.
+  const bytes = await readResponseBytesWithLimit(res, MAX_PDF_URL_BYTES);
+  const parsed = await parsePdfData(bytes, silent);
+  return { ...parsed, bytes: bytes.byteLength };
 }
 
 const MAX_PDF_PAGES = 800;
@@ -397,8 +374,34 @@ setInterval(() => {
   }
 }, 30_000);
 
+const OFFSCREEN_WORK_ACTIONS = new Set([
+  'OFFSCREEN_PARSE_PDF',
+  'OFFSCREEN_PARSE_PDF_URL',
+  'OFFSCREEN_PARSE_PDF_OPFS',
+  'OFFSCREEN_PARSE_HTML',
+  'OFFSCREEN_GET_EMBEDDINGS',
+  'OFFSCREEN_RERANK',
+  'OFFSCREEN_NLI',
+  'SET_INFERENCE_DEVICE',
+  'OFFSCREEN_RECYCLE_WORKER',
+]);
+
 chrome.runtime.onMessage.addListener((request, sender, rawSendResponse) => {
   if (!isExtensionOriginSender(sender, chrome.runtime?.id || '')) {
+    return false;
+  }
+  const action = typeof request?.action === 'string' ? request.action : '';
+  // Health/heap probes must NOT reset lastActivity, otherwise periodic pings
+  // defeat the 60s idle-close watchdog.
+  if (action === 'OFFSCREEN_HEALTH_CHECK') {
+    rawSendResponse({ ok: true, status: 'healthy' });
+    return true;
+  }
+  if (action === 'OFFSCREEN_GET_HEAP') {
+    rawSendResponse({ ok: true, heapMB: heapMB() });
+    return true;
+  }
+  if (!OFFSCREEN_WORK_ACTIONS.has(action)) {
     return false;
   }
   lastActivity = Date.now();
@@ -474,18 +477,6 @@ chrome.runtime.onMessage.addListener((request, sender, rawSendResponse) => {
     classifyNli(request.pairs as { premise: string; claim: string }[])
       .then(results => sendResponse({ ok: true, results }))
       .catch(err => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-    return true;
-  }
-
-  if (request?.action === 'OFFSCREEN_HEALTH_CHECK') {
-    sendResponse({ ok: true, status: 'healthy' });
-    return true;
-  }
-
-  // Report the renderer main-thread heap so the SW can decide whether a stage
-  // boundary needs a hard reset (chrome.runtime.reload) vs a cheap recreate.
-  if (request?.action === 'OFFSCREEN_GET_HEAP') {
-    sendResponse({ ok: true, heapMB: heapMB() });
     return true;
   }
 

@@ -38,6 +38,28 @@ describe('isFigureFragment', () => {
     expect(isFigureFragment('| col | col2 |')).toBe(false);
     expect(isFigureFragment('The results are shown in Sec. 4.')).toBe(false); // sentence-final ref
   });
+
+  it('does not treat common word prefixes (Security, Equilibrium, Table, Figure, Equation, Second) as Sec./Fig. debris', () => {
+    // Short unpunctuated headings/lines (<= 7 tokens)
+    expect(isFigureFragment('Security and Privacy Analysis')).toBe(false);
+    expect(isFigureFragment('Equilibrium Results')).toBe(false);
+    expect(isFigureFragment('Table of Contents')).toBe(false);
+    expect(isFigureFragment('Second Order Effects')).toBe(false);
+    expect(isFigureFragment('Figure Caption Overview')).toBe(false);
+    expect(isFigureFragment('Equation Derivation')).toBe(false);
+    expect(isFigureFragment('Section Summary')).toBe(false);
+    expect(isFigureFragment('Kuvaus menetelmästä')).toBe(false);
+
+    // 8-11 token prose paragraphs containing prefix-colliding words
+    expect(isFigureFragment('Security implications of this model remain largely unexplored in current research.')).toBe(false);
+    expect(isFigureFragment('Equilibrium states in this system converge rapidly toward the global optimum.')).toBe(false);
+    expect(isFigureFragment('Table layout and formatting remain consistent across all evaluated document formats.')).toBe(false);
+
+    // True abbreviation references without period (space + digits) are still caught as diagram callouts
+    expect(isFigureFragment('Model architecture Fig 2')).toBe(true);
+    expect(isFigureFragment('Kaavio Kuva 1')).toBe(true);
+    expect(isFigureFragment('図 1 概要')).toBe(true);
+  });
 });
 
 describe('cleanPdfPageMarkdown', () => {

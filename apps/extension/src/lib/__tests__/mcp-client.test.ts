@@ -123,4 +123,42 @@ data: {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"toolB"}]}}
     expect(topicArgFor({ name: 't2', inputSchema: { properties: { search: {} } } })).toEqual({ search: '' });
     expect(topicArgFor({ name: 't3', inputSchema: { properties: {} } })).toEqual({ query: '' });
   });
+
+  it('passes redirect: "error" on both rpc and notify fetch requests', async () => {
+    const jsonResponse = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } });
+    const mockFetch = createMockFetch(jsonResponse);
+    global.fetch = mockFetch;
+    const client = new McpConnection({ id: '8', name: 'Remote', url: 'https://mcp.example.com/mcp', enabled: true });
+    await client.listTools();
+
+    // initialize (rpc), notifications/initialized (notify), tools/list (rpc)
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    for (const [, init] of mockFetch.mock.calls) {
+      expect(init).toEqual(expect.objectContaining({ redirect: 'error' }));
+    }
+  });
+
+  it('rejects opaque redirect or disallowed redirected response URL in rpc', async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      type: 'basic',
+      url: 'http://169.254.169.254/mcp',
+      headers: { get: () => 'application/json' },
+      json: async () => ({ jsonrpc: '2.0', id: 1, result: {} }),
+    }) as any;
+    const client = new McpConnection({ id: '9', name: 'Redirected', url: 'https://mcp.example.com/mcp', enabled: true });
+    await expect(client.initialize()).rejects.toThrow(/redirect|blocked/i);
+
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 0,
+      type: 'opaqueredirect',
+      url: '',
+      headers: { get: () => null },
+      json: async () => ({}),
+    }) as any;
+    const client2 = new McpConnection({ id: '10', name: 'OpaqueRedirect', url: 'https://mcp.example.com/mcp', enabled: true });
+    await expect(client2.initialize()).rejects.toThrow(/redirect/i);
+  });
 });

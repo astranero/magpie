@@ -180,4 +180,27 @@ describe('chunkDocument — anchors and section structure', () => {
 
     chunks.forEach((c, i) => expect(c.chunkIndex).toBe(i));
   });
+
+  it('preserves trailing text lacking terminal punctuation and leading punctuation in oversized paragraphs', () => {
+    const body = 'This is a normal sentence with punctuation. '.repeat(45); // > 1610 chars
+    const tail = 'concluding clause with no terminal punctuation and URL https://example.com/docs/v2/guide';
+    const content = `# Long\n\n...Leading ellipsis intro. ${body}${tail}`;
+    const chunks = chunkDocument({ docShortId: 'dt', content });
+
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks[0].text.startsWith('...Leading ellipsis intro.')).toBe(true);
+    const lastChunk = chunks[chunks.length - 1];
+    expect(lastChunk.text).toContain(tail);
+  });
+
+  it('preserves closing quotes and parentheses after final sentence punctuation in oversized paragraphs', () => {
+    const body = 'Repeated sentence for splitting threshold. '.repeat(45);
+    const ending = 'He concluded with "exact final words." (see appendix)';
+    const content = `# Quotes\n\n${body}${ending}`;
+    const chunks = chunkDocument({ docShortId: 'dq', content });
+
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks[chunks.length - 1].text).toContain('(see appendix)');
+    expect(chunks[chunks.length - 1].text).toContain('"exact final words."');
+  });
 });
