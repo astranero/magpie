@@ -36,20 +36,61 @@ reranking, and the whole library run locally.
 
 ## Contents
 
-[Features](#features) · [Quick start](#quick-start) · [Commands](#commands) ·
-[Architecture](#architecture) · [Documentation](#documentation) ·
-[Contributing](#contributing) · [License](#license)
+[Interface](#interface) · [Features](#features) · [Quick start](#quick-start) ·
+[Commands](#commands) · [Architecture](#architecture) ·
+[Documentation](#documentation) · [Contributing](#contributing) · [License](#license)
+
+## Interface
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/chat-citations.png" alt="Grounded Chat with Markdown tables, KaTeX math, and inline citation chips" width="260" /><br />
+      <strong>Grounded Chat &amp; Citations</strong><br />
+      <sub>Tables, KaTeX math, follow-ups, and clickable <code>[1]</code> <code>[2]</code> source chips</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/document-reader.png" alt="Document Reader showing highlighted CITED source passage" width="260" /><br />
+      <strong>Source Traceability</strong><br />
+      <sub>Click any citation chip to jump directly to the <code>[CITED]</code> passage</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/research-plan.png" alt="In-chat Academic Research Plan card with Start and Cancel controls" width="260" /><br />
+      <strong>In-Chat Research Plans</strong><br />
+      <sub>Refine <code>/research</code>, <code>/deepresearch</code>, and <code>/academic</code> plans before running</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/lore-library.png" alt="Lore Research Library showing Workspace and Global Lore tabs, search, and import tools" width="260" /><br />
+      <strong>Research Library (Lore)</strong><br />
+      <sub>Workspace &amp; Global Lore, full-text search, and <code>.md</code> / Folder / PDF import</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/theme-ghibli.png" alt="Studio Ghibli illustrated theme on Magpie starter chat view" width="260" /><br />
+      <strong>Illustrated Scenes (Ghibli)</strong><br />
+      <sub>Light, Dark, Village, and Ghibli palettes with instant switching</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/settings-dark.png" alt="Settings view in Dark theme showing Appearance palettes and Language switcher" width="260" /><br />
+      <strong>Settings &amp; Ink Dark Mode</strong><br />
+      <sub>BYOK, GitHub Copilot SSO, Local CLI companion, themes, and EN / FI UI</sub>
+    </td>
+  </tr>
+</table>
 
 ## Features
 
 | | |
 | :-- | :-- |
-| **Collect** | Web pages, PDFs and YouTube transcripts into one library |
-| **Find** | Hybrid search — semantic meaning *and* exact keywords |
-| **Ask** | Answers grounded in what you actually saved |
-| **Research** | Multi-stage agents: web, academic and news, cross-checked |
-| **Trace** | Every citation is a link back to the source paragraph |
+| **Collect** | Web pages, PDFs, Markdown folders, and YouTube transcripts into one local library |
+| **Find** | Hybrid search — local ONNX semantic embeddings *and* exact Orama BM25 keywords |
+| **Ask** | Answers grounded in what you actually saved, with Auto / Sources / Web / General routing |
+| **Research** | Multi-stage agents: web, academic (arXiv, Semantic Scholar, OpenAlex, PubMed, CrossRef, HuggingFace), and news, cross-checked |
+| **Trace** | Every citation chip jumps straight back to the highlighted `[CITED]` source paragraph |
+| **Providers** | Any OpenAI-compatible endpoint (OpenRouter, Ollama, OpenAI), GitHub Copilot SSO, or local CLIs (`claude`, `agy`, `copilot`, `gh`) via the loopback companion (`companion-mcp.js` v1.4) |
 | **Sync** | Optional two-way Google Drive sync — one subfolder per workspace, restores everything back after a reinstall |
+| **Themes & i18n** | 4 palettes (`Light`, `Dark`, `Village`, `Ghibli`) + English and Finnish (`Suomi`) interface |
 
 ## Quick start
 
