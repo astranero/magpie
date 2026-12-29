@@ -2,13 +2,13 @@
 
 ## Theme
 
-**Magpie plumage, theme-aware.** The extension renders inside a browser side panel — a narrow instrument, not a canvas. Three palettes ship: the default **plumage light** (`:root`), **plumage dark** (`.dark`, "the plumage at night"), and **village** (`.village`) — a warm storybook light theme of sun-warmed plaster, moss-green `primary`, geranium `rule` and terracotta `highlight`, with a rounder `--radius`, warmer shadows and a system-serif display voice. The class is toggled on `<html>` by a small script in `main.tsx`, following the OS colour scheme unless overridden in Settings → Appearance. Village is a LIGHT theme, not a light/dark axis: `.dark` and `.village` are mutually exclusive (both are single-class selectors over the same tokens, so if both landed the winner would be CSS source order, not the user's choice — `lib/theme.ts` owns that rule and is unit-tested). The palette is a cool feather-white / blue-black-ink ground with an iridescent teal-blue `primary` (wing sheen), a violet `rule` accent, and an amber `highlight` marker — not monochrome. Corners are soft (`--radius: 0.375rem`), borders are thin (1px), and shadows are a subtle blurred `.shadow-card`, not hard offsets. A gradient hairline (teal into violet, `.card-rule`) runs under the app header — its own code comment calls it "used once" as the brand signature; a separate functional fade-to-transparent gradient is also used to cue an expandable/collapsed long chat message. Warmth is still carried by semantic state (green/emerald = success or live, red = destructive / error, amber = pending), but typography is sentence-case sans-serif for UI chrome; monospace is demoted to data (model names, URLs, timestamps, code).
+**Magpie plumage, theme-aware.** The extension renders inside a browser side panel — a narrow instrument, not a canvas. Four palettes ship: the default **plumage light** (`:root`), **plumage dark** (`.dark`, "the plumage at night"), **village** (`.village`), and **ghibli** (`.ghibli`). **Village** is a warm storybook light theme of sun-warmed plaster, moss-green `primary`, geranium `rule`, and terracotta `highlight`, with a rounder `--radius` (`0.625rem`), warmer shadows, and a bundled `Lora Variable` serif voice. **Ghibli** is a cool exterior sky-and-meadow light theme of washed sky, storm-blue ink, sky-blue `primary`, torii-red `rule`, and sunflower `highlight`, with the softest `--radius` (`0.75rem`), subtle fixed sky/cloud/hill radial gradients on `body`, and bundled `Caveat` + `Klee One` fonts. The class is toggled on `<html>` by a small script in `main.tsx`, following the OS colour scheme unless overridden in Settings → Appearance. Village and Ghibli are both light scene themes, not points on a light/dark axis: `.dark`, `.village`, and `.ghibli` are mutually exclusive (all three are single-class selectors over the same tokens, so if two landed together the winner would be CSS source order rather than the user's choice — `lib/theme.ts` owns that rule via `resolveTheme` and is unit-tested). The default plumage palette is a cool feather-white / blue-black-ink ground with an iridescent teal-blue `primary` (wing sheen), a violet `rule` accent, and an amber `highlight` marker — not monochrome. Corners are soft (`--radius: 0.375rem` in plumage light/dark), borders are thin (1px), and shadows are a subtle blurred `.shadow-card`, not hard offsets. A gradient hairline (teal into violet, `.card-rule`) runs under the app header — its own code comment calls it "used once" as the brand signature; a separate functional fade-to-transparent gradient is also used to cue an expandable/collapsed long chat message. Warmth is still carried by semantic state (green/emerald = success or live, red = destructive / error, amber = pending), UI chrome stays sentence-case, and monospace is demoted to data (model names, URLs, timestamps, code).
 
 ---
 
 ## Color
 
-All tokens use HSL via CSS custom properties consumed by Tailwind (`hsl(var(--token))`), defined in `src/sidepanel/index.css`. **Plumage light is the default theme** — the `:root` block below is what ships unless `.dark` or `.village` is toggled on `<html>` (OS preference, or the Settings → Appearance override). Both override blocks redefine the same token names, so nothing downstream needs to know which palette is live. `.village` is declared AFTER `.dark` on purpose — equal specificity means source order settles a tie.
+All tokens use HSL via CSS custom properties consumed by Tailwind (`hsl(var(--token))`), defined in `src/sidepanel/index.css`. **Plumage light is the default theme** — the `:root` block below is what ships unless `.dark`, `.village`, or `.ghibli` is toggled on `<html>` (OS preference, or the Settings → Appearance override). All three override blocks redefine the same token names, so nothing downstream needs to know which palette is live. `.village` is declared after `.dark` and `.ghibli` after `.village` on purpose — equal specificity means source order settles a tie.
 
 ### Active tokens (light theme — default)
 
@@ -28,18 +28,18 @@ All tokens use HSL via CSS custom properties consumed by Tailwind (`hsl(var(--to
 | Rule (signature accent) | `--rule` | `hsl(262 65% 56%)` — violet sheen | `#7B46D8` |
 | Highlight (active/pending marker) | `--highlight` | `hsl(41 96% 50%)` — amber | `#FAAC05` |
 
-The `.dark` class (applied on `<html>`) overrides every token above with a "plumage at night" set — e.g. `--background: hsl(228 24% 8%)` (`#101119`, deep blue-black, never pure black) and `--primary: hsl(197 75% 58%)` (`#44B7E4`) — see `index.css` for the full dark block.
+The `.dark` class (applied on `<html>`) overrides every token above with a "plumage at night" set — e.g. `--background: hsl(228 24% 8%)` (`#101119`, deep blue-black, never pure black) and `--primary: hsl(197 75% 58%)` (`#44B7E4`). `.village` overrides them with warm sun-warmed plaster (`hsl(38 42% 95%)`), soft ink-brown, moss-green `primary`, geranium `rule`, and terracotta `highlight`, while `.ghibli` overrides them with washed sky (`hsl(196 52% 95%)`), storm-blue ink, sky-blue `primary`, torii-red `rule`, and sunflower `highlight` — see `index.css` for the full override blocks.
 
 ### Semantic state colours (direct Tailwind / inline)
 
 | State | Class / value | Notes |
 |---|---|---|
 | Success / connected / copied | `text-emerald-500` / `bg-emerald-500` / `text-green-*` | Toasts, connection status dots, "Copied" confirmation |
-| Pending / warming up | `bg-amber-500` (dot), `text-highlight` (amber token) | Auth-poll status dot; the field log's latest line |
+| Pending / warming up | `bg-amber-500` (dot), `text-highlight` / `bg-highlight` (amber token) | Auth-poll status dot; active field-log phase badge, reading progress bar, and status icon |
 | Error / failed | `text-red-500` / `text-red-600 dark:text-red-400` | Failed plan card, error toasts, error icon chip |
 | Destructive action | `text-destructive` `border-destructive/40` `hover:bg-destructive/20` | Delete / unlink buttons (shadcn `Button` `destructive` variant) |
 
-The research log no longer colour-codes individual lines by an `[ERROR]`/`[WARNING]`/`[SUCCESS]` tag prefix (see "Field log" under Components) — only the most recent line is tinted, with the `--highlight` amber token.
+The research field log does not colour-code individual raw log lines by `[ERROR]`/`[WARNING]`/`[SUCCESS]` prefixes (see "Field log" under Components) — instead it structures progress with a phase rail, source tally, reading progress bar, a single latest-status line, and a collapsible raw log drawer.
 
 ### Color strategy: Restrained, not monochrome
 
@@ -49,13 +49,18 @@ A cool, mostly-neutral surface (feather-white / blue-black ink) carries the pane
 
 ## Typography
 
-Single family throughout. No pairing.
+Five bundled webfonts ship (imported at the top of `src/sidepanel/index.css`) so each of the four themes renders with its own consistent typographic identity across platforms without falling back to platform-specific system fonts.
+
+| Palette | Bundled font(s) | Usage |
+|---|---|---|
+| Plumage light (`:root`) | `Geist Variable` (`@fontsource-variable/geist`) | Base `--font-sans` (`'Geist Variable', sans-serif`), `.font-display`, and `.prose-headings-display` |
+| Plumage dark (`.dark`) | `Space Grotesk Variable` (`@fontsource-variable/space-grotesk`) | `body`, `.prose`, `.font-display`, and `.prose-headings-display` (falls back to `Geist Variable`) |
+| Village (`.village`) | `Lora Variable` (`@fontsource-variable/lora`) | Book serif for `.font-display`, `.prose-headings-display`, `body`, and `.prose` |
+| Ghibli (`.ghibli`) | `Caveat` (`@fontsource/caveat`, 600/700) + `Klee One` (`@fontsource/klee-one`, 400/600) | Hand-lettered `Caveat` for `.font-display` titles; warm storybook serif `Klee One` for `.prose-headings-display`, `body`, and `.prose` |
 
 | Role | Spec |
 |---|---|
-| Font family | `Geist Variable` (variable font, imported via `@fontsource-variable/geist`) |
-| Font stack | `'Geist Variable', sans-serif` (base `--font-sans`); `.font-display` extends it with `-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif` for report/empty-state headings |
-| UI chrome labels | Sentence case, `font-medium` / `font-semibold` sans — mono is demoted to data, not used for general chrome |
+| UI chrome labels | Sentence case, `font-medium` / `font-semibold` — mono is demoted to data, not used for general chrome |
 | Section titles | `font-semibold text-sm` (see `Section.tsx`) |
 | Button text | `text-sm font-medium` (shadcn `Button`, sentence case, no forced uppercase) |
 | Body / chat prose | `text-sm`, `prose prose-sm dark:prose-invert` via `@tailwindcss/typography` |
@@ -68,9 +73,9 @@ Single family throughout. No pairing.
 
 ## Shape & Border
 
-- `--radius: 0.375rem` (6px) — soft corners are the intended default; most components round explicitly with `rounded-lg` / `rounded-md` / `rounded-xl` / `rounded-full` in their own className. The base shadcn/Base-UI primitives (`Button`, `Input`, `Select`) still carry a legacy `rounded-none border-2` default in their own source (commented "Tailwind v3-compatible, AGENT_WORKSPACE design language") — most call sites override it via `className` (Tailwind-merge wins), but not all: a handful of `<Button>` usages (e.g. `DocumentView`'s plain "Back" button, `LoreView`'s Lore/Workspace tab toggle and its Drive sync/import buttons) pass no `rounded-*` override and still render sharp-cornered with a visible 2px border — a live inconsistency in the current UI, not a deliberate design choice.
-- `border` (1px) is the standard border weight everywhere else in the actual UI (cards, sections, inputs, popovers); `border-2` survives only on the base-primitive default described above and on the small set of un-overridden buttons.
-- `border-border` default; `border-primary` / `border-primary/50` on focus / active / citation-highlight states; `border-destructive/40` on the destructive button variant.
+- `--radius` sets the soft corner default (`0.375rem` / 6px in plumage light & dark, `0.625rem` in `.village`, `0.75rem` in `.ghibli`). The base UI primitives (`Button`, `Input`, `SelectTrigger`, `SelectContent`) all default to `rounded-lg border` (1px border, Magpie plumage design language), matching cards, sections, and popovers; `SelectContent` defaults to `rounded-lg border border-border bg-popover text-popover-foreground shadow-card`.
+- `border` (1px) is the standard border weight across the UI (cards, sections, buttons, inputs, popovers).
+- `border-border` / `border-input` default; `border-primary` / `border-primary/50` on focus / active / citation-highlight states; `border-destructive/40` on the destructive button variant.
 
 ---
 
@@ -114,7 +119,7 @@ The code comment above it in `index.css` is explicit: *"Soft feather shadow — 
 </div>
 ```
 
-`.dark` / `.village` are not hardcoded here — they're toggled on `<html>` by `main.tsx` based on OS preference / the Theme setting (see Theme, above).
+`.dark` / `.village` / `.ghibli` are not hardcoded here — they're toggled on `<html>` by `main.tsx` based on OS preference / the Theme setting (see Theme, above).
 
 The view container carries **no gutter**. A side panel is a wall of the browser, not a card floating inside one, so content runs to the panel edge and each view owns its own padding. `<main>` also carries no bottom border — the navbar's `border-t` already draws that line.
 
@@ -144,7 +149,7 @@ The view container carries **no gutter**. A side panel is a wall of the browser,
 | destructive | `bg-destructive/10 text-destructive border-destructive/40 hover:bg-destructive/20` |
 | link | `text-primary underline-offset-4 hover:underline` |
 
-The base component still defaults to `rounded-none border-2 border-transparent` (see Shape & Border), and most call sites override the radius via `className` (`rounded-lg` etc.) so buttons read as soft-cornered — but a few don't override it and still render sharp-cornered, so this isn't fully consistent yet. All buttons: `transition-colors`, `focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1`.
+The base `Button` primitive defaults to `rounded-lg border border-transparent` (soft corners and 1px border, matching the Magpie plumage design language). All buttons include `transition-colors` and `focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1`.
 
 ### Cards / document rows
 
@@ -168,8 +173,11 @@ Assistant rows carry Copy + **Regenerate**; user rows carry **Edit**, which swap
 the bubble for a textarea. Both appear on hover/focus-within and are disabled
 while a turn streams. Edit confirms in two steps naming the count
 ("Discard 3 and re-run?") — the same inline pattern as the workspace delete,
-because discarding is permanent and chat history syncs to Drive. Regenerate drops
-only the answer it replaces, so it needs no confirm.
+because discarding is permanent and chat history syncs to Drive. **Regenerate**
+(`RegenerateButton`) also uses a two-step inline confirmation: the first click
+arms the button with an amber highlight and changes its label to
+`"Replace answer?"` for 3.5 s (resetting on timeout or blur), and the second
+click replaces the answer.
 
 ### Section / collapsible
 
@@ -188,14 +196,19 @@ only the answer it replaces, so it needs no confirm.
 
 ### Field log (deep-research progress)
 
-Renamed conceptually from "research agent log panel"; renders only while a deep-research run is active for the workspace.
+Renamed conceptually from "research agent log panel" (`FieldLog.tsx`); renders only while a deep-research run is active for the workspace.
 
 ```
-rounded-xl ink-panel shadow-card overflow-hidden animate-in fade-in motion-reduce:animate-none
+w-full max-w-[95%] rounded-xl ink-panel shadow-card overflow-hidden animate-in fade-in motion-reduce:animate-none
 ```
 - `ink-panel` is the one dark surface reserved for this panel (`--ink-panel`: deep blue-black, not pure black — even when the app theme is light)
-- Header: `border-b border-white/10`, spinning `<Loader2 size={12} className="text-highlight" />`, step count, and a `Stop` button
-- Log lines are no longer colour-coded by an `[ERROR]`/`[WARNING]`/`[SUCCESS]` tag: only the most recent of the last 3 lines is tinted (`text-highlight`, the amber token); older lines are `opacity-45`
+- Header (`border-b border-white/10`): `<FlyingMagpie size={20} />`, `"Field log — chat stays open"` label, and a `Stop` button
+- Body (`px-3.5 py-3 space-y-3`) renders five structured sections:
+  - `PhaseRail`: horizontal step rail (`PHASE_ORDER`) with the active step pill in `bg-highlight/20 text-highlight`, completed steps in `text-white/70` linked by `bg-highlight/60` hairlines, and upcoming steps in `text-white/35`
+  - `SourceTally`: mono counts when non-zero (`CheckCircle2` in `text-emerald-300` for captured, `XCircle` at `opacity-45` for skipped)
+  - `ReadingProgress`: `Reading sources` + `done/total` counter and an `h-1` `bg-highlight` progress bar while reading sources
+  - Latest status line (`aria-live="polite"`): phase-specific icon (`Globe`, `BookOpen`, `Newspaper`, `Plug`, `PenLine`, `ShieldCheck`, `Sparkles`, or spinning `Loader2` fallback) in `text-highlight/80` beside a single `text-[11px] text-white/80` status message (`act.latest || 'Warming up…'`)
+  - Collapsible `RawLogDrawer` (`border-t border-white/10`): `{log.length} steps` toggle (`ChevronDown`/`ChevronUp`) revealing a scrollable (`max-h-40 overflow-y-auto no-scrollbar`) raw log where all lines render in `text-[10px] font-mono opacity-45`
 
 ### Citation chips
 
@@ -220,9 +233,9 @@ rounded-xl ink-panel shadow-card overflow-hidden animate-in fade-in motion-reduc
 
 ### Input / Select
 
-- The base `Input`/`Select` primitives still default to `border-2 rounded-none` in their own source (same legacy "AGENT_WORKSPACE" comment as `Button`), but every actual usage overrides that via `className` — rendered inputs/selects are `rounded-lg` (or `rounded-md`) with a single-px border, `font-mono` reserved for value-is-data fields (URLs, model ids) rather than every input.
-- Focus: `border-primary focus-visible:ring-2 focus-visible:ring-ring`
-- Select content (as actually rendered, every call site): `border border-border rounded-lg shadow-card` — the base primitive's own default (`border-2 border-border rounded-none bg-popover shadow-md`) is never left un-overridden.
+- The base `Input` and `SelectTrigger` primitives default to `rounded-lg border border-input` (soft corners and a 1px border, matching the Magpie plumage design language), with `font-mono` reserved for value-is-data fields (URLs, model ids) rather than every input.
+- Focus: `focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-ring`
+- `SelectContent` defaults to `rounded-lg border border-border bg-popover text-popover-foreground shadow-card`.
 
 ---
 
@@ -230,7 +243,7 @@ rounded-xl ink-panel shadow-card overflow-hidden animate-in fade-in motion-reduc
 
 All from `lucide-react`. Sizes: `size={12}` (micro), `size={14}` (default, e.g. `Send`), `size={16}` (section headers), `size={18}` (`StopCircle`).
 
-Common icons in current use: `Edit2`, `Trash2`, `Sparkles`, `Send`, `StopCircle`, `ChevronDown`, `ChevronUp`, `ArrowLeft`, `ExternalLink`, `Download`, `Cloud`, `CloudDownload`, `Plus`, `Minus`, `Library`, `BookOpen`, `FileUp`, `FolderUp`, `FileText`, `Loader2`, `MessageSquare`, `Microscope`, `PanelRightClose`, `Paperclip`, `Search`, `SlidersHorizontal`, `Tag`, `User`, `Check`, `Copy`, `X`, `BookmarkPlus`. (`Image` was removed along with the image-import feature it belonged to.)
+Common icons in current use: `Edit2`, `Trash2`, `Sparkles`, `Send`, `StopCircle`, `ChevronDown`, `ChevronUp`, `ArrowLeft`, `ExternalLink`, `Download`, `Cloud`, `CloudDownload`, `Plus`, `Minus`, `Library`, `BookOpen`, `FileUp`, `FolderUp`, `FileText`, `Image` (used in `ChatComposer` for `Image reply` and `AddContextButton` for `Attach image`), `Loader2`, `MessageSquare`, `Microscope`, `PanelRightClose`, `Paperclip`, `Search`, `SlidersHorizontal`, `Tag`, `User`, `Check`, `Copy`, `X`, `BookmarkPlus`.
 
 Empty-state emphasis now uses text/heading treatment (`.font-display text-lg`) rather than emoji glyphs; the earlier `📚` empty-source-list fallback is gone, and the no-favicon fallback renders a `<FileText>` icon chip, not a `📄` emoji.
 
@@ -239,8 +252,8 @@ Empty-state emphasis now uses text/heading treatment (`.font-display text-lg`) r
 ## Motion
 
 - All transitions: `transition-colors` (150ms, no easing override — Tailwind default ease-in-out)
-- Field log: `animate-spin` on the `Loader2` icon
-- Toast entry: `animate-in slide-in-from-top-2` (tw-animate-css)
+- Field log: `<FlyingMagpie>` wing-flap/bob keyframes (paused under `prefers-reduced-motion`) and `animate-spin motion-reduce:animate-none` on the fallback `Loader2` status icon
+- Toast entry: `animate-in slide-in-from-top-2` (`tailwindcss-animate`)
 - Slash-command / model-picker popovers: `animate-in fade-in slide-in-from-bottom-2`
 - `@media (prefers-reduced-motion: reduce)`: now respected via Tailwind's `motion-reduce:animate-none` variant, applied alongside every `animate-pulse` / `animate-spin` / `animate-in` usage (field log, streaming caret, thinking indicator, popovers) — the earlier gap is closed.
 

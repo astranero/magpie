@@ -56,6 +56,7 @@ jobs:
 
       - name: Install Playwright Browsers
         run: npx playwright install chromium --with-deps
+        working-directory: apps/extension
 
       - name: Run E2E Tests
         run: npx playwright test --config=playwright.config.ts

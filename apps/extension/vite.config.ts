@@ -1,12 +1,41 @@
-import { defineConfig, type Plugin } from 'vite';
+import { createRequire } from 'node:module';
+import { dirname, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineConfig, normalizePath, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
-import { resolve } from 'path';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
 
 // Main build: HTML entries (sidepanel, offscreen) + module service worker.
 // Content scripts (content.js, inject.js, net-observer.js) are built by
 // vite.content.config.ts as self-contained bundles.
 const BUILD_STAMP = new Date().toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+const CONFIG_DIR = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Dynamically resolve the ONNX WASM asyncify runtime files via
+ * `@huggingface/transformers` -> `onnxruntime-web` so builds work regardless
+ * of whether dependencies are hoisted at the monorepo root or nested locally.
+ *
+ * Only the asyncify variant (`ort-wasm-simd-threaded.asyncify.{mjs,wasm}`) is
+ * copied: `onnxruntime-web/webgpu` only loads the asyncify build when
+ * `wasmPaths` is configured (as in `inference.worker.ts`), avoiding packaging
+ * the unused ~12 MB non-asyncify WASM binary.
+ */
+export function resolveOnnxAsyncifyTargets(
+  rootDir: string = CONFIG_DIR
+): Array<{ src: string; dest: string }> {
+  const localRequire = createRequire(import.meta.url);
+  const transformersEntry = localRequire.resolve('@huggingface/transformers');
+  const ortRequire = createRequire(transformersEntry);
+  const runtimeFiles = [
+    ortRequire.resolve('onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs'),
+    ortRequire.resolve('onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm'),
+  ];
+  return runtimeFiles.map((filePath) => ({
+    src: normalizePath(relative(rootDir, filePath)),
+    dest: 'transformers',
+  }));
+}
 
 // inference.worker.ts explicitly sets `env.backends.onnx.wasm.wasmPaths` to
 // `chrome.runtime.getURL('transformers/')`, where viteStaticCopy places the
@@ -43,31 +72,22 @@ export default defineConfig({
           src: 'src/icons/**/*',
           dest: 'icons',
         },
-        // Copy only the WASM/MJS runtime variants actually used by WASM inference
-        // (excludes unused ~39 MB .jsep WebGPU and .jspi experimental builds).
-        {
-          src: '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.{mjs,wasm}',
-          dest: 'transformers',
-        },
-        {
-          src: '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.asyncify.{mjs,wasm}',
-          dest: 'transformers',
-        },
+        ...resolveOnnxAsyncifyTargets(),
       ],
     }),
   ],
   resolve: {
     alias: {
-      '@': resolve(__dirname, './src'),
+      '@': resolve(CONFIG_DIR, './src'),
     },
   },
   build: {
     modulePreload: { polyfill: false },
     rollupOptions: {
       input: {
-        sidepanel: resolve(__dirname, 'sidepanel.html'),
-        offscreen: resolve(__dirname, 'offscreen.html'),
-        background: resolve(__dirname, 'src/background/service-worker.ts'),
+        sidepanel: resolve(CONFIG_DIR, 'sidepanel.html'),
+        offscreen: resolve(CONFIG_DIR, 'offscreen.html'),
+        background: resolve(CONFIG_DIR, 'src/background/service-worker.ts'),
       },
       output: {
         entryFileNames: (chunkInfo) => {
@@ -95,6 +115,7 @@ export default defineConfig({
           if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) {
             return 'vendor-react';
           }
+          return undefined;
         },
       },
     },

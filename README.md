@@ -88,14 +88,24 @@ Then load it:
 | :--- | :--- |
 | `/research <topic>` | Web search + cited report in ~30s |
 | `/deepresearch <topic>` | Multi-stage: web + academic + news, cross-checked |
-| `/academic <topic>` | Papers only (Semantic Scholar, arXiv, CrossRef, HuggingFace) |
-| `/recall <topic>` | Search your captured library |
-| `/page <question>` | Ask about the current browser tab |
+| `/academic <topic>` | Papers only (Semantic Scholar, OpenAlex, PubMed, CrossRef, arXiv, HuggingFace) |
+| `/recall <topic>` | Search your captured library (pull relevant docs from Global Lore) |
+| `/page <question>` | Ask about the current browser tab (not saved) |
+| `/analyze [focus]` | Analyze all workspace sources |
+| `/follow <url>` | Preview a link inside the panel — capture it if it's a keeper |
+| `/data <question>` | Web-data agent: discover a site's APIs, fetch and analyze (opt-in; enable in Settings) |
+| `/compare <topic>` | Compare concepts from your sources |
+| `/timeline <topic>` | Chronological timeline from your sources |
+| `/challenge <topic>` | Devil's advocate analysis of assumptions and counterarguments |
+| `/connect <topic>` | Cross-domain patterns, parallels, and mental models |
+| `/extract <topic>` | Extract key insights, decisions, and action items from sources |
+| `/brief <topic>` | Concise executive briefing |
 | `/grill <topic>` | Stress-test a plan — one question at a time; closes with Decisions / Open gaps / Next steps |
 | `/teach [topic]` | Build a course from this workspace's research and step through numbered lessons, each with an interactive quiz; `/teach reset` rebuilds it |
 | `/flashcard [topic]` | Build a smart study deck from this workspace and play it in a full-panel card player |
-| `/create-skill <instruction>` | Turn findings into a reusable command |
+| `/create-skill [instruction]` | Distill workspace research into a reusable slash command |
 | `/clear` | Reset chat |
+| `/help` | List all available commands (including custom skills) |
 
 ## Architecture
 
