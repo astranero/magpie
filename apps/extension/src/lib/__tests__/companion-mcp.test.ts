@@ -154,4 +154,99 @@ describe('companion-mcp.js security hardening', () => {
     const open = mod.createCompanionServer({ allowUnauthenticated: true });
     expect(open.authToken).toBe('');
   });
+
+  it('lists execute_command & detect_clis, runs without shell, blocks operators/disallowed bins, and detects CLIs', async () => {
+    const mod = require(companionPath);
+    const built = mod.createCompanionServer({ authToken: 'tok-noshell-99' });
+    server = built.server;
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server!.address() as { port: number };
+    const headers = {
+      'Content-Type': 'application/json',
+      Host: `127.0.0.1:${port}`,
+      Authorization: 'Bearer tok-noshell-99',
+    };
+    const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+      requestRaw(port, 'POST', '/mcp', headers, JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+
+    // tools/list returns both execute_command and detect_clis
+    const listRes = await rpc(10, 'tools/list');
+    expect(listRes.status).toBe(200);
+    const toolNames = JSON.parse(listRes.body).result.tools.map((t: { name: string }) => t.name);
+    expect(toolNames).toContain('execute_command');
+    expect(toolNames).toContain('detect_clis');
+
+    // Quoted metacharacters pass through literally without shell interpretation
+    const literalRes = await rpc(11, 'tools/call', {
+      name: 'execute_command',
+      arguments: { command: `echo "a; b" '$(whoami)'` },
+    });
+    expect(literalRes.status).toBe(200);
+    const literalJson = JSON.parse(literalRes.body);
+    expect(literalJson.result.isError).toBe(false);
+    expect(literalJson.result.content[0].text).toBe('a; b $(whoami)');
+
+    // Unquoted shell operators return 400 with JSON-RPC -32602
+    for (const cmd of ['echo hi; echo pwned', 'echo hi | cat', 'echo $(id)', 'echo hi && echo x']) {
+      const bad = await rpc(12, 'tools/call', {
+        name: 'execute_command',
+        arguments: { command: cmd },
+      });
+      expect(bad.status).toBe(400);
+      const parsed = JSON.parse(bad.body);
+      expect(parsed.error.code).toBe(-32602);
+    }
+
+    // Disallowed executables return 400 with -32602 naming the allowlist
+    for (const cmd of ['node -e "1"', 'rm -rf /tmp/x', '/bin/sh -c "echo x"']) {
+      const denied = await rpc(13, 'tools/call', {
+        name: 'execute_command',
+        arguments: { command: cmd },
+      });
+      expect(denied.status).toBe(400);
+      const parsed = JSON.parse(denied.body);
+      expect(parsed.error.code).toBe(-32602);
+      expect(parsed.error.message).toMatch(/claude.*agy.*copilot.*gh.*echo/);
+    }
+
+    // detect_clis returns JSON with boolean keys claude, agy, copilot, gh
+    const detectRes = await rpc(14, 'tools/call', { name: 'detect_clis', arguments: {} });
+    expect(detectRes.status).toBe(200);
+    const detectPayload = JSON.parse(detectRes.body);
+    expect(detectPayload.result.isError).toBe(false);
+    const cliMap = JSON.parse(detectPayload.result.content[0].text);
+    for (const key of ['claude', 'agy', 'copilot', 'gh']) {
+      expect(typeof cliMap[key]).toBe('boolean');
+    }
+  });
+
+  it('parseCommandArgv handles quotes, escapes, empty strings, and rejects shell operators', () => {
+    const mod = require(companionPath);
+    expect(typeof mod.parseCommandArgv).toBe('function');
+
+    // Double quotes with \", \\, \`, \$ escapes (matches runCliChat escaping)
+    const dq = mod.parseCommandArgv('claude -p "say \\"hi\\" \\\\ \\`x\\` \\$HOME \\n"');
+    expect(dq.error).toBeUndefined();
+    expect(dq.argv).toEqual(['claude', '-p', 'say "hi" \\ `x` $HOME \\n']);
+
+    // Single quotes are fully literal
+    const sq = mod.parseCommandArgv(`echo 'a\\b "$HOME" ; | &'`);
+    expect(sq.error).toBeUndefined();
+    expect(sq.argv).toEqual(['echo', 'a\\b "$HOME" ; | &']);
+
+    // Unquoted backslash escape
+    const esc = mod.parseCommandArgv('echo hello\\ world');
+    expect(esc.error).toBeUndefined();
+    expect(esc.argv).toEqual(['echo', 'hello world']);
+
+    // Empty / whitespace-only command
+    expect(mod.parseCommandArgv('').error).toBeTruthy();
+    expect(mod.parseCommandArgv('   ').error).toBeTruthy();
+
+    // Unterminated quote
+    expect(mod.parseCommandArgv('echo "unterminated').error).toBeTruthy();
+
+    // Unquoted newline / operators
+    expect(mod.parseCommandArgv('echo a\necho b').error).toMatch(/shell operators/);
+  });
 });

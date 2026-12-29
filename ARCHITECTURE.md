@@ -16,7 +16,7 @@ lifetime and capability:
 | **Offscreen document** (`src/offscreen/`) | Unbounded (`DOM_PARSER` reason) | Heavy compute: pdf.js parsing, HTML→markdown (Readability), embedding + reranker models (transformers.js) |
 | **Content script** (`src/content/`) | Bound to tab | DOM scraping (Readability + Turndown), YouTube transcripts |
 | **Side panel** (`src/sidepanel/`) | While open | React UI: Lore / Chat / Config views |
-| **Companion server** (`companion-mcp.js`, *optional*) | User-run Node process | Local HTTP MCP bridge on `localhost:3920` that runs CLI LLMs / shell tools (`execute_command`) for the CLI provider route — only present if the user installs and registers it; gated by a shared `MAGPIE_COMPANION_TOKEN` |
+| **Companion server** (`companion-mcp.js`, *optional*) | User-run Node process | Local loopback HTTP MCP bridge (`127.0.0.1:3920`) that runs allowlisted CLI binaries (`claude`, `agy`, `copilot`, `gh`, `echo`) without a shell (`shell: false`) plus pure-Node `detect_clis` — gated by Bearer auth (`MAGPIE_COMPANION_TOKEN` or ephemeral token) |
 
 Communication: `chrome.runtime.sendMessage` for request/response,
 long-lived ports for chat streaming (`chat-stream`, also acts as SW

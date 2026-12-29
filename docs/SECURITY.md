@@ -149,16 +149,16 @@ contacts `openrouter.ai` with a key read from env or the gitignored
 5. **Imported files.** Local `.md`/PDF/images are parsed on-device
    (pdf.js with `isEvalSupported: false`; images inlined as data URLs).
 6. **Companion server (optional, `companion-mcp.js`).** If the user runs it,
-   it exposes an `execute_command` tool on `localhost:3920` that runs arbitrary
-   shell commands (the CLI-LLM route depends on this). It is gated by a shared
-   token (v1.2+): the extension generates one (Settings → AI Provider
-   Configuration → Companion token → *Generate + copy*) and sends it as
-   `Authorization: Bearer …`; the user starts the server with the same
-   `MAGPIE_COMPANION_TOKEN`, and mismatches get `401`. CORS is reflected
-   only for `chrome-extension://` origins, so a web
-   page can't read replies. **Running the companion without a token falls back
-   to the legacy open mode** (it prints a warning) — treat that as granting any
-   local caller shell access.
+   it binds strictly to `127.0.0.1:3920` and exposes `execute_command` and
+   `detect_clis`. Commands run **without a shell** (`shell: false`), unquoted
+   shell operators are rejected (`-32602`), and only the fixed allowlist of
+   executables (`claude`, `agy`, `copilot`, `gh`, `echo`) may run; `detect_clis`
+   scans `PATH` in pure Node without spawning a subprocess. Auth is required by
+   default (v1.3+): the server uses `MAGPIE_COMPANION_TOKEN` / `--token` or
+   auto-generates an ephemeral Bearer token on startup unless
+   `--allow-unauthenticated` is explicitly passed. `Host` headers are restricted
+   to loopback hosts, non-extension browser `Origin` headers are rejected with
+   `403`, and request bodies are capped at 2 MB (`413`).
 
 ## Permissions rationale
 

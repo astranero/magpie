@@ -3175,7 +3175,11 @@ Rules:
     .filter((line: string) => line.length > 3 && line.length < 100)
     .slice(0, 3);
 }
-async function callCompanion(companionUrl: string, args: Record<string, unknown>): Promise<any> {
+async function callCompanion(
+  companionUrl: string,
+  args: Record<string, unknown>,
+  toolName = 'execute_command',
+): Promise<any> {
   // Bounded: a hung companion (half-open socket, wedged CLI) used to stall the
   // chat turn until the browser's TCP timeout — minutes of apparent freeze.
   // Command execution passes its own timeoutMs; default 30s for health-ish calls.
@@ -3193,7 +3197,7 @@ async function callCompanion(companionUrl: string, args: Record<string, unknown>
       jsonrpc: '2.0',
       id: Date.now(),
       method: 'tools/call',
-      params: { name: 'execute_command', arguments: args }
+      params: { name: toolName, arguments: args }
     })
   });
   if (res.status === 401) throw new Error('Companion rejected the token (401) — check the companion token in Settings matches the one the server was started with.');
@@ -3220,16 +3224,26 @@ async function companionSupportsStdin(companionUrl: string): Promise<boolean> {
 
 async function resolveCliTemplate(cmdTemplate: string, companionUrl: string): Promise<string> {
   if (cmdTemplate !== 'auto') return cmdTemplate;
+  let data: any;
   try {
-    const data = await callCompanion(companionUrl, { command: 'which claude || which agy || which copilot || which gh' });
-    const path = data.result?.content?.[0]?.text || '';
-    if (path.includes('claude')) return 'claude "{prompt}"';
-    if (path.includes('agy')) return 'agy chat "{prompt}"';
-    if (path.includes('copilot') || path.includes('gh')) return 'copilot explain "{prompt}"';
-    throw new Error('No supported CLI found on PATH (claude, agy, copilot).');
+    data = await callCompanion(companionUrl, {}, 'detect_clis');
   } catch (e: any) {
-    throw new Error(`Auto CLI detection failed: ${e.message || String(e)}`);
+    const errMsg = String(e?.message || e || '');
+    if (/unknown tool|-32601|http error/i.test(errMsg)) {
+      throw new Error('Companion server is outdated — restart it (v1.4+) for CLI auto-detection.');
+    }
+    throw new Error(`Auto CLI detection failed: ${errMsg}`);
   }
+  let detected: Record<string, unknown> = {};
+  try {
+    detected = JSON.parse(data.result?.content?.[0]?.text || '{}');
+  } catch {
+    throw new Error('Companion server is outdated — restart it (v1.4+) for CLI auto-detection.');
+  }
+  if (detected.claude) return 'claude "{prompt}"';
+  if (detected.agy) return 'agy chat "{prompt}"';
+  if (detected.copilot || detected.gh) return 'copilot explain "{prompt}"';
+  throw new Error('No supported CLI found on PATH (claude, agy, copilot).');
 }
 
 /**

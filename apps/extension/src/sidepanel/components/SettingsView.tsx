@@ -474,19 +474,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             id: Date.now(),
             method: 'tools/call',
             params: {
-              name: 'execute_command',
-              arguments: { command: 'which claude; echo "---"; which agy; echo "---"; which copilot; echo "---"; which gh' }
+              name: 'detect_clis',
+              arguments: {}
             }
           })
         });
         if (res.ok) {
           const data = await res.json();
-          const text = data.result?.content?.[0]?.text || '';
-          const parts = text.split('---');
+          const detected = JSON.parse(data.result?.content?.[0]?.text || '{}') as Record<string, boolean>;
           const found: string[] = [];
-          if (parts[0] && !parts[0].includes('not found') && parts[0].trim()) found.push('claude');
-          if (parts[1] && !parts[1].includes('not found') && parts[1].trim()) found.push('agy');
-          if ((parts[2] && !parts[2].includes('not found') && parts[2].trim()) || (parts[3] && !parts[3].includes('not found') && parts[3].trim())) found.push('copilot');
+          if (detected.claude) found.push('claude');
+          if (detected.agy) found.push('agy');
+          if (detected.copilot || detected.gh) found.push('copilot');
           setAvailableClis(found);
         } else {
           setAvailableClis([]);
