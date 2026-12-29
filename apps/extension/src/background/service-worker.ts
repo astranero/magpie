@@ -41,6 +41,7 @@ import { handleSearchLibrary, handleRecallDocs } from './library-handlers';
 import { handleLinkDocument, handleUnlinkDocument, handleListDocuments, handleGetDocument, handleDeleteDocument, handleGetDocumentCount, handleUpdateDocumentSelection } from './document-handlers';
 import { handleCreateProject, handleListProjects, handleGetProject, handleUpdateProject, handleDeleteProject, handleCreateChat, handleListChats, handleDeleteChat, handleUpdateChat } from './project-handlers';
 import { isAllowedRuntimeMessage, isAllowedPortSender } from '../lib/sender-guard';
+import { CHAT_STREAM_PORT, RUNTIME_ACTION, type ChatStreamPortMessage } from '../lib/messages';
 import {
   startJob as startResearchJob, getJob as getResearchJob,
   clearJob as clearResearchJob, appendJobLog, incrementResumeAttempts,
@@ -3308,7 +3309,7 @@ async function handleChatRemoved(): Promise<Record<string, unknown>> {
 // ─────────────────────────────────────────────
 // The open port also keeps the MV3 service worker alive while tokens flow.
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== 'chat-stream') return;
+  if (port.name !== CHAT_STREAM_PORT) return;
   if (!isAllowedPortSender(port.sender, chrome.runtime.id)) {
     try { port.disconnect(); } catch { /* ignore */ }
     return;
@@ -3317,7 +3318,7 @@ chrome.runtime.onConnect.addListener((port) => {
   let controller: AbortController | null = null;
   let disconnected = false;
 
-  const safePost = (m: Record<string, unknown>) => {
+  const safePost = (m: ChatStreamPortMessage) => {
     if (disconnected) return;
     try { port.postMessage(m); } catch { disconnected = true; }
   };
@@ -3360,11 +3361,11 @@ chrome.runtime.onConnect.addListener((port) => {
     const display = (text: string) => {
       displayedAny = true;
       safePost({ type: 'DELTA', text });
-      chrome.runtime.sendMessage({ action: 'CHAT_DELTA', chatId, text }).catch(() => {});
+      chrome.runtime.sendMessage({ action: RUNTIME_ACTION.CHAT_DELTA, chatId, text }).catch(() => {});
     };
     const resetDisplay = () => {
       safePost({ type: 'RESET' });
-      chrome.runtime.sendMessage({ action: 'CHAT_RESET', chatId }).catch(() => {});
+      chrome.runtime.sendMessage({ action: RUNTIME_ACTION.CHAT_RESET, chatId }).catch(() => {});
     };
     // Atomically REPLACE the rendered answer text (no clear-then-refill flicker,
     // no "empty bubble stuck streaming"). Used for post-stream corrections
@@ -3373,7 +3374,7 @@ chrome.runtime.onConnect.addListener((port) => {
       displayedAny = true;
       liveChatStreams.set(chatId, text);
       safePost({ type: 'REPLACE', text });
-      chrome.runtime.sendMessage({ action: 'CHAT_REPLACE', chatId, text }).catch(() => {});
+      chrome.runtime.sendMessage({ action: RUNTIME_ACTION.CHAT_REPLACE, chatId, text }).catch(() => {});
     };
     // Accumulate into `full` AND display.
     const emitDelta = (text: string) => {
@@ -3389,7 +3390,7 @@ chrome.runtime.onConnect.addListener((port) => {
     // stopped thinking, which read as a hang.
     const emitReasoning = (text: string) => {
       safePost({ type: 'REASONING', text });
-      chrome.runtime.sendMessage({ action: 'CHAT_REASONING', chatId, text }).catch(() => {});
+      chrome.runtime.sendMessage({ action: RUNTIME_ACTION.CHAT_REASONING, chatId, text }).catch(() => {});
     };
 
     // Keep the MV3 worker alive for the whole turn. Context assembly (intent

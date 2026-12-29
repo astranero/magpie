@@ -22,7 +22,9 @@ const sanitizeSegment = (name: string): string =>
     .slice(0, 100);
 import { FileText } from 'lucide-react';
 import { LocalDocument, Project, Chat, ChatMessage, ResearchPlan, ResolvedCitation, TabInfo, View, Flashcard } from './types';
+import type { ChatViewProps } from './components/ChatView';
 import type { LinkPreviewState } from './components/LinkPreview';
+import { CHAT_STREAM_PORT, RUNTIME_ACTION, type ChatStreamPortMessage } from '../lib/messages';
 import { Header } from './components/layout/Header';
 import { Navbar } from './components/layout/Navbar';
 import { Button } from '@/components/ui/button';
@@ -426,7 +428,7 @@ loadChatHistory(activeChatId).then(() => {
   // reasoning: never saved, cleared when the next turn starts.
   const [followUps, setFollowUps] = useState<Record<string, string[]>>({});
   // Where answers may come from. 'auto' is the router deciding, as before.
-  const [sourceMode, setSourceMode] = useState<'auto' | 'sources' | 'web' | 'general'>('auto');
+  const [sourceMode, setSourceMode] = useState<NonNullable<ChatViewProps['sourceMode']>>('auto');
   // An image attached to the NEXT send (data URL, already downscaled), and
   // whether the user opted into image output. Read via refs in `send` for the
   // same stale-closure reason inputRef exists.
@@ -689,7 +691,7 @@ loadChatHistory(activeChatId).then(() => {
     trySilentAuth();
 
     const messageListener = (m: any) => {
-      if (m.action === 'CHAT_STATE') {
+      if (m.action === RUNTIME_ACTION.CHAT_STATE) {
         // Another instance is (or just finished) answering in this chat — mirror
         // it LIVE. Ignore our own stream (we render it via the port).
         if (streamingChatsRef.current.has(m.chatId)) return;
@@ -711,7 +713,7 @@ loadChatHistory(activeChatId).then(() => {
         }
         return;
       }
-      if (m.action === 'CHAT_DELTA') {
+      if (m.action === RUNTIME_ACTION.CHAT_DELTA) {
         if (streamingChatsRef.current.has(m.chatId)) return; // our own stream renders via the port
         // A delta can arrive before this panel processed CHAT_STATE:true (or it
         // mounted mid-stream) — open a mirror on the fly so nothing is dropped.
@@ -720,34 +722,34 @@ loadChatHistory(activeChatId).then(() => {
         appendMirrorDelta(m.chatId, aId, (m.text as string) || '');
         return;
       }
-      if (m.action === 'SYNC_PROGRESS') {
+      if (m.action === RUNTIME_ACTION.SYNC_PROGRESS) {
         setSyncStatus((m.text as string) || '');
         return;
       }
-      if (m.action === 'CHAT_FOLLOWUPS') {
+      if (m.action === RUNTIME_ACTION.CHAT_FOLLOWUPS) {
         if (streamingChatsRef.current.has(m.chatId)) return;
         setFollowUps(prev => ({ ...prev, [m.chatId]: (m.items as string[]) || [] }));
         return;
       }
-      if (m.action === 'CHAT_REASONING') {
+      if (m.action === RUNTIME_ACTION.CHAT_REASONING) {
         if (streamingChatsRef.current.has(m.chatId)) return; // our own port already delivered it
         setReasoning(prev => ({ ...prev, [m.chatId]: (prev[m.chatId] || '') + ((m.text as string) || '') }));
         return;
       }
-      if (m.action === 'CHAT_RESET') {
+      if (m.action === RUNTIME_ACTION.CHAT_RESET) {
         if (streamingChatsRef.current.has(m.chatId)) return;
         const aId = mirrorStreamRef.current[m.chatId];
         if (aId) resetStreamingMessage(m.chatId, aId);
         return;
       }
-      if (m.action === 'CHAT_REPLACE') {
+      if (m.action === RUNTIME_ACTION.CHAT_REPLACE) {
         if (streamingChatsRef.current.has(m.chatId)) return;
         let aId = mirrorStreamRef.current[m.chatId];
         if (!aId) { aId = uid(); mirrorStreamRef.current[m.chatId] = aId; }
         replaceStreamingMessage(m.chatId, aId, (m.text as string) || '');
         return;
       }
-      if (m.action === 'DEEP_RESEARCH_DELTA') {
+      if (m.action === RUNTIME_ACTION.DEEP_RESEARCH_DELTA) {
         // Report tokens are intentionally NOT rendered live. Re-parsing the
         // whole growing markdown report every flush saturated the main thread
         // (frozen caret / unresponsive panel, worst while a second session was
@@ -755,7 +757,7 @@ loadChatHistory(activeChatId).then(() => {
         // report lands via loadChatHistory on DONE. Deltas are dropped here.
         return;
       }
-      if (m.action === 'DEEP_RESEARCH_LOG') {
+      if (m.action === RUNTIME_ACTION.DEEP_RESEARCH_LOG) {
         // Batch log lines: buffer in a ref, flush every 300ms. A setState per
         // line re-rendered the entire panel for every scraped page.
         const buf = logBufferRef.current;
@@ -784,7 +786,7 @@ loadChatHistory(activeChatId).then(() => {
         }
       }
 
-      if (m.action === 'DEEP_RESEARCH_DONE') {
+      if (m.action === RUNTIME_ACTION.DEEP_RESEARCH_DONE) {
         // Clearing the flag is idempotent — always do it, even for a duplicate.
         setResearching(prev => ({ ...prev, [m.projectId]: false }));
         // But show the toast / log line only once per finish (Stop double-fires).
@@ -904,7 +906,6 @@ loadChatHistory(activeChatId).then(() => {
   };
 
   const exportWorkspaceToFolder = async () => {
-    // @ts-ignore — showDirectoryPicker isn't in older TS lib DOM defs
     if (typeof window.showDirectoryPicker !== 'function') {
       showToast('error', 'This browser can\'t open a folder picker — use a Chromium browser.');
       return;
@@ -917,7 +918,6 @@ loadChatHistory(activeChatId).then(() => {
     try {
       // requestPermission is implicit in showDirectoryPicker; keep it the FIRST
       // await so Chrome still sees the click's user activation.
-      // @ts-ignore
       const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
       const wsName = sanitizeSegment(project?.title || 'workspace');
       const wsDir = await dir.getDirectoryHandle(wsName, { create: true });
@@ -1405,8 +1405,11 @@ loadChatHistory(activeChatId).then(() => {
 
   /** Import individual .md files (no folder context — remote images still render). */
   const importMarkdownFiles = async () => {
+    if (typeof window.showOpenFilePicker !== 'function') {
+      showToast('error', 'This browser can\'t open a file picker — use a Chromium browser.');
+      return;
+    }
     try {
-      // @ts-ignore — File System Access API
       const handles = await window.showOpenFilePicker({
         multiple: true,
         types: [{ description: 'Markdown', accept: { 'text/markdown': ['.md', '.markdown'] } }]
@@ -1427,8 +1430,11 @@ loadChatHistory(activeChatId).then(() => {
 
   /** Import a folder: picks up all .md files and inlines their relative images. */
   const importMarkdownFolder = async () => {
+    if (typeof window.showDirectoryPicker !== 'function') {
+      showToast('error', 'This browser can\'t open a folder picker — use a Chromium browser.');
+      return;
+    }
     try {
-      // @ts-ignore — File System Access API
       const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
       setImporting(true);
       const filesByPath = await collectDirectoryFiles(dirHandle);
@@ -1471,8 +1477,11 @@ loadChatHistory(activeChatId).then(() => {
 
   /** Import local PDFs — parsed by code first, vision model only for scanned pages. */
   const importPdfFiles = async () => {
+    if (typeof window.showOpenFilePicker !== 'function') {
+      showToast('error', 'This browser can\'t open a file picker — use a Chromium browser.');
+      return;
+    }
     try {
-      // @ts-ignore — File System Access API
       const handles = await window.showOpenFilePicker({
         multiple: true,
         types: [{ description: 'PDF', accept: { 'application/pdf': ['.pdf'] } }]
@@ -1795,7 +1804,7 @@ loadChatHistory(activeChatId).then(() => {
     setFollowUps(prev => (prev[currentChatId]?.length ? { ...prev, [currentChatId]: [] } : prev));
     streamingChatsRef.current.add(currentChatId);
 
-    const port = chrome.runtime.connect({ name: 'chat-stream' });
+    const port = chrome.runtime.connect({ name: CHAT_STREAM_PORT });
     chatPortRef.current = port;
     let finished = false;
     const assistantId = uid();
@@ -1814,7 +1823,7 @@ loadChatHistory(activeChatId).then(() => {
       if (chatPortRef.current === port) chatPortRef.current = null;
     };
 
-    port.onMessage.addListener((m: any) => {
+    port.onMessage.addListener((m: ChatStreamPortMessage) => {
       if (m.type === 'STATUS') {
         setThinkingStatus(prev => ({ ...prev, [currentChatId]: m.text || '' }));
       } else if (m.type === 'RESET') {
@@ -2294,7 +2303,7 @@ loadChatHistory(activeChatId).then(() => {
       return;
     }
 
-    const port = chrome.runtime.connect({ name: 'chat-stream' });
+    const port = chrome.runtime.connect({ name: CHAT_STREAM_PORT });
     chatPortRef.current = port;
     let finished = false;
 
@@ -2311,7 +2320,7 @@ loadChatHistory(activeChatId).then(() => {
       resolve();
     };
 
-    port.onMessage.addListener((m: any) => {
+    port.onMessage.addListener((m: ChatStreamPortMessage) => {
       if (m?.type === 'STATUS') {
         setThinkingStatus(prev => ({ ...prev, [currentChatId]: m.text || '' }));
       } else if (m?.type === 'RESET') {

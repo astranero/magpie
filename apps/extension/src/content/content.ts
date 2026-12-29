@@ -1,9 +1,14 @@
 import { Readability } from '@mozilla/readability';
-import TurndownService from 'turndown';
 import { extractMailboxList } from './mailbox';
 import { salvageSpecs, readJsonLdBlocks } from '../lib/spec-salvage';
-import { assessCoverage, demoteRunawayHeadings, sanitizeCaptureDom } from '../lib/extraction-quality';
-import { funnyCaptureTitle, titleIsUnusable } from '../lib/funny-title';
+import { demoteRunawayHeadings, sanitizeCaptureDom } from '../lib/extraction-quality';
+import {
+  applyCoverageFallback,
+  countWords,
+  createTurndownService,
+  normalizeExtractedMarkdown,
+  resolveExtractedTitle,
+} from '../lib/html-extract';
 
 // ─────────────────────────────────────────────
 // Enhanced Content Script — AI Research Assistant
@@ -404,56 +409,6 @@ async function scrapeTranscriptPanel(): Promise<string> {
   return text;
 }
 
-/**
- * Extract a meaningful title from markdown content by looking for the first heading.
- * Falls back to the provided fallback if no heading is found.
- */
-function extractTitleFromMarkdown(markdown: string, fallback: string): string {
-  // Try to find the first # heading in the markdown
-  const headingMatch = markdown.match(/^#{1,2}\s+(.+)$/m);
-  if (headingMatch) {
-    const extracted = headingMatch[1].trim();
-    // Reasonably long, not a generic section name, and NOT a runaway heading
-    // (a paragraph a site wrapped in a heading tag) — those make giant titles.
-    if (extracted.length > 5 && extracted.length <= 120
-        && !/^(introduction|overview|table of contents|summary|abstract)$/i.test(extracted)) {
-      return extracted;
-    }
-  }
-
-  // For Gemini/ChatGPT pages: try the first substantial line of content
-  const lines = markdown.split('\n').filter(l => l.trim().length > 10);
-  if (lines.length > 0) {
-    const firstLine = lines[0].replace(/^\*\*|\*\*$/g, '').replace(/^[>#\-*]\s*/, '').trim();
-    if (firstLine.length > 10 && firstLine.length < 120) {
-      return firstLine;
-    }
-  }
-
-  return fallback;
-}
-
-/**
- * Check if a title looks like a generic site/app name rather than content title.
- * Examples: "Google Gemini", "ChatGPT", "Claude", "Google Docs"
- */
-function isGenericTitle(title: string): boolean {
-  // Strip invisible unicode characters (e.g. U+200E Left-to-Right Mark from Gemini pages)
-  const cleaned = title.trim().replace(/[\u200E\u200F\u200B\u200C\u200D\uFEFF\u00AD]/gu, '').trim();
-  const genericPatterns = [
-    /^google\s*(gemini|docs|sheets|slides|drive|ai|bard)?$/i,
-    /^\u200e?google\s*(gemini)?$/i,   // with LTR mark prefix
-    /^chatgpt/i,
-    /^claude/i,
-    /^perplexity/i,
-    /^notion$/i,
-    /^untitled$/i,
-    /^new\s+(tab|page|document)$/i,
-    /^gemini$/i,
-  ];
-  return genericPatterns.some(p => p.test(cleaned));
-}
-
 async function scrapePage(): Promise<{
   title: string;
   url: string;
@@ -625,30 +580,13 @@ async function scrapePage(): Promise<{
   const htmlContent: string = (article && article.content) ? article.content : document.body.innerHTML;
   title = (article && article.title) ? article.title : title;
 
-  const turndownService = new TurndownService({
-    headingStyle: 'atx',
-    codeBlockStyle: 'fenced'
-  });
+  const turndownService = createTurndownService();
+  let markdown = normalizeExtractedMarkdown(turndownService.turndown(htmlContent));
 
-  let markdown = turndownService.turndown(htmlContent);
-
-  // Clean up excessive newlines
-  markdown = markdown.replace(/\n{4,}/g, '\n\n\n').trim();
-  // A paragraph a site wrapped in a heading tag arrives as one giant `#` line;
-  // demote it back to prose so the capture doesn't read as a wall of headers.
-  markdown = demoteRunawayHeadings(markdown);
-
-  // Did we actually get the page, or a sliver of it? Readability is a scoring
-  // algorithm and some layout will always score wrong; the guarantee worth
-  // having is that a bad extraction is DETECTED rather than shipped looking
-  // fine. When we kept almost nothing of a substantial page, prefer the full
-  // body text: noisier, but present. A ratio is a fact about the numbers, so
-  // this keeps working on sites nobody has tested.
+  // Did we actually get the page, or a sliver of it?
   const pageText = (document.body?.innerText || '').trim();
-  const coverage = assessCoverage(markdown, pageText);
-  if (!coverage.ok && !coverage.blocked && pageText.length > markdown.length) {
-    const fullMd = turndownService.turndown(document.body.innerHTML).replace(/\n{4,}/g, '\n\n\n').trim();
-    if (fullMd.length > markdown.length) markdown = fullMd;
+  if (pageText.length > markdown.length) {
+    markdown = applyCoverageFallback(markdown, pageText, () => turndownService.turndown(document.body.innerHTML));
   }
 
   // Readability scores by PROSE density, so a specification grid — dozens of
@@ -751,26 +689,9 @@ async function scrapePage(): Promise<{
   } catch { /* extraction is best-effort — never break page capture over it */ }
 
   // Demote runaway headings ONE LAST TIME, after every fallback and append.
-  // The coverage fallback above re-runs turndown on the full body and can
-  // reintroduce a paragraph-as-heading the line-632 pass already removed; this
-  // final pass runs before title extraction so a runaway heading can't become a
-  // giant title either.
   markdown = demoteRunawayHeadings(markdown);
-
-  // If the title looks like a generic site name (e.g. "Google Gemini"),
-  // try to extract a real content title from the first markdown heading.
-  if (isGenericTitle(title)) {
-    title = extractTitleFromMarkdown(markdown, title);
-  }
-
-  // Still nothing real to call it — generic app name, empty, or a runaway
-  // heading that slipped through? Give it a short, on-theme fun name instead of
-  // a wall of text or "Untitled". Seeded by URL so re-captures keep the name.
-  if (isGenericTitle(title) || titleIsUnusable(title)) {
-    title = funnyCaptureTitle(url);
-  }
-
-  const wordCount = markdown.split(/\s+/).filter(w => w.length > 0).length;
+  title = resolveExtractedTitle(title, markdown, url);
+  const wordCount = countWords(markdown);
 
   return { title, url, favicon, markdown, wordCount, kind: 'web' as const, author: (article as any)?.byline || undefined };
 }

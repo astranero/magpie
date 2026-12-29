@@ -21,10 +21,15 @@
 import './worker-dom-globals';
 import { DOMParser } from 'linkedom';
 import { Readability } from '@mozilla/readability';
-import TurndownService from 'turndown';
 import { salvageSpecs, readJsonLdBlocks } from '../lib/spec-salvage';
-import { funnyCaptureTitle, titleIsUnusable } from '../lib/funny-title';
-import { assessCoverage, approxPageText, demoteRunawayHeadings, sanitizeCaptureDom } from '../lib/extraction-quality';
+import { approxPageText, demoteRunawayHeadings, sanitizeCaptureDom } from '../lib/extraction-quality';
+import {
+  applyCoverageFallback,
+  countWords,
+  createTurndownService,
+  normalizeExtractedMarkdown,
+  resolveExtractedTitle,
+} from '../lib/html-extract';
 
 interface ParseReq { type: 'parse'; id: number; html: string; url: string }
 
@@ -46,8 +51,6 @@ function extract(html: string, url: string): { title: string; markdown: string; 
 
   const htmlContent: string = article?.content || parsed.body?.innerHTML || '';
   const rawTitle: string = article?.title || parsed.title || '';
-  // Empty or runaway (paragraph-as-heading) title → a short on-theme fun name.
-  const title: string = titleIsUnusable(rawTitle) ? funnyCaptureTitle(url) : rawTitle;
 
   // Pass turndown a NODE, not a string. Turndown's STRING path calls an internal
   // HTML parser that needs a global DOMParser/document a Worker lacks (the captured
@@ -56,22 +59,16 @@ function extract(html: string, url: string): { title: string; markdown: string; 
   // the node path works with no window/document globals present.
   const contentDoc: any = new (DOMParser as any)().parseFromString(`<div id="td-root">${htmlContent}</div>`, 'text/html');
   const contentNode = contentDoc.getElementById('td-root') || contentDoc.body;
-  const turndown = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' });
-  let markdown = turndown.turndown(contentNode as any);
-  markdown = markdown.replace(/\n{4,}/g, '\n\n\n').trim();
-  markdown = demoteRunawayHeadings(markdown);
+  const turndown = createTurndownService();
+  let markdown = normalizeExtractedMarkdown(turndown.turndown(contentNode as any));
 
   // Same coverage check as the content script. Here the comparison text is the
   // raw HTML stripped of tags — an approximation is fine; this is a ratio.
   const pageText = approxPageText(html);
-  const coverage = assessCoverage(markdown, pageText);
-  if (!coverage.ok && !coverage.blocked && parsed.body) {
+  if (parsed.body) {
     // Reuse the document already parsed above. Building a SECOND full DOM here
-    // would defeat the reason this worker exists: the DOM build is the
-    // heap-heavy step, and doubling it on every under-covered page walks
-    // straight back toward the OOM the worker was extracted to avoid.
-    const fullMd = turndown.turndown(parsed.body as any).replace(/\n{4,}/g, '\n\n\n').trim();
-    if (fullMd.length > markdown.length) markdown = fullMd;
+    // would defeat the reason this worker exists.
+    markdown = applyCoverageFallback(markdown, pageText, () => turndown.turndown(parsed.body as any));
   }
 
   // Same blind spot as the content script: Readability drops specification
@@ -83,7 +80,8 @@ function extract(html: string, url: string): { title: string; markdown: string; 
   // reintroduce a paragraph-as-heading) and every append.
   markdown = demoteRunawayHeadings(markdown);
 
-  const wordCount = markdown.split(/\s+/).filter(w => w.length > 0).length;
+  const title = resolveExtractedTitle(rawTitle, markdown, url);
+  const wordCount = countWords(markdown);
   return { title, markdown, wordCount };
 }
 

@@ -60,7 +60,7 @@ const CodeBlockPre: React.FC<React.HTMLAttributes<HTMLPreElement>> = ({ children
   );
 };
 
-interface ChatViewProps {
+export interface ChatViewProps {
   messages: ChatMessage[];
   input: string;
   setInput: (val: string) => void;

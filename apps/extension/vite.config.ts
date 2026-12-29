@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { resolve } from 'path';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
@@ -8,12 +8,31 @@ import { viteStaticCopy } from 'vite-plugin-static-copy';
 // vite.content.config.ts as self-contained bundles.
 const BUILD_STAMP = new Date().toISOString().replace('T', ' ').slice(0, 19) + 'Z';
 
+// inference.worker.ts explicitly sets `env.backends.onnx.wasm.wasmPaths` to
+// `chrome.runtime.getURL('transformers/')`, where viteStaticCopy places the
+// ONNX WASM runtimes. Rollup also emits a duplicate ~23 MB asyncify WASM into
+// `dist/assets/` from onnxruntime-web's static asset URL reference; stripping
+// that duplicate keeps the extension bundle ~22 MB smaller.
+function dropDuplicateOnnxWasm(): Plugin {
+  return {
+    name: 'drop-duplicate-onnx-wasm',
+    generateBundle(_options, bundle) {
+      for (const fileName of Object.keys(bundle)) {
+        if (/^assets\/ort-wasm-simd-threaded.*\.wasm$/.test(fileName)) {
+          delete bundle[fileName];
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig({
   define: {
     __BUILD_STAMP__: JSON.stringify(BUILD_STAMP),
   },
   plugins: [
     react(),
+    dropDuplicateOnnxWasm(),
     viteStaticCopy({
       targets: [
         {
