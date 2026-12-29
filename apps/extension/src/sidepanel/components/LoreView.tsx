@@ -41,7 +41,7 @@ export const LoreView: React.FC<LoreViewProps> = (props) => {
   const { t } = useTranslation();
   const [showLore, setShowLore] = useState(false);
   const { confirmDeleteDocId, handleDeleteClick } = useConfirmDelete(props.deleteDoc);
-  const { searchHits, searching } = useLibrarySearch(searchQuery);
+  const { searchHits, searching, searchError } = useLibrarySearch(searchQuery);
 
   // MEMOIZED — isResearchSource parses each doc's FULL content, so recompute
   // only when the source list or filter actually changes.
@@ -56,7 +56,7 @@ export const LoreView: React.FC<LoreViewProps> = (props) => {
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-transparent">
       <LoreTabToggle showLore={showLore} workspaceLabel={t('lore.workspace')} globalLabel={t('lore.globalLore')} onSelect={setShowLore} />
-      <LoreSearchBar searchQuery={searchQuery} setSearchQuery={setSearchQuery} placeholder={t('lore.search')} searching={searching} searchHits={searchHits} onDocumentClick={props.onDocumentClick} />
+      <LoreSearchBar searchQuery={searchQuery} setSearchQuery={setSearchQuery} placeholder={t('lore.search')} searching={searching} searchError={searchError} searchHits={searchHits} onDocumentClick={props.onDocumentClick} />
       {!showLore && (
         <LoreImportTools importing={props.importing} importMarkdownFiles={props.importMarkdownFiles} importMarkdownFolder={props.importMarkdownFolder} importPdfFiles={props.importPdfFiles} />
       )}

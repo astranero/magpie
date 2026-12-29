@@ -378,4 +378,57 @@ describe('ProviderSection regressions (XC-19-04, FILE-23-1, FILE-23-2, FILE-23-3
       }),
     ).toEqual({ providerList: ['legacy-byok-model'], value: 'legacy-byok-model' });
   });
+
+  it('C3-V2: flushes unblurred BYOK edits on unmount without writing when untouched', async () => {
+    env = installMockChrome({
+      byokUrl: 'https://openrouter.ai/api/v1',
+      byokKey: 'sk-initial',
+    });
+    const props = makeProps({
+      customUrl: 'https://api.githubcopilot.com/v1',
+      customKey: COPILOT_SSO_SENTINEL,
+      customModel: 'gpt-4o',
+      customModels: ['gpt-4o'],
+      copilotModels: ['gpt-4o'],
+      byokModels: [],
+    });
+
+    await act(async () => {
+      root.render(React.createElement(ProviderSection, props));
+      await Promise.resolve();
+    });
+
+    // Unmounting without edits must NOT write to chrome.storage.local
+    act(() => {
+      root.unmount();
+    });
+    expect(env.storageSetMock).not.toHaveBeenCalled();
+
+    // Remount, edit without blurring, and unmount -> must flush edits
+    root = createRoot(container);
+    await act(async () => {
+      root.render(React.createElement(ProviderSection, props));
+      await Promise.resolve();
+    });
+    const urlInput = container.querySelector(
+      'input[placeholder="https://openrouter.ai/api/v1"]',
+    ) as HTMLInputElement;
+    const keyInput = container.querySelector('input[placeholder="sk-..."]') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(urlInput, 'https://api.anthropic.com/v1');
+      setInputValue(keyInput, 'sk-unblurred');
+    });
+    expect(env.storageSetMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      root.unmount();
+      await Promise.resolve();
+    });
+    expect(env.storageSetMock).toHaveBeenCalledWith({
+      byokUrl: 'https://api.anthropic.com/v1',
+      byokKey: 'sk-unblurred',
+    });
+    expect(env.store.byokUrl).toBe('https://api.anthropic.com/v1');
+    expect(env.store.byokKey).toBe('sk-unblurred');
+  });
 });

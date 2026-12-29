@@ -1,6 +1,6 @@
 import { searchSessionChunks, resetSessionIndex } from '../../lib/vector-store';
 import { updateJob, listPages } from '../../lib/research-store';
-import { recreateOffscreen } from '../../lib/pdf-parser';
+import { recreateOffscreenSafe } from '../../lib/offscreen-client';
 import { isAcademicQuery } from '../../lib/query-intent';
 import { harvestReferences } from '../../lib/reference-harvest';
 import { crumb } from '../../lib/crash-log';
@@ -407,5 +407,5 @@ export async function reclaimStageMemory(stage: number, state: DeepRunState): Pr
     briefWords: (state.stageBriefs[stage - 1] || '').split(/\s+/).filter(Boolean).length,
   });
   resetSessionIndex(state.opts.projectId);
-  await recreateOffscreen().catch(() => {});
+  await recreateOffscreenSafe().catch(() => {});
 }

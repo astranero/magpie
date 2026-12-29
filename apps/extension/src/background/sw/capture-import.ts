@@ -137,9 +137,13 @@ async function runBackgroundEmbed(
 ): Promise<void> {
   try {
     const embedded = await embedChunksForDoc(docId);
-    if (linkTarget && embedded.length) {
-      if (resetBeforeAdd) resetSessionIndex(linkTarget);
-      await addChunksToVectorStore(linkTarget, embedded);
+    if (embedded.length) {
+      invalidateDocInVectorStore('__library__', docId);
+      if (linkTarget) {
+        if (resetBeforeAdd) resetSessionIndex(linkTarget);
+        else invalidateDocInVectorStore(linkTarget, docId);
+        await addChunksToVectorStore(linkTarget, embedded);
+      }
     }
   } catch (e) {
     console.warn('[capture] background embed failed (doc still lexically searchable):', e);

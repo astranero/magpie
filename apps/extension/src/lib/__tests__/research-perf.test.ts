@@ -8,15 +8,15 @@ import {
 
 describe('research-perf primitives', () => {
   it('runSlidingWindow avoids head-of-line blocking (fast items proceed while one item is slow)', async () => {
-    // Item 0 takes 80ms, items 1..4 take 5ms each with concurrency=2.
-    // Under a fixed batch of 2, items 2..4 would all wait 80ms; under a sliding
+    // Item 0 takes 120ms, items 1..4 take 5ms each with concurrency=2.
+    // Under a fixed batch of 2, items 2..4 would all wait 120ms; under a sliding
     // window, worker #2 drains items 1, 2, 3, 4 while worker #1 is still on item 0.
     const completed: number[] = [];
     const results = await runSlidingWindow(
       [0, 1, 2, 3, 4],
       2,
       async (item) => {
-        await new Promise((r) => setTimeout(r, item === 0 ? 80 : 5));
+        await new Promise((r) => setTimeout(r, item === 0 ? 120 : 5));
         completed.push(item);
         return item * 10;
       }

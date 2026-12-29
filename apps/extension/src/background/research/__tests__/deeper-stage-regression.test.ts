@@ -5,18 +5,20 @@ const mocks = vi.hoisted(() => ({
   reflectOnStage: vi.fn(),
   indexResearchDoc: vi.fn(async () => 'brief-doc'),
   updateJob: vi.fn(async () => {}),
+  resetSessionIndex: vi.fn(),
+  recreateOffscreenSafe: vi.fn(async () => {}),
 }));
 
 vi.mock('../../../lib/vector-store', () => ({
   searchSessionChunks: vi.fn(async () => []),
-  resetSessionIndex: vi.fn(),
+  resetSessionIndex: mocks.resetSessionIndex,
 }));
 vi.mock('../../../lib/research-store', () => ({
   updateJob: mocks.updateJob,
   listPages: vi.fn(async () => []),
 }));
-vi.mock('../../../lib/pdf-parser', () => ({
-  recreateOffscreen: vi.fn(async () => {}),
+vi.mock('../../../lib/offscreen-client', () => ({
+  recreateOffscreenSafe: mocks.recreateOffscreenSafe,
 }));
 vi.mock('../section-synthesis', () => ({
   synthesizeStageBrief: mocks.synthesizeStageBrief,
@@ -39,7 +41,7 @@ vi.mock('../web-gathering', () => ({
   runWebAgent: vi.fn(),
 }));
 
-import { runStageSynthesisAndReflect, type DeepRunState } from '../deeper-stage';
+import { reclaimStageMemory, runStageSynthesisAndReflect, type DeepRunState } from '../deeper-stage';
 
 function makeState(signal?: AbortSignal): { state: DeepRunState; progress: string[] } {
   const progress: string[] = [];
@@ -147,5 +149,12 @@ describe('deeper-stage runStageSynthesisAndReflect abort propagation (FILE-22-FI
       currentStage: 2,
       gatheredDocIds: ['prior-doc', 'stage2-doc'],
     }));
+  });
+
+  it('C3-V2: reclaimStageMemory resets the session index and delegates to recreateOffscreenSafe', async () => {
+    const { state } = makeState();
+    await reclaimStageMemory(1, state);
+    expect(mocks.resetSessionIndex).toHaveBeenCalledWith('proj-1');
+    expect(mocks.recreateOffscreenSafe).toHaveBeenCalledTimes(1);
   });
 });

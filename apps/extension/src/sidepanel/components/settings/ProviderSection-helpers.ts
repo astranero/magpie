@@ -96,63 +96,66 @@ function subscribeByokStorageChanges(
   };
 }
 
+function persistByokCredentials(url: string, key: string): void {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local?.set) return;
+  Promise.resolve(
+    chrome.storage.local.set({ byokUrl: url, byokKey: sanitizeByokKey(key) }),
+  ).catch((err) => {
+    console.error('[Magpie] Failed to save BYOK credentials:', err);
+  });
+}
+
 export function useIsolatedByokCredentials(copilotActive: boolean) {
-  const [byokUrl, setByokUrl] = useState('');
-  const [byokKey, setByokKey] = useState('');
+  const [byokUrl, setByokUrlState] = useState('');
+  const [byokKey, setByokKeyState] = useState('');
   const [byokFetchError, setByokFetchError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const dirtyRef = useRef(false);
   const credsRef = useRef({ byokUrl, byokKey });
   credsRef.current = { byokUrl, byokKey };
+
+  const saveByokCredentials = useCallback(() => {
+    dirtyRef.current = false;
+    persistByokCredentials(credsRef.current.byokUrl, credsRef.current.byokKey);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (dirtyRef.current) saveByokCredentials();
     };
-  }, []);
+  }, [saveByokCredentials]);
 
   useEffect(() => {
     let active = true;
-    readStoredByokCredentials((url, key) => {
-      if (!active) return;
-      setByokUrl(url);
-      setByokKey(key);
-    });
-    const unsubscribe = subscribeByokStorageChanges(
-      (url) => { if (active) setByokUrl(url); },
-      (key) => { if (active) setByokKey(key); },
-    );
-    return () => {
-      active = false;
-      unsubscribe();
-    };
+    const applyUrl = (url: string) => { if (active) { dirtyRef.current = false; setByokUrlState(url); } };
+    const applyKey = (key: string) => { if (active) { dirtyRef.current = false; setByokKeyState(key); } };
+    readStoredByokCredentials((url, key) => { applyUrl(url); applyKey(key); });
+    const unsubscribe = subscribeByokStorageChanges(applyUrl, applyKey);
+    return () => { active = false; unsubscribe(); };
   }, [copilotActive]);
 
-  const saveByokCredentials = useCallback(() => {
-    if (typeof chrome === 'undefined' || !chrome.storage?.local?.set) return;
-    const { byokUrl: url, byokKey: key } = credsRef.current;
-    Promise.resolve(
-      chrome.storage.local.set({ byokUrl: url, byokKey: sanitizeByokKey(key) }),
-    ).catch((err) => {
-      console.error('[Magpie] Failed to save BYOK credentials:', err);
-    });
+  const setByokUrl = useCallback((url: string) => {
+    dirtyRef.current = true;
+    credsRef.current.byokUrl = url;
+    setByokUrlState(url);
+  }, []);
+
+  const setByokKey = useCallback((key: string) => {
+    dirtyRef.current = true;
+    credsRef.current.byokKey = key;
+    setByokKeyState(key);
   }, []);
 
   const fetchByokModels = useCallback(async () => {
     const { byokUrl: url, byokKey: key } = credsRef.current;
     const result = await fetchIsolatedByokModels(url, key);
-    if (!mountedRef.current) return;
-    setByokFetchError(result.ok ? null : result.error);
+    if (mountedRef.current) setByokFetchError(result.ok ? null : result.error);
   }, []);
 
   return {
-    byokUrl,
-    setByokUrl,
-    byokKey,
-    setByokKey,
-    byokFetchError,
-    setByokFetchError,
-    saveByokCredentials,
-    fetchByokModels,
+    byokUrl, setByokUrl, byokKey, setByokKey,
+    byokFetchError, setByokFetchError, saveByokCredentials, fetchByokModels,
   };
 }

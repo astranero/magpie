@@ -262,7 +262,11 @@ async function tryOpenAccessPdfBody(
     const result = cleaned !== body ? buildCleanedPdfDoc(cleaned, body) : body;
     onProgress(`[ACADEMIC] ✓ Open-access full text captured${cleaned !== body ? ' (cleaned)' : ''}: "${p.title.slice(0, 60)}"`);
     return result;
-  } catch {
+  } catch (err: unknown) {
+    if (signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
+      throwIfAborted(signal);
+      throw err;
+    }
     onProgress(`[ACADEMIC] ✗ Full-text fetch failed, using abstract: "${p.title.slice(0, 60)}"`);
     return null;
   }
@@ -343,6 +347,7 @@ async function ingestSinglePaper(p: AcademicPaper, ctx: IngestPaperContext): Pro
   const headerLine = buildPaperHeader(p);
   const abstractSection = `## Abstract\n\n${p.abstract}`;
   const fullText = await resolvePaperFullText(p, arxivId, ctx.onProgress, ctx.signal, ctx.llmChatFn);
+  throwIfAborted(ctx.signal);
   const md = fullText
     ? `${headerLine}\n\n${abstractSection}\n\n## Full Paper\n\n${fullText}`
     : `${headerLine}\n\n${abstractSection}`;

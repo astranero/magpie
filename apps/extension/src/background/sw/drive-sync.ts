@@ -474,8 +474,14 @@ export function handleReconcileFromDrive(request?: Record<string, unknown>): Pro
 
     const subfolders = await listRootSubfolders(auth, rootId);
     const projects = await listProjects();
+    const byTitle = new Map<string, string>();
+    for (const p of projects) byTitle.set(p.title.toLowerCase(), p.id);
+    for (const p of projects) {
+      const sanitized = sanitizeSegment(p.title).toLowerCase();
+      if (sanitized && !byTitle.has(sanitized)) byTitle.set(sanitized, p.id);
+    }
     const state: ReconcileState = {
-      byTitle: new Map(projects.map(p => [p.title.toLowerCase(), p.id])),
+      byTitle,
       known: await getKnownDriveFileIds(),
       imported: 0,
       projectsCreated: 0,

@@ -31,6 +31,12 @@ const CLI_SPECS: Record<string, CliSpec> = {
     modelLabel: 'Local CLI (GitHub Copilot)',
     meta: 'cli-copilot',
   },
+  gh: {
+    label: 'GitHub Copilot (gh)',
+    template: 'gh copilot explain "{prompt}"',
+    modelLabel: 'Local CLI (GitHub Copilot via gh)',
+    meta: 'cli-gh',
+  },
 };
 
 const CLI_META_TEMPLATES: Record<string, string> = {
@@ -38,6 +44,7 @@ const CLI_META_TEMPLATES: Record<string, string> = {
   'cli-claude': 'claude "{prompt}"',
   'cli-agy': 'agy chat "{prompt}"',
   'cli-copilot': 'copilot explain "{prompt}"',
+  'cli-gh': 'gh copilot explain "{prompt}"',
 };
 
 export function buildCliModelEntries(availableClis: string[]): ModelEntry[] {
@@ -45,7 +52,7 @@ export function buildCliModelEntries(availableClis: string[]): ModelEntry[] {
   const entries: ModelEntry[] = [
     { model: 'Local CLI (Smart Auto-Select)', group: 'Local CLI', meta: 'cli-auto' },
   ];
-  for (const key of ['claude', 'agy', 'copilot'] as const) {
+  for (const key of ['claude', 'agy', 'copilot', 'gh'] as const) {
     if (availableClis.includes(key)) {
       const spec = CLI_SPECS[key];
       entries.push({ model: spec.modelLabel, group: 'Local CLI', meta: spec.meta });
@@ -58,6 +65,7 @@ export function resolveCliDisplayValue(cliCommandTemplate: string): string {
   if (cliCommandTemplate === 'auto') return 'Local CLI (Smart Auto-Select)';
   if (cliCommandTemplate.startsWith('claude')) return 'Local CLI (Claude)';
   if (cliCommandTemplate.startsWith('agy')) return 'Local CLI (Antigravity)';
+  if (cliCommandTemplate.startsWith('gh')) return 'Local CLI (GitHub Copilot via gh)';
   return 'Local CLI (GitHub Copilot)';
 }
 

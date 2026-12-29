@@ -88,4 +88,32 @@ describe('LoreView Drive footer visibility in empty workspace (FILE-64-FILE64-1)
     expect(container.textContent).not.toContain('Import from Drive');
     expect(container.textContent).not.toContain('Sync to Drive');
   });
+
+  it('C3-V2: forwards searchError from useLibrarySearch to LoreSearchBar when content search fails', async () => {
+    vi.useFakeTimers();
+    const origChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        lastError: undefined,
+        sendMessage: vi.fn((_msg: unknown, cb: (res: unknown) => void) => {
+          cb({ success: false, error: 'index offline' });
+        }),
+      },
+    };
+    try {
+      await act(async () => {
+        root.render(React.createElement(LoreView, makeProps({ searchQuery: 'quantum' })));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(400);
+      });
+      expect(container.textContent).toContain('Content search unavailable');
+      expect(container.querySelector('[role="status"]')?.textContent).toContain(
+        'Could not search document contents',
+      );
+    } finally {
+      vi.useRealTimers();
+      (globalThis as { chrome?: unknown }).chrome = origChrome;
+    }
+  });
 });

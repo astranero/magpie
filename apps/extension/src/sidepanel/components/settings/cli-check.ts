@@ -32,7 +32,8 @@ export function parseDetectedClis(detected: Record<string, boolean>): string[] {
   const found: string[] = [];
   if (detected.claude) found.push('claude');
   if (detected.agy) found.push('agy');
-  if (detected.copilot || detected.gh) found.push('copilot');
+  if (detected.copilot) found.push('copilot');
+  else if (detected.gh) found.push('gh');
   return found;
 }
 

@@ -6,6 +6,7 @@ import {
   buildProbeHeaders,
   checkClis,
   isLoopbackCompanionUrl,
+  parseDetectedClis,
   useAvailableClis,
 } from '../cli-check';
 
@@ -101,6 +102,12 @@ describe('cli-check companionToken loopback restriction (FILE39-04)', () => {
     expect(await checkClis('file://localhost/etc/passwd')).toEqual([]);
     expect(await checkClis('not a valid url')).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('preserves gh separately when only gh (not standalone copilot) is detected (C3-V1)', () => {
+    expect(parseDetectedClis({ claude: false, agy: false, copilot: false, gh: true })).toEqual(['gh']);
+    expect(parseDetectedClis({ claude: true, agy: false, copilot: true, gh: true })).toEqual(['claude', 'copilot']);
+    expect(parseDetectedClis({ claude: true, agy: true, copilot: false, gh: true })).toEqual(['claude', 'agy', 'gh']);
   });
 });
 

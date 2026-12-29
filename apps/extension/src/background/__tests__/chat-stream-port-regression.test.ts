@@ -286,14 +286,21 @@ describe('chat-stream-port regressions', () => {
   it('FILE-15-03: aborting during tryRunCliTurn or word streaming aborts cleanly with *(stopped)* instead of DONE/fallback', async () => {
     installChromeMocks({ routeChatThroughCli: 'enabled', localMcpCompanionUrl: 'http://127.0.0.1:8787/mcp' });
 
-    // Case A: abort while runCliChat is still awaiting companion
-    runCliChatMock.mockImplementationOnce(() => new Promise<string>(() => {}));
+    // Case A: abort while runCliChat is still awaiting companion — must pass signal to runCliChat
+    let receivedCliSignal: AbortSignal | undefined;
+    runCliChatMock.mockImplementationOnce((opts: { signal?: AbortSignal }) => {
+      receivedCliSignal = opts.signal;
+      return new Promise<string>(() => {});
+    });
     const hA = createMockPort(false);
     attachChatStreamPort(hA.port);
     const turnA = hA.sendToWorker({ type: 'START', chatId: 'chat-cli-a', projectId: 'proj-1', prompt: 'Hello CLI' });
     await vi.waitFor(() => expect(runCliChatMock).toHaveBeenCalledTimes(1));
+    expect(receivedCliSignal).toBeDefined();
+    expect(receivedCliSignal?.aborted).toBe(false);
     hA.triggerDisconnect();
     await turnA;
+    expect(receivedCliSignal?.aborted).toBe(true);
     expect(chatWithCustomStreamMock).not.toHaveBeenCalled();
 
     // Case B: abort mid word-streaming loop persists partial text with *(stopped)*

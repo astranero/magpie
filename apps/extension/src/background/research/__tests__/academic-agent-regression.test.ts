@@ -372,4 +372,72 @@ describe('academic-agent.ts open-access PDF cleaning regressions', () => {
 
     expect(mixedProgress).toContain('[ACADEMIC] Indexed 2 paper(s) (1 with full text)');
   });
+
+  it('C3-V2: rethrows AbortError from tryOpenAccessPdfBody and aborts after resolvePaperFullText without indexing abstract', async () => {
+    // Case 1: resolveOpenAccessPdfUrl throws AbortError -> must propagate, not fall back to abstract
+    const ac1 = new AbortController();
+    const abortErr1 = Object.assign(new Error('OA aborted'), { name: 'AbortError' });
+    searchSemanticScholar.mockResolvedValue([{
+      title: 'Aborted OA Paper',
+      abstract: 'Abstract should not be indexed on abort.',
+      year: '2026',
+      authors: 'Author',
+      url: 'https://doi.org/10.1000/abort.oa.1',
+      doi: '10.1000/abort.oa.1',
+      citations: 10,
+    }]);
+    resolveOpenAccessPdfUrl.mockImplementationOnce(async () => {
+      ac1.abort(abortErr1);
+      throw abortErr1;
+    });
+
+    await expect(
+      runAcademicAgent({
+        projectId: 'proj-1',
+        topic: 'abort oa',
+        onProgress: vi.fn(),
+        signal: ac1.signal,
+        restoreCache: false,
+      })
+    ).rejects.toThrow('OA aborted');
+    expect(indexResearchDoc).not.toHaveBeenCalled();
+
+    // Case 2: signal aborts while fetchArxivFullText returns null -> ingestSinglePaper aborts before indexing
+    vi.clearAllMocks();
+    getActiveAcademicDepthMock.mockReturnValue('full');
+    getActiveLimitsMock.mockReturnValue({ s2Limit: 10, hfLimit: 10, totalSourcesCap: 20, crossrefRows: 0 });
+    listDocuments.mockResolvedValue([]);
+    findExistingDocumentByUrl.mockResolvedValue(undefined);
+    listPages.mockResolvedValue([]);
+    searchHuggingFacePapers.mockResolvedValue([]);
+    searchOpenAlex.mockResolvedValue([]);
+    searchPubMed.mockResolvedValue([]);
+    searchCrossRef.mockResolvedValue([]);
+
+    const ac2 = new AbortController();
+    const abortErr2 = Object.assign(new Error('Cancelled during fulltext'), { name: 'AbortError' });
+    searchSemanticScholar.mockResolvedValue([{
+      title: 'Aborted ArXiv Paper',
+      abstract: 'Abstract.',
+      year: '2026',
+      authors: 'Author',
+      url: 'https://arxiv.org/abs/2604.99999',
+      citations: 10,
+    }]);
+    fetchArxivFullText.mockImplementationOnce(async () => {
+      ac2.abort(abortErr2);
+      return null;
+    });
+
+    await expect(
+      runAcademicAgent({
+        projectId: 'proj-1',
+        topic: 'abort post-fulltext',
+        onProgress: vi.fn(),
+        signal: ac2.signal,
+        restoreCache: false,
+      })
+    ).rejects.toThrow('Cancelled during fulltext');
+    expect(indexResearchDoc).not.toHaveBeenCalled();
+  });
 });

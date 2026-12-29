@@ -431,4 +431,40 @@ describe('drive-sync Wave C2 helpers & safety regressions', () => {
     );
     expect(postCalls).toEqual([]);
   });
+
+  it('C3-V2: handleReconcileFromDrive matches existing local projects by sanitized folder name without creating duplicates', async () => {
+    installChromeMocks({ driveFolderName: 'Magpie', driveFolderId: 'root-1' });
+    listProjectsMock.mockResolvedValue([
+      { id: 'proj-sanitized', title: 'Q1: Research / Notes' },
+    ]);
+
+    const fetchMock = vi.fn(async (url: string) => {
+      const decoded = decodeURIComponent(url);
+      if (url.includes('/files/root-1?fields=id,name,trashed')) {
+        return jsonResponse({ id: 'root-1', name: 'Magpie', trashed: false });
+      }
+      if (decoded.includes("'root-1' in parents and mimeType='application/vnd.google-apps.folder'")) {
+        return jsonResponse({
+          files: [{ id: 'sub-q1', name: sanitizeSegment('Q1: Research / Notes') }],
+        });
+      }
+      if (decoded.includes("'root-1' in parents and mimeType!='application/vnd.google-apps.folder'")) {
+        return jsonResponse({ files: [] });
+      }
+      if (decoded.includes("'sub-q1' in parents")) {
+        return jsonResponse({
+          files: [{ id: 'f-q1', name: 'summary.md', mimeType: 'text/markdown', createdTime: '2026-01-01' }],
+        });
+      }
+      if (url.includes('/files/f-q1?alt=media')) return jsonResponse('# Q1 Summary');
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await handleReconcileFromDrive({ interactive: false });
+    expect(res.imported).toBe(1);
+    expect(res.projectsCreated).toBe(0);
+    expect(createProjectMock).not.toHaveBeenCalled();
+    expect(linkDocumentToProjectMock).toHaveBeenCalledWith('proj-sanitized', expect.any(String));
+  });
 });

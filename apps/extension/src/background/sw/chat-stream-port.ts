@@ -260,6 +260,7 @@ async function tryRunCliTurn(params: {
       runCliChat({
         companionUrl, cmdTemplate, systemPrompt, history: formattedHistory, prompt,
         onStatus: (text) => safePost({ type: 'STATUS', text }),
+        signal,
       }),
       signal
     );

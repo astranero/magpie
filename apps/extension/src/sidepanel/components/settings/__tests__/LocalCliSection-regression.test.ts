@@ -18,7 +18,14 @@ vi.mock('../../../../components/ui/input', () => ({
     React.createElement('input', props),
 }));
 
-import { CompanionTokenField, copyTokenToClipboard } from '../LocalCliSection';
+import {
+  buildCliModelEntries,
+  CompanionTokenField,
+  copyTokenToClipboard,
+  DetectedCliOptions,
+  resolveCliDisplayValue,
+  resolveCliTemplate,
+} from '../LocalCliSection';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -176,5 +183,38 @@ describe('LocalCliSection CompanionTokenField regressions', () => {
       configurable: true,
     });
     expect(await copyTokenToClipboard('tok')).toBe(false);
+  });
+
+  it('maps gh-only detection to gh copilot explain template and display label (C3-V1)', async () => {
+    const entries = buildCliModelEntries(['gh']);
+    expect(entries).toEqual([
+      { model: 'Local CLI (Smart Auto-Select)', group: 'Local CLI', meta: 'cli-auto' },
+      { model: 'Local CLI (GitHub Copilot via gh)', group: 'Local CLI', meta: 'cli-gh' },
+    ]);
+    expect(resolveCliTemplate('cli-gh')).toBe('gh copilot explain "{prompt}"');
+    expect(resolveCliDisplayValue('gh copilot explain "{prompt}"')).toBe(
+      'Local CLI (GitHub Copilot via gh)',
+    );
+
+    const onSelect = vi.fn();
+    await act(async () => {
+      root.render(
+        React.createElement(DetectedCliOptions, {
+          availableClis: ['gh'],
+          routeChatThroughCli: 'enabled',
+          cliCommandTemplate: 'gh copilot explain "{prompt}"',
+          onSelectCliTemplate: onSelect,
+        }),
+      );
+    });
+    const ghButton = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('GitHub Copilot (gh)'),
+    );
+    expect(ghButton).toBeDefined();
+    expect(ghButton!.textContent).toContain('Active');
+    act(() => {
+      ghButton!.click();
+    });
+    expect(onSelect).toHaveBeenCalledWith('gh copilot explain "{prompt}"');
   });
 });

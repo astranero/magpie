@@ -195,7 +195,7 @@ describe('capture-import regressions', () => {
     expect(addChunksToVectorStoreMock).toHaveBeenCalledWith('proj-1', expect.any(Array));
   });
 
-  it('FILE-05-02: non-YouTube web captures still run background embedding without synthesis', async () => {
+  it('FILE-05-02 & C3-V2: non-YouTube web captures run background embedding and invalidate stale __library__ and project vector entries before re-adding', async () => {
     scrapeTabViaContentScriptMock.mockResolvedValue({
       kind: 'article',
       title: 'Regular Article',
@@ -209,6 +209,11 @@ describe('capture-import regressions', () => {
 
     expect(synthesizeYouTubeCaptureMock).not.toHaveBeenCalled();
     expect(embedChunksForDocMock).toHaveBeenCalledWith('doc-1');
+    expect(invalidateDocInVectorStoreMock).toHaveBeenCalledWith('__library__', 'doc-1');
+    expect(invalidateDocInVectorStoreMock).toHaveBeenCalledWith('proj-1', 'doc-1');
+    const invalidateOrder = invalidateDocInVectorStoreMock.mock.invocationCallOrder.slice(-1)[0];
+    const addOrder = addChunksToVectorStoreMock.mock.invocationCallOrder.slice(-1)[0];
+    expect(invalidateOrder).toBeLessThan(addOrder);
   });
 
   it('FILE-05-03: captureSelectionFromContextMenu passes empty url so repeated selections on the same page are not deduplicated away', async () => {
