@@ -11,7 +11,7 @@ interface UseResearchPlansArgs {
   maybeAutoNameProject: (candidate: string) => Promise<void>;
 }
 
-interface ResearchCtx extends UseResearchPlansArgs {
+export interface ResearchCtx extends UseResearchPlansArgs {
   setResearching: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   setResearchLogs: React.Dispatch<React.SetStateAction<Record<string, string[]>>>;
   researchStartedAtRef: MutableRefObject<Record<string, number>>;
@@ -113,22 +113,38 @@ async function runRefineResearchPlan(ctx: ResearchCtx, planMsg: ChatMessage, fee
   }));
 }
 
-async function runExecuteDeepResearch(ctx: ResearchCtx, planMsgId: string, plan: ResearchPlan): Promise<void> {
-  if (!ctx.activeProjectId || !ctx.activeChatId) return;
-  ctx.updateMessage(ctx.activeChatId, planMsgId, (m) => ({ ...m, plan: { ...m.plan!, status: 'started' } }));
-  ctx.researchStartedAtRef.current[ctx.activeProjectId] = Date.now();
-  ctx.setResearching((prev) => ({ ...prev, [ctx.activeProjectId]: true }));
-  ctx.setResearchLogs((prev) => ({ ...prev, [ctx.activeProjectId]: [] }));
+export async function runExecuteDeepResearch(ctx: ResearchCtx, planMsgId: string, plan: ResearchPlan): Promise<void> {
+  const projectId = ctx.activeProjectId;
+  const chatId = ctx.activeChatId;
+  if (!projectId || !chatId) return;
+  ctx.updateMessage(chatId, planMsgId, (m) => ({ ...m, plan: { ...m.plan!, status: 'started' } }));
+  ctx.researchStartedAtRef.current[projectId] = Date.now();
+  ctx.setResearching((prev) => ({ ...prev, [projectId]: true }));
+  ctx.setResearchLogs((prev) => ({ ...prev, [projectId]: [] }));
   ctx.maybeAutoNameProject(plan.effectiveTopic).catch(() => {});
 
-  msg('START_DEEP_RESEARCH', {
-    projectId: ctx.activeProjectId,
-    chatId: ctx.activeChatId,
-    topic: plan.effectiveTopic,
-    preResolved: true,
-    mode: plan.mode,
-    sourceMode: plan.sourceMode ?? 'auto',
-  }).catch(() => {});
+  let res: Record<string, unknown>;
+  try {
+    res = await msg('START_DEEP_RESEARCH', {
+      projectId,
+      chatId,
+      topic: plan.effectiveTopic,
+      preResolved: true,
+      mode: plan.mode,
+      sourceMode: plan.sourceMode ?? 'auto',
+    });
+  } catch (err) {
+    res = { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+
+  if (res.success === false) {
+    const errText = String(res.error || 'Failed to start research');
+    ctx.setResearching((prev) => ({ ...prev, [projectId]: false }));
+    ctx.updateMessage(chatId, planMsgId, (m) => ({
+      ...m,
+      plan: { ...m.plan!, status: 'failed', error: errText },
+    }));
+  }
 }
 
 export function useResearchPlans(args: UseResearchPlansArgs) {

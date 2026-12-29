@@ -223,3 +223,186 @@ describe('ChatComposer SlashPalette keyboard handling (XC-13-01)', () => {
     act(() => { root2.unmount(); });
   });
 });
+
+describe('ChatComposer ARIA, textarea height sync, and click dismissal (FILE-16-01, FILE-16-02, FILE-16-03, FILE-16-04)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
+  function renderComposer(props: Partial<React.ComponentProps<typeof ChatComposer>> = {}) {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const base: React.ComponentProps<typeof ChatComposer> = {
+      input: '',
+      setInput: vi.fn(),
+      send: vi.fn(),
+      cancelTask: vi.fn(),
+      isGenerating: false,
+      hasDraftPlan: false,
+      activeSourceCount: 0,
+      sourceMode: 'auto',
+      customCommands: [],
+      customModel: '',
+      modelEntries: [],
+      ...props,
+    };
+    act(() => { root.render(React.createElement(ChatComposer, base)); });
+    return {
+      host,
+      rerender: (next: Partial<React.ComponentProps<typeof ChatComposer>>) => {
+        act(() => { root.render(React.createElement(ChatComposer, { ...base, ...next })); });
+      },
+      unmount: () => { act(() => { root.unmount(); }); },
+    };
+  }
+
+  it('keeps role="switch" outside role="radiogroup" in SourceModeBar (FILE-16-02)', () => {
+    const view = renderComposer({
+      onSourceModeChange: vi.fn(),
+      imageOutput: false,
+      onImageOutputChange: vi.fn(),
+    });
+    const radiogroup = view.host.querySelector('[role="radiogroup"]');
+    const switchBtn = view.host.querySelector('[role="switch"]');
+    expect(radiogroup).not.toBeNull();
+    expect(switchBtn).not.toBeNull();
+    expect(radiogroup!.contains(switchBtn!)).toBe(false);
+    expect(radiogroup!.querySelectorAll('[role="radio"]').length).toBe(4);
+    view.unmount();
+
+    // When onSourceModeChange is omitted, no radiogroup should wrap the switch.
+    const switchOnly = renderComposer({
+      onSourceModeChange: undefined,
+      imageOutput: true,
+      onImageOutputChange: vi.fn(),
+    });
+    expect(switchOnly.host.querySelector('[role="radiogroup"]')).toBeNull();
+    expect(switchOnly.host.querySelector('[role="switch"]')).not.toBeNull();
+    switchOnly.unmount();
+  });
+
+  it('sets combobox semantics on #chat-input and clamps out-of-range paletteIdx (FILE-16-04)', () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const view = renderComposer({ input: '/' });
+    const textarea = view.host.querySelector('#chat-input') as HTMLTextAreaElement;
+    expect(textarea.getAttribute('role')).toBe('combobox');
+    expect(textarea.getAttribute('aria-haspopup')).toBe('listbox');
+    expect(textarea.getAttribute('aria-autocomplete')).toBe('list');
+    expect(textarea.getAttribute('aria-expanded')).toBe('true');
+    expect(textarea.getAttribute('aria-controls')).toBe('cmd-palette');
+    expect(textarea.getAttribute('aria-activedescendant')).toBe('cmd-opt-0');
+
+    // Out-of-bounds paletteIdx passed to handlePaletteKey clamps safely.
+    const setInput = vi.fn();
+    const ctx: PaletteKeyContext = {
+      input: '/cl',
+      matches: [findCmd('/clear')],
+      paletteIdx: 99,
+      setPaletteIdx: vi.fn(),
+      setPaletteDismissed: vi.fn(),
+      setInput,
+      send: vi.fn(),
+    };
+    const { event } = makeKeyEvent('Tab');
+    expect(handlePaletteKey(event, ctx)).toBe(true);
+    expect(setInput).toHaveBeenCalledWith('/clear');
+    view.unmount();
+  });
+
+  it('syncs textarea height on programmatic updates, button send, and aborted Enter (FILE-16-01)', () => {
+    let mockScrollHeight = 120;
+    const view = renderComposer({ input: '' });
+    const textarea = view.host.querySelector('#chat-input') as HTMLTextAreaElement;
+    Object.defineProperty(textarea, 'scrollHeight', {
+      configurable: true,
+      get: () => mockScrollHeight,
+    });
+
+    // Programmatic update expands height (capped at 160px).
+    mockScrollHeight = 240;
+    view.rerender({ input: 'Line 1\nLine 2\nLine 3\nLine 4' });
+    expect(textarea.style.height).toBe('160px');
+
+    // Enter when send() aborts (does not clear input) must NOT collapse height to 'auto'.
+    const abortSend = vi.fn();
+    view.rerender({ input: 'Line 1\nLine 2\nLine 3\nLine 4', send: abortSend });
+    const enterEvt = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    act(() => { textarea.dispatchEvent(enterEvt); });
+    expect(abortSend).toHaveBeenCalledTimes(1);
+    expect(textarea.style.height).toBe('160px');
+
+    // Clearing input (e.g. after Send button click) resets height back to 'auto'.
+    mockScrollHeight = 40;
+    view.rerender({ input: '' });
+    expect(textarea.style.height).toBe('auto');
+    view.unmount();
+  });
+
+  it('dismisses SlashPalette when clicking a no-argument command (FILE-16-03 already handled)', () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const Harness: React.FC = () => {
+      const [input, setInput] = useState('/cl');
+      return React.createElement(ChatComposer, {
+        input,
+        setInput,
+        send: vi.fn(),
+        cancelTask: vi.fn(),
+        isGenerating: false,
+        hasDraftPlan: false,
+        activeSourceCount: 0,
+        sourceMode: 'auto',
+        customCommands: [],
+        customModel: '',
+        modelEntries: [],
+      });
+    };
+
+    act(() => { root.render(React.createElement(Harness)); });
+    const opt = host.querySelector('#cmd-opt-0') as HTMLElement;
+    expect(opt).not.toBeNull();
+    act(() => { opt.click(); });
+    expect((host.querySelector('#chat-input') as HTMLTextAreaElement).value).toBe('/clear');
+    expect(host.querySelector('#cmd-palette')).toBeNull();
+    act(() => { root.unmount(); });
+  });
+
+  it('wraps ChatComposer in React.memo and guards ModelRefreshFooter spinner with motion-reduce (XC-16-06, XC13-11)', async () => {
+    expect((ChatComposer as unknown as { $$typeof?: symbol }).$$typeof).toBe(Symbol.for('react.memo'));
+
+    let resolveRefresh!: () => void;
+    const onRefreshModels = vi.fn(() => new Promise<void>((res) => { resolveRefresh = res; }));
+    const view = renderComposer({
+      customModel: 'gpt-4o',
+      modelEntries: [{ provider: 'byok', group: 'OpenAI', model: 'gpt-4o' }],
+      onRefreshModels,
+    });
+
+    const modelTrigger = view.host.querySelector<HTMLButtonElement>(
+      '[data-model-select-trigger="true"], button[aria-haspopup="listbox"]',
+    );
+    expect(modelTrigger).not.toBeNull();
+    act(() => { modelTrigger!.click(); });
+
+    const refreshBtn = Array.from(view.host.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Refresh Models'),
+    );
+    expect(refreshBtn).toBeDefined();
+    act(() => { refreshBtn!.click(); });
+
+    const spinner = view.host.querySelector('.animate-spin');
+    expect(spinner).not.toBeNull();
+    expect(spinner!.getAttribute('class')).toContain('motion-reduce:animate-none');
+
+    await act(async () => {
+      resolveRefresh();
+      await Promise.resolve();
+    });
+    view.unmount();
+  });
+});

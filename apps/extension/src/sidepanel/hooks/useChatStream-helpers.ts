@@ -296,3 +296,80 @@ export function reconcileUserMessageIds(
   });
   return changed ? next : null;
 }
+
+function isPendingPlanMessage(m: ChatMessage): boolean {
+  const status = m.plan?.status;
+  return status === 'draft' || status === 'refining' || status === 'loading' || status === 'failed';
+}
+
+export function mergeLoadedChatHistory(loaded: ChatMessage[], existing: ChatMessage[]): ChatMessage[] {
+  const seenIds = new Set(loaded.map((m) => m.id));
+  const preserved: ChatMessage[] = [];
+  for (const m of existing) {
+    if (seenIds.has(m.id)) continue;
+    if (m.streaming || m.queued || isPendingPlanMessage(m)) {
+      seenIds.add(m.id);
+      preserved.push(m);
+    }
+  }
+  return preserved.length > 0 ? [...loaded, ...preserved] : loaded;
+}
+
+export function parseRerunUserMessage(message: ChatMessage): {
+  questionText: string;
+  forcePageContext: boolean;
+  imageDataUrl?: string;
+} {
+  const rawText = message.text || '';
+  const forcePageContext = PAGE_PREFIX_RE.test(rawText);
+  const questionText = rawText.replace(PAGE_PREFIX_RE, '');
+  const imageDataUrl = message.images?.[0];
+  return {
+    questionText,
+    forcePageContext,
+    ...(imageDataUrl ? { imageDataUrl } : {}),
+  };
+}
+
+export function clearThinkingIfSet(setThinkingStatus: SetStringMapFn, chatId: string): void {
+  setThinkingStatus((prev) => (prev[chatId] ? { ...prev, [chatId]: '' } : prev));
+}
+
+export function safeDisconnectPort(port: chrome.runtime.Port): void {
+  try { port.disconnect(); } catch { /* already disconnected */ }
+}
+
+export function normalizeHistoryMessages(raw: unknown[]): ChatMessage[] {
+  if (raw.length === 0) return [];
+  return (raw as ChatMessage[]).map((m) =>
+    m.role === 'system' && typeof m.text === 'string' && m.text.startsWith('⚠️ ') && !m.error
+      ? { ...m, error: m.text.slice(2).trim() }
+      : m
+  );
+}
+
+export function findPriorQuestion(list: ChatMessage[], assistantId: string): ChatMessage | null {
+  const idx = list.findIndex((m) => m.id === assistantId);
+  if (idx === -1) return null;
+  for (let q = idx - 1; q >= 0; q--) {
+    if (list[q].role === 'user') return list[q];
+  }
+  return null;
+}
+
+export function truncateChatMessages(setMessages: SetMessagesFn, chatId: string, fromId: string): void {
+  setMessages((prev) => {
+    const list = prev[chatId] || [];
+    const idx = list.findIndex((m) => m.id === fromId);
+    return idx === -1 ? prev : { ...prev, [chatId]: list.slice(0, idx) };
+  });
+}
+
+export function truncateErrorMessage(res: Record<string, unknown> | undefined): string {
+  if (res?.found === false) {
+    return 'That message is no longer in the saved history — reopen the chat and try again.';
+  }
+  return typeof res?.error === 'string' && res.error
+    ? res.error
+    : 'Could not update saved chat history — try again.';
+}

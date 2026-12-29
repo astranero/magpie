@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { shouldRestoreScroll } from '../../../lib/scroll-restore';
 import { ChatMessage } from '../../types';
 
@@ -56,7 +56,48 @@ function useScrollRestoration(
   return restoredScroll;
 }
 
+const SMOOTH_SCROLL_GUARD_MS = 1000;
+
+function useProgrammaticScrollGuard(scrollBox: React.RefObject<HTMLDivElement>) {
+  const activeRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clear = useCallback(() => {
+    activeRef.current = false;
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const start = useCallback(() => {
+    clear();
+    activeRef.current = true;
+    timerRef.current = setTimeout(clear, SMOOTH_SCROLL_GUARD_MS);
+  }, [clear]);
+
+  useEffect(() => {
+    const el = scrollBox.current;
+    if (!el) return () => { clear(); };
+    const cancel = () => clear();
+    el.addEventListener('wheel', cancel, { passive: true });
+    el.addEventListener('touchstart', cancel, { passive: true });
+    el.addEventListener('pointerdown', cancel, { passive: true });
+    el.addEventListener('scrollend', cancel);
+    return () => {
+      el.removeEventListener('wheel', cancel);
+      el.removeEventListener('touchstart', cancel);
+      el.removeEventListener('pointerdown', cancel);
+      el.removeEventListener('scrollend', cancel);
+      clear();
+    };
+  }, [scrollBox, clear]);
+
+  return { activeRef, start, clear };
+}
+
 function useAutoScrollOnMessages(params: {
+  activeChatId: string;
   messages: ChatMessage[];
   instantScroll: boolean;
   restoredScroll: React.MutableRefObject<boolean>;
@@ -66,6 +107,7 @@ function useAutoScrollOnMessages(params: {
   setShowJumpToBottom: (v: boolean) => void;
 }) {
   const {
+    activeChatId,
     messages,
     instantScroll,
     restoredScroll,
@@ -87,7 +129,56 @@ function useAutoScrollOnMessages(params: {
     if (!isNearBottomRef.current) return;
     const behavior: ScrollBehavior = prefersReducedMotion() || instantScroll ? 'auto' : 'smooth';
     msgEnd.current?.scrollIntoView({ behavior });
-  }, [messages, instantScroll, restoredScroll, isNearBottomRef, lastUserMsgIdRef, msgEnd, setShowJumpToBottom]);
+  }, [activeChatId, messages, instantScroll, restoredScroll, isNearBottomRef, lastUserMsgIdRef, msgEnd, setShowJumpToBottom]);
+}
+
+function useChatSwitchReset(params: {
+  activeChatId: string;
+  scrollPosRef?: React.MutableRefObject<number | null>;
+  clearSmoothGuard: () => void;
+  isNearBottomRef: React.MutableRefObject<boolean>;
+  lastUserMsgIdRef: React.MutableRefObject<string | null>;
+  setShowJumpToBottom: (v: boolean) => void;
+}) {
+  const {
+    activeChatId,
+    scrollPosRef,
+    clearSmoothGuard,
+    isNearBottomRef,
+    lastUserMsgIdRef,
+    setShowJumpToBottom,
+  } = params;
+  const prevChatIdRef = useRef(activeChatId);
+
+  useEffect(() => {
+    if (prevChatIdRef.current === activeChatId) return;
+    prevChatIdRef.current = activeChatId;
+    if (scrollPosRef) scrollPosRef.current = null;
+    clearSmoothGuard();
+    isNearBottomRef.current = true;
+    setShowJumpToBottom(false);
+    lastUserMsgIdRef.current = null;
+  }, [activeChatId, scrollPosRef, clearSmoothGuard, isNearBottomRef, lastUserMsgIdRef, setShowJumpToBottom]);
+}
+
+function useScrollToBottomHandle(params: {
+  scrollToBottomRef?: React.MutableRefObject<(() => void) | null>;
+  clearSmoothGuard: () => void;
+  isNearBottomRef: React.MutableRefObject<boolean>;
+  msgEnd: React.RefObject<HTMLDivElement>;
+  setShowJumpToBottom: (v: boolean) => void;
+}) {
+  const { scrollToBottomRef, clearSmoothGuard, isNearBottomRef, msgEnd, setShowJumpToBottom } = params;
+  useEffect(() => {
+    if (!scrollToBottomRef) return;
+    scrollToBottomRef.current = () => {
+      clearSmoothGuard();
+      isNearBottomRef.current = true;
+      setShowJumpToBottom(false);
+      msgEnd.current?.scrollIntoView({ behavior: 'instant' });
+    };
+    return () => { scrollToBottomRef.current = null; };
+  }, [scrollToBottomRef, clearSmoothGuard, isNearBottomRef, msgEnd, setShowJumpToBottom]);
 }
 
 /** Smart auto-scroll, tab-switch scroll restoration, and Jump-to-latest state. */
@@ -99,18 +190,27 @@ export function useChatScroll(params: UseChatScrollParams) {
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
   const lastUserMsgIdRef = useRef<string | null>(null);
   const restoredScroll = useScrollRestoration(scrollBox, msgEnd, params.isActive, scrollPosRef);
+  const smoothGuard = useProgrammaticScrollGuard(scrollBox);
 
-  useEffect(() => {
-    if (!scrollToBottomRef) return;
-    scrollToBottomRef.current = () => {
-      isNearBottomRef.current = true;
-      setShowJumpToBottom(false);
-      msgEnd.current?.scrollIntoView({ behavior: 'instant' });
-    };
-    return () => { scrollToBottomRef.current = null; };
-  }, [scrollToBottomRef]);
+  useScrollToBottomHandle({
+    scrollToBottomRef,
+    clearSmoothGuard: smoothGuard.clear,
+    isNearBottomRef,
+    msgEnd,
+    setShowJumpToBottom,
+  });
+
+  useChatSwitchReset({
+    activeChatId,
+    scrollPosRef,
+    clearSmoothGuard: smoothGuard.clear,
+    isNearBottomRef,
+    lastUserMsgIdRef,
+    setShowJumpToBottom,
+  });
 
   useAutoScrollOnMessages({
+    activeChatId,
     messages: params.messages,
     instantScroll: !!generating[activeChatId] || !!researching[activeProjectId],
     restoredScroll,
@@ -120,16 +220,14 @@ export function useChatScroll(params: UseChatScrollParams) {
     setShowJumpToBottom,
   });
 
-  useEffect(() => {
-    isNearBottomRef.current = true;
-    setShowJumpToBottom(false);
-    lastUserMsgIdRef.current = null;
-  }, [activeChatId]);
-
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
     if (scrollPosRef) scrollPosRef.current = el.scrollTop;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 90;
+    if (smoothGuard.activeRef.current) {
+      if (nearBottom) smoothGuard.clear();
+      else return;
+    }
     isNearBottomRef.current = nearBottom;
     setShowJumpToBottom(prev => (prev === !nearBottom ? prev : !nearBottom));
   };
@@ -137,7 +235,9 @@ export function useChatScroll(params: UseChatScrollParams) {
   const jumpToLatest = () => {
     isNearBottomRef.current = true;
     setShowJumpToBottom(false);
-    msgEnd.current?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+    const reduced = prefersReducedMotion();
+    if (!reduced) smoothGuard.start();
+    msgEnd.current?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth' });
   };
 
   return { msgEnd, scrollBox, showJumpToBottom, handleScroll, jumpToLatest };

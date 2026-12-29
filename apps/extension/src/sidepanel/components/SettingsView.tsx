@@ -1,4 +1,6 @@
 import React, { useEffect, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
+import '../../i18n';
 import { Section } from './Section';
 import { AppearanceSection } from './settings/AppearanceSection';
 import { CopilotSSOSection } from './settings/CopilotSSOSection';
@@ -86,6 +88,7 @@ function toStorageProps(props: SettingsViewProps): StorageSectionProps {
 }
 
 function ModelConnectGroup({ props }: { props: SettingsViewProps }) {
+  const { t } = useTranslation();
   return (
     <>
       <SectionGroupHeader
@@ -95,8 +98,8 @@ function ModelConnectGroup({ props }: { props: SettingsViewProps }) {
       <ProviderSection {...toProviderProps(props)} />
       <Section
         id="copilot"
-        title="GitHub Copilot"
-        subtitle="Sign in with your enterprise GitHub account. Set your enterprise URL below if using GHES."
+        title={t('settings.copilot')}
+        subtitle={t('settings.copilotSub')}
         defaultOpen={true}
       >
         <CopilotSSOSection

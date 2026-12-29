@@ -1,5 +1,15 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildProbeHeaders, checkClis, isLoopbackCompanionUrl } from '../cli-check';
+import {
+  buildProbeHeaders,
+  checkClis,
+  isLoopbackCompanionUrl,
+  useAvailableClis,
+} from '../cli-check';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe('cli-check companionToken loopback restriction (FILE39-04)', () => {
   let tokenValue: unknown = 'super-secret-companion-token';
@@ -91,5 +101,152 @@ describe('cli-check companionToken loopback restriction (FILE39-04)', () => {
     expect(await checkClis('file://localhost/etc/passwd')).toEqual([]);
     expect(await checkClis('not a valid url')).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('checkClis timeout/abort and useAvailableClis companionToken reactivity (FILE39-05, FILE39-06)', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const origChrome = (globalThis as { chrome?: unknown }).chrome;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    (globalThis as { chrome?: unknown }).chrome = origChrome;
+  });
+
+  it('aborts a hanging checkClis fetch after the 3s timeout', async () => {
+    vi.useFakeTimers();
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        local: {
+          get: vi.fn().mockResolvedValue({}),
+        },
+      },
+    };
+
+    let capturedSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn().mockImplementation(
+      (_url: string, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          capturedSignal = init?.signal ?? undefined;
+          capturedSignal?.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = checkClis('http://localhost:3920/mcp');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal!.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(capturedSignal!.aborted).toBe(true);
+    expect(await pending).toEqual([]);
+  });
+
+  it('aborts in-flight fetch on unmount and re-probes when companionToken changes in chrome.storage.local', async () => {
+    let token = '';
+    const listeners = new Set<
+      (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void
+    >();
+
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        local: {
+          get: vi.fn().mockImplementation(async () => (token ? { companionToken: token } : {})),
+        },
+        onChanged: {
+          addListener: vi.fn((fn) => listeners.add(fn)),
+          removeListener: vi.fn((fn) => listeners.delete(fn)),
+        },
+      },
+    };
+
+    const signals: Array<AbortSignal | undefined> = [];
+    const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      signals.push(init?.signal ?? undefined);
+      const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
+      if (auth === 'Bearer fresh-token') {
+        return {
+          ok: true,
+          json: async () => ({
+            result: { content: [{ text: JSON.stringify({ claude: true, agy: true }) }] },
+          }),
+        };
+      }
+      return { ok: false, status: 401 };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let latestClis: string[] = [];
+    const Harness: React.FC<{ url: string }> = ({ url }) => {
+      latestClis = useAvailableClis(url);
+      return React.createElement('div', null, latestClis.join(','));
+    };
+
+    await act(async () => {
+      root.render(React.createElement(Harness, { url: 'http://localhost:3920/mcp' }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latestClis).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Unrelated storage key or non-local area should NOT re-probe.
+    await act(async () => {
+      for (const fn of listeners) {
+        fn({ otherKey: { newValue: 'x' } }, 'local');
+        fn({ companionToken: { newValue: 'sync-ignored' } }, 'sync');
+      }
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Updating companionToken in local storage triggers a re-probe with the new token.
+    token = 'fresh-token';
+    await act(async () => {
+      for (const fn of listeners) {
+        fn({ companionToken: { oldValue: '', newValue: 'fresh-token' } }, 'local');
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(latestClis).toEqual(['claude', 'agy']);
+
+    // Now start a hanging probe by changing URL, then unmount and confirm its AbortSignal aborts.
+    let hangingSignal: AbortSignal | undefined;
+    fetchMock.mockImplementationOnce(
+      (_url: string, init?: RequestInit) =>
+        new Promise(() => {
+          hangingSignal = init?.signal ?? undefined;
+        }),
+    );
+    await act(async () => {
+      root.render(React.createElement(Harness, { url: 'http://127.0.0.1:3920/mcp' }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(hangingSignal).toBeDefined();
+    expect(hangingSignal!.aborted).toBe(false);
+
+    act(() => {
+      root.unmount();
+    });
+    expect(hangingSignal!.aborted).toBe(true);
+    expect(listeners.size).toBe(0);
   });
 });

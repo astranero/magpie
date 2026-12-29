@@ -49,5 +49,74 @@ describe('sidepanel/index.css Tailwind v3 build hygiene (XC-14-01)', () => {
     expect(out).toContain('.slide-in-from-top-2');
     expect(out).toContain('.slide-in-from-bottom-2');
     expect(out).toContain('.no-scrollbar');
+  }, 15_000);
+});
+
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  const sn = s / 100;
+  const ln = l / 100;
+  const k = (n: number) => (n + h / 30) % 12;
+  const a = sn * Math.min(ln, 1 - ln);
+  const f = (n: number) => ln - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1));
+  return [f(0), f(8), f(4)];
+}
+
+function compositeRgb(
+  fg: [number, number, number],
+  alpha: number,
+  bg: [number, number, number],
+): [number, number, number] {
+  return [
+    fg[0] * alpha + bg[0] * (1 - alpha),
+    fg[1] * alpha + bg[1] * (1 - alpha),
+    fg[2] * alpha + bg[2] * (1 - alpha),
+  ];
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const lin = (c: number) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+function contrastRatio(a: [number, number, number], b: [number, number, number]): number {
+  const l1 = relativeLuminance(a);
+  const l2 = relativeLuminance(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function parseHslVar(block: string, varName: string): [number, number, number] {
+  const m = block.match(new RegExp(`${varName}:\\s*([\\d.]+)\\s+([\\d.]+)%\\s+([\\d.]+)%`));
+  expect(m, `Expected ${varName} HSL token in .ghibli`).not.toBeNull();
+  return hslToRgb(Number(m![1]), Number(m![2]), Number(m![3]));
+}
+
+describe('sidepanel/index.css Ghibli contrast & magpie eye theming (XC-14-XC14-02, FILE-26-FILE-26-8)', () => {
+  it('XC-14-XC14-02: .ghibli --primary and --destructive meet WCAG 2.1 AA (>= 4.5:1) over sky and meadow gradients', () => {
+    const css = readFileSync(indexCssPath, 'utf8');
+    const ghibliBlock = css.match(/\.ghibli\s*\{([\s\S]*?)\n\s*\}/)?.[1] ?? '';
+    expect(ghibliBlock.length).toBeGreaterThan(0);
+
+    const bg = parseHslVar(ghibliBlock, '--background');
+    const primary = parseHslVar(ghibliBlock, '--primary');
+    const primaryFg = parseHslVar(ghibliBlock, '--primary-foreground');
+    const destructive = parseHslVar(ghibliBlock, '--destructive');
+    const destructiveFg = parseHslVar(ghibliBlock, '--destructive-foreground');
+
+    const skyOverlay = compositeRgb(hslToRgb(203, 62, 82), 0.75, bg);
+    const meadowOverlay = compositeRgb(hslToRgb(140, 38, 74), 0.5, bg);
+
+    expect(contrastRatio(primary, skyOverlay)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(primary, meadowOverlay)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(primary, primaryFg)).toBeGreaterThanOrEqual(4.5);
+
+    expect(contrastRatio(destructive, skyOverlay)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(destructive, meadowOverlay)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(destructive, destructiveFg)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('FILE-26-FILE-26-8: defines .magpie-eye with --background default and --ink-panel inside .ink-panel', () => {
+    const css = readFileSync(indexCssPath, 'utf8');
+    expect(css).toMatch(/\.magpie-eye\s*\{\s*fill:\s*hsl\(var\(--background\)\);/);
+    expect(css).toMatch(/\.ink-panel\s+\.magpie-eye\s*\{\s*fill:\s*hsl\(var\(--ink-panel\)\);/);
   });
 });

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { SlashCommand } from '../../lib/commands';
 import { ChatMessage, LocalDocument, QuizQuestion, ResearchPlan, ResolvedCitation } from '../types';
 import { ChatComposer, type ChatComposerProps } from './chat/ChatComposer';
@@ -95,7 +95,8 @@ export interface ChatViewProps {
 function buildTimelineProps(
   props: ChatViewProps,
   scroll: ReturnType<typeof useChatScroll>,
-  onZoomImage: (src: string) => void
+  onZoomImage: (src: string) => void,
+  onPickFollowUp: (question: string) => void,
 ): ChatTimelineProps {
   return {
     messages: props.messages,
@@ -113,7 +114,7 @@ function buildTimelineProps(
     onScroll: scroll.handleScroll,
     onJumpToLatest: scroll.jumpToLatest,
     onPickStarter: props.setInput,
-    onPickFollowUp: q => { props.setInput(q); requestAnimationFrame(() => props.send()); },
+    onPickFollowUp,
     onCancelTask: props.cancelTask,
     resolveCitations: props.resolveCitations,
     onStartPlan: props.onStartPlan,
@@ -161,11 +162,30 @@ function buildComposerProps(props: ChatViewProps, activeSourceCount: number): Ch
 
 export const ChatView: React.FC<ChatViewProps> = (props) => {
   const [zoomImage, setZoomImage] = useState<string | null>(null);
-  const { customUrl = '', onRefreshModels } = props;
+  const { isActive = false, onRefreshModels } = props;
+  const lastRefreshedFnRef = useRef<(() => Promise<void>) | null>(null);
+  const sendRef = useRef(props.send);
+  sendRef.current = props.send;
 
+  // Only auto-refresh models while ChatView is visible (never while hidden in
+  // Settings as the user types URL/key characters) and only once per callback
+  // identity (settings hydration / committed provider change).
   useEffect(() => {
-    if (onRefreshModels) onRefreshModels().catch(() => {});
-  }, [customUrl, onRefreshModels]);
+    if (!isActive || !onRefreshModels) return;
+    if (lastRefreshedFnRef.current === onRefreshModels) return;
+    lastRefreshedFnRef.current = onRefreshModels;
+    onRefreshModels().catch(() => {});
+  }, [isActive, onRefreshModels]);
+
+  const handlePickFollowUp = (question: string) => {
+    if (!question.trim()) return;
+    if (props.onRunCommand) {
+      props.onRunCommand(question);
+      return;
+    }
+    props.setInput(question);
+    requestAnimationFrame(() => sendRef.current());
+  };
 
   const scroll = useChatScroll({
     messages: props.messages,
@@ -173,7 +193,7 @@ export const ChatView: React.FC<ChatViewProps> = (props) => {
     activeProjectId: props.activeProjectId,
     generating: props.generating,
     researching: props.researching,
-    isActive: props.isActive ?? false,
+    isActive,
     scrollPosRef: props.scrollPosRef,
     scrollToBottomRef: props.scrollToBottomRef,
   });
@@ -191,7 +211,7 @@ export const ChatView: React.FC<ChatViewProps> = (props) => {
         onTogglePageContext={props.onTogglePageContext}
         onClearChat={props.clearChat}
       />
-      <ChatTimeline {...buildTimelineProps(props, scroll, setZoomImage)} />
+      <ChatTimeline {...buildTimelineProps(props, scroll, setZoomImage, handlePickFollowUp)} />
       <ChatComposer {...buildComposerProps(props, activeSourceCount)} />
     </div>
   );

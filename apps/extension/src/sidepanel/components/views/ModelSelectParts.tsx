@@ -96,6 +96,9 @@ export function useModelDropdownState(
     return () => clearTimeout(timer);
   }, [open]);
   useEffect(() => { setActive(0); }, [query]);
+  useEffect(() => {
+    setActive(a => (options.length === 0 ? 0 : Math.min(a, options.length - 1)));
+  }, [options.length]);
   useOutsideClick(rootRef, open, closeOnOutside);
   useEffect(() => {
     listRef.current?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' });
@@ -142,13 +145,16 @@ export const ModelSelectTrigger: React.FC<{
 }) => {
   const showBadge = variant === 'pill' && badge && activeEntry;
   const iconSize = variant === 'pill' || compact ? 11 : 14;
+  const accessibleLabel = ariaLabel
+    ? (displayLabel ? `${ariaLabel}: ${displayLabel}` : ariaLabel)
+    : undefined;
   return (
     <button
       type="button"
       data-model-select-trigger="true"
       aria-haspopup="listbox"
       aria-expanded={open}
-      aria-label={ariaLabel || placeholder}
+      aria-label={accessibleLabel}
       onClick={onToggle}
       className={getTriggerClassName(variant, compact)}
     >
@@ -236,6 +242,11 @@ function isFromListOrSearch(e: React.KeyboardEvent, searchRef?: RefObject<HTMLIn
   return Boolean((e.target as Element | null)?.closest?.('[role="listbox"]'));
 }
 
+function stepClampedIndex(current: number, delta: number, count: number): number {
+  const clamped = Math.min(Math.max(current, 0), count - 1);
+  return Math.min(Math.max(clamped + delta, 0), count - 1);
+}
+
 function handleDropdownKeyDown(e: React.KeyboardEvent, ctx: DropdownKeyContext): void {
   if (isImeComposing(e)) return; // searching by a CJK model name
   if (e.key === 'Escape') {
@@ -243,13 +254,14 @@ function handleDropdownKeyDown(e: React.KeyboardEvent, ctx: DropdownKeyContext):
     ctx.onClose();
     return;
   }
-  if (e.key === 'ArrowDown' && isFromListOrSearch(e, ctx.searchRef)) {
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && isFromListOrSearch(e, ctx.searchRef)) {
     e.preventDefault();
-    if (ctx.options.length > 0) ctx.setActive(a => Math.min(a + 1, ctx.options.length - 1));
-  } else if (e.key === 'ArrowUp' && isFromListOrSearch(e, ctx.searchRef)) {
-    e.preventDefault();
-    if (ctx.options.length > 0) ctx.setActive(a => Math.max(a - 1, 0));
-  } else if (e.key === 'Enter' && isFromSearchInput(e, ctx.searchRef)) {
+    if (ctx.options.length === 0) return;
+    const delta = e.key === 'ArrowDown' ? 1 : -1;
+    ctx.setActive(a => stepClampedIndex(a, delta, ctx.options.length));
+    return;
+  }
+  if (e.key === 'Enter' && isFromSearchInput(e, ctx.searchRef)) {
     e.preventDefault();
     if (ctx.options[ctx.active]) ctx.onPick(ctx.options[ctx.active]);
   }

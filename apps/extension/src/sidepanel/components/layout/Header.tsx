@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Edit2, Trash2, PanelRightClose } from 'lucide-react';
-import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '../../../components/ui/select';
 import { Project, View } from '../../types';
 import { isImeComposing } from '../../../lib/ime';
 import { MagpieMark } from '../BrandMark';
@@ -42,25 +42,40 @@ const SettingsHeader: React.FC = () => (
 
 const ProjectRenameInput: React.FC<{
   defaultValue: string;
-  onSubmit: (val: string) => void;
+  onSubmit: (val: string, restoreFocus: boolean) => void;
   onCancel: () => void;
-}> = ({ defaultValue, onSubmit, onCancel }) => (
-  <input
-    autoFocus
-    type="text"
-    className="flex h-8 w-full rounded-lg border border-primary/50 bg-background px-2.5 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/15"
-    defaultValue={defaultValue}
-    onBlur={e => onSubmit(e.target.value)}
-    dir="auto"
-    onKeyDown={e => {
-      // Enter while an IME is composing confirms a candidate, not the
-      // rename — submitting there saves a half-typed workspace name.
-      if (isImeComposing(e)) return;
-      if (e.key === 'Enter') onSubmit(e.currentTarget.value);
-      if (e.key === 'Escape') onCancel();
-    }}
-  />
-);
+}> = ({ defaultValue, onSubmit, onCancel }) => {
+  const settledRef = useRef(false);
+  return (
+    <input
+      autoFocus
+      type="text"
+      aria-label="Workspace name"
+      className="flex h-8 w-full rounded-lg border border-primary/50 bg-background px-2.5 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/15"
+      defaultValue={defaultValue}
+      onBlur={e => {
+        if (settledRef.current) return;
+        onSubmit(e.target.value, false);
+      }}
+      dir="auto"
+      onKeyDown={e => {
+        // Enter while an IME is composing confirms a candidate, not the
+        // rename — submitting there saves a half-typed workspace name.
+        if (isImeComposing(e)) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          settledRef.current = true;
+          onSubmit(e.currentTarget.value, true);
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          settledRef.current = true;
+          onCancel();
+        }
+      }}
+    />
+  );
+};
 
 const DeleteWorkspaceButton: React.FC<{
   confirming: boolean;
@@ -87,6 +102,7 @@ const WorkspacePickerBar: React.FC<{
   activeTitle?: string;
   projects: Project[];
   confirmDelete: boolean;
+  renameBtnRef: React.RefObject<HTMLButtonElement>;
   onSelectProject: (val: string) => void;
   onCreateProject: () => void;
   onStartRename: () => void;
@@ -96,6 +112,7 @@ const WorkspacePickerBar: React.FC<{
   activeTitle,
   projects,
   confirmDelete,
+  renameBtnRef,
   onSelectProject,
   onCreateProject,
   onStartRename,
@@ -110,8 +127,8 @@ const WorkspacePickerBar: React.FC<{
         else onSelectProject(val as string);
       }}
     >
-      <SelectTrigger className="h-8 border-none shadow-none bg-transparent hover:bg-transparent focus:ring-0 p-0 px-2 truncate w-full text-sm font-semibold">
-        <SelectValue placeholder="Select a workspace…">
+      <SelectTrigger className="h-8 border-none shadow-none bg-transparent hover:bg-transparent focus:ring-0 p-0 px-2 min-w-0 w-full text-sm font-semibold">
+        <SelectValue placeholder="Select a workspace…" className="min-w-0 truncate block">
           {activeTitle || 'Select a workspace…'}
         </SelectValue>
       </SelectTrigger>
@@ -125,6 +142,7 @@ const WorkspacePickerBar: React.FC<{
     </Select>
     {activeProjectId && (
       <button
+        ref={renameBtnRef}
         type="button"
         className="text-muted-foreground hover:text-primary shrink-0 p-2 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={onStartRename}
@@ -141,6 +159,16 @@ const WorkspacePickerBar: React.FC<{
 );
 
 export const Header: React.FC<HeaderProps> = (props) => {
+  const renameBtnRef = useRef<HTMLButtonElement>(null);
+  const restoreFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (!props.editingProjectId && restoreFocusRef.current) {
+      restoreFocusRef.current = false;
+      renameBtnRef.current?.focus();
+    }
+  }, [props.editingProjectId]);
+
   if (props.view === 'settings') return <SettingsHeader />;
   const activeTitle = props.projects.find(p => p.id === props.activeProjectId)?.title;
   return (
@@ -149,8 +177,14 @@ export const Header: React.FC<HeaderProps> = (props) => {
       {props.editingProjectId ? (
         <ProjectRenameInput
           defaultValue={activeTitle || ''}
-          onSubmit={props.handleProjectRenameSubmit}
-          onCancel={() => props.setEditingProjectId('')}
+          onSubmit={(val, restoreFocus) => {
+            restoreFocusRef.current = restoreFocus;
+            props.handleProjectRenameSubmit(val);
+          }}
+          onCancel={() => {
+            restoreFocusRef.current = true;
+            props.setEditingProjectId('');
+          }}
         />
       ) : (
         <WorkspacePickerBar
@@ -158,6 +192,7 @@ export const Header: React.FC<HeaderProps> = (props) => {
           activeTitle={activeTitle}
           projects={props.projects}
           confirmDelete={props.confirmDeleteProjectId === props.activeProjectId}
+          renameBtnRef={renameBtnRef}
           onSelectProject={props.setActiveProjectId}
           onCreateProject={props.createNewProject}
           onStartRename={() => props.setEditingProjectId(props.activeProjectId)}

@@ -16,9 +16,10 @@ export type ProviderCatalog = ReturnType<typeof useProviderCatalogState>;
 
 export const DEFAULT_CUSTOM_URL = 'https://openrouter.ai/api/v1';
 
-const SETTINGS_STORAGE_KEYS = [
+export const SETTINGS_STORAGE_KEYS = [
   'driveFolderName', 'customUrl', 'customKey', 'customModel', 'customModels',
   'visionModel', 'classificationModel', 'autoLinkCaptures', 'includePageContext',
+  'chatSourceMode', 'chatImageOutput',
   'syncResearchSources', 'routeChatThroughCli', 'cliCommandTemplate',
   'localMcpCompanionUrl', 'enterpriseGitHubUrl', 'activeProvider',
   'copilotModels', 'copilotApiBase', 'byokModels', 'byokUrl', 'byokKey',
@@ -212,7 +213,7 @@ export function buildModelEntries(slice: ModelCatalogSlice): ModelEntryItem[] {
   }));
 }
 
-function activateProviderModelAction(
+export function activateProviderModelAction(
   cat: ProviderCatalog,
   provider: ActiveProvider,
   model: string,
@@ -227,9 +228,13 @@ function activateProviderModelAction(
     chrome.storage.local.set({ activeProvider: 'copilot', customUrl: base, customKey: '__copilot_sso__', customModel: model, customModels: cat.copilotModels });
     return;
   }
-  const url = cat.byokUrl || cat.customUrl;
-  const key = useCustomKeyFallback ? (cat.byokKey || cat.customKey) : cat.byokKey;
-  const models = useCustomKeyFallback ? (cat.byokModels.length ? cat.byokModels : cat.customModels) : cat.byokModels;
+  const isCopilotCustom = cat.customKey === '__copilot_sso__';
+  const safeCustomKey = isCopilotCustom ? '' : cat.customKey;
+  const safeCustomUrl = isCopilotCustom ? DEFAULT_CUSTOM_URL : (cat.customUrl || DEFAULT_CUSTOM_URL);
+  const url = cat.byokUrl || safeCustomUrl;
+  const key = useCustomKeyFallback ? (cat.byokKey || safeCustomKey) : cat.byokKey;
+  const fallbackModels = isCopilotCustom ? [] : cat.customModels;
+  const models = useCustomKeyFallback ? (cat.byokModels.length ? cat.byokModels : fallbackModels) : cat.byokModels;
   cat.setActiveProvider('byok');
   cat.setCustomUrl(url);
   cat.setCustomKey(key);
@@ -287,7 +292,7 @@ export async function refreshByokCatalog(
   return true;
 }
 
-function applyFetchedCustomModels(models: string[], cat: ProviderCatalog): void {
+export function applyFetchedCustomModels(models: string[], cat: ProviderCatalog): void {
   cat.setCustomModels(models);
   if (cat.customKey !== '__copilot_sso__') {
     cat.setByokModels(models);
@@ -301,8 +306,12 @@ function applyFetchedCustomModels(models: string[], cat: ProviderCatalog): void 
     chrome.storage.local.set({ customModels: models });
     chrome.storage.local.get(['customModel'], (r) => {
       const saved = (r.customModel as string) || cat.customModel;
-      if (saved) cat.setCustomModel(saved);
-      else if (models.length > 0) cat.setCustomModel(models[0]);
+      if (saved) {
+        cat.setCustomModel(saved);
+      } else if (models.length > 0) {
+        cat.setCustomModel(models[0]);
+        chrome.storage.local.set({ customModel: models[0] });
+      }
     });
   } else if (models.length > 0 && !cat.customModel) {
     cat.setCustomModel(models[0]);

@@ -1,14 +1,63 @@
 import { timeAgo } from '../../lib/format';
 import type { ChatViewProps } from '../components/ChatView';
-import type { QuizQuestion } from '../types';
+import type { ChatMessage, Flashcard, QuizQuestion } from '../types';
 import { downscaleImage, isLocalLlmEndpoint, msg, resolveCitations } from './sidepanelUtils';
 import type { SidepanelController } from './useSidepanelController';
 
-async function gradeQuizAnswer(
+const EMPTY_MESSAGES: ChatMessage[] = [];
+
+function createUnaryMemo<A extends object, R>() {
+  const cache = new WeakMap<A, R>();
+  return (dep: A, build: () => R): R => {
+    const existing = cache.get(dep);
+    if (existing !== undefined) return existing;
+    const created = build();
+    cache.set(dep, created);
+    return created;
+  };
+}
+
+function createBinaryMemo<A extends object, B extends object, R>() {
+  const cache = new WeakMap<A, WeakMap<B, R>>();
+  return (depA: A, depB: B, build: () => R): R => {
+    let inner = cache.get(depA);
+    if (!inner) {
+      inner = new WeakMap<B, R>();
+      cache.set(depA, inner);
+    }
+    const existing = inner.get(depB);
+    if (existing !== undefined) return existing;
+    const created = build();
+    inner.set(depB, created);
+    return created;
+  };
+}
+
+type OpenDocHandler = (docId: string, anchorId?: string) => void;
+type OpenDeckHandler = (title: string, cards: Flashcard[]) => void;
+type AttachImageHandler = (file: File) => Promise<void>;
+
+const memoLoreOpenDoc = createUnaryMemo<SidepanelController['workspace']['openDocById'], OpenDocHandler>();
+const memoChatOpenDoc = createUnaryMemo<SidepanelController['workspace']['openDocById'], OpenDocHandler>();
+const memoOpenSettings = createUnaryMemo<SidepanelController['panel']['setView'], () => void>();
+const memoClearImage = createUnaryMemo<SidepanelController['chat']['setPendingImage'], () => void>();
+const memoOpenDeck = createBinaryMemo<
+  SidepanelController['panel']['setActiveDeck'],
+  SidepanelController['panel']['setView'],
+  OpenDeckHandler
+>();
+const memoAttachImage = createBinaryMemo<
+  SidepanelController['chat']['setPendingImage'],
+  SidepanelController['panel']['showToast'],
+  AttachImageHandler
+>();
+
+export async function gradeQuizAnswer(
   q: QuizQuestion,
   answer: string
 ): Promise<{ verdict: 'correct' | 'partial' | 'incorrect'; feedback: string }> {
   const r = await msg('GRADE_ANSWER', { prompt: q.prompt, modelAnswer: q.modelAnswer || '', userAnswer: answer });
+  if (!r?.success) throw new Error(String(r?.error || 'Grading failed'));
   const verdict = (r?.verdict as 'correct' | 'partial' | 'incorrect' | undefined) || 'partial';
   return { verdict, feedback: String(r?.feedback || '') };
 }
@@ -47,15 +96,39 @@ export function buildLoreViewProps(ctrl: SidepanelController) {
     importMarkdownFolder: ctrl.io.importMarkdownFolder,
     importPdfFiles: ctrl.io.importPdfFiles,
     timeAgo,
-    onDocumentClick: (id: string, anchorId?: string) => ctrl.workspace.openDocById(id, anchorId, 'lore'),
+    onDocumentClick: memoLoreOpenDoc(
+      ctrl.workspace.openDocById,
+      () => (id: string, anchorId?: string) => ctrl.workspace.openDocById(id, anchorId, 'lore'),
+    ),
     searchQuery: ctrl.workspace.loreSearchQuery,
     setSearchQuery: ctrl.workspace.setLoreSearchQuery,
   };
 }
 
-export function buildChatViewProps(ctrl: SidepanelController): Omit<ChatViewProps, 'modelEntries' | 'onRefreshModels'> {
+function buildChatViewCallbacks(ctrl: SidepanelController) {
+  const { setActiveDeck, setView, showToast } = ctrl.panel;
+  const { setPendingImage } = ctrl.chat;
+  const { openDocById } = ctrl.workspace;
   return {
-    messages: ctrl.messages[ctrl.workspace.activeChatId] || [],
+    onOpenDeck: memoOpenDeck(setActiveDeck, setView, () => (title, cards) => {
+      setActiveDeck({ title, cards });
+      setView('flashcards');
+    }),
+    onOpenSettings: memoOpenSettings(setView, () => () => setView('settings')),
+    onAttachImage: memoAttachImage(setPendingImage, showToast, () => async (file) => {
+      try { setPendingImage(await downscaleImage(file)); }
+      catch { showToast('error', 'Could not read that image.'); }
+    }),
+    onClearImage: memoClearImage(setPendingImage, () => () => setPendingImage(null)),
+    onStartPlan: ctrl.research.executeDeepResearch,
+    onOpenDocument: memoChatOpenDoc(openDocById, () => (docId, anchorId) => openDocById(docId, anchorId, 'chat')),
+  };
+}
+
+export function buildChatViewProps(ctrl: SidepanelController): Omit<ChatViewProps, 'modelEntries' | 'onRefreshModels'> {
+  const stableCallbacks = buildChatViewCallbacks(ctrl);
+  return {
+    messages: ctrl.messages[ctrl.workspace.activeChatId] || EMPTY_MESSAGES,
     input: ctrl.chat.input,
     setInput: ctrl.chat.setInput,
     send: ctrl.sendFlow.send,
@@ -73,17 +146,14 @@ export function buildChatViewProps(ctrl: SidepanelController): Omit<ChatViewProp
     onEditAndRerun: ctrl.chat.editAndRerun,
     onCancelAndEdit: ctrl.chat.cancelAndEdit,
     onGradeAnswer: gradeQuizAnswer,
-    onOpenDeck: (title, cards) => { ctrl.panel.setActiveDeck({ title, cards }); ctrl.panel.setView('flashcards'); },
+    onOpenDeck: stableCallbacks.onOpenDeck,
     onRunCommand: ctrl.sendFlow.runCommand,
-    onOpenSettings: () => ctrl.panel.setView('settings'),
+    onOpenSettings: stableCallbacks.onOpenSettings,
     onRetryLast: ctrl.chat.retryLast,
     onUnqueue: ctrl.chat.unqueueMessage,
     pendingImage: ctrl.chat.pendingImage,
-    onAttachImage: async (file) => {
-      try { ctrl.chat.setPendingImage(await downscaleImage(file)); }
-      catch { ctrl.panel.showToast('error', 'Could not read that image.'); }
-    },
-    onClearImage: () => ctrl.chat.setPendingImage(null),
+    onAttachImage: stableCallbacks.onAttachImage,
+    onClearImage: stableCallbacks.onClearImage,
     imageOutput: ctrl.settings.imageOutput,
     onImageOutputChange: ctrl.settings.setImageOutputPersisted,
     researching: ctrl.research.researching,
@@ -98,10 +168,10 @@ export function buildChatViewProps(ctrl: SidepanelController): Omit<ChatViewProp
     scrollPosRef: ctrl.panel.chatScrollTopRef,
     scrollToBottomRef: ctrl.panel.chatScrollToBottomRef,
     customCommands: ctrl.settings.customCommands,
-    onStartPlan: (msgId, plan) => ctrl.research.executeDeepResearch(msgId, plan),
+    onStartPlan: stableCallbacks.onStartPlan,
     onCancelPlan: ctrl.research.cancelResearchPlan,
     onOpenExternalLink: ctrl.preview.openLinkInTab,
-    onOpenDocument: (docId, anchorId) => ctrl.workspace.openDocById(docId, anchorId, 'chat'),
+    onOpenDocument: stableCallbacks.onOpenDocument,
     customModel: ctrl.settings.customModel,
     onSelectModel: ctrl.settings.selectChatModel,
     customUrl: ctrl.settings.customUrl,

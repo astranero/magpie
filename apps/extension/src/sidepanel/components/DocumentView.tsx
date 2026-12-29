@@ -1,7 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Button } from '../../components/ui/button';
 import { LocalDocument, ResolvedCitation } from '../types';
+import { normalizeCitations } from '../../lib/citations';
 import { splitFrontmatter } from '../../lib/frontmatter';
 import { stripInvisibleMathOps } from '../../lib/unicode-text';
 import { demoteRunawayHeadings } from '../../lib/extraction-quality';
@@ -53,7 +54,7 @@ export const DocumentView: React.FC<DocumentViewProps> = (props) => {
   const highlight = useChunkHighlight(highlightAnchorId, document, highlightRef);
   const [showRaw, setShowRaw] = useState(false);
   const citeBody = useMemo(
-    () => (document?.content ? splitFrontmatter(document.content).body : ''),
+    () => (document?.content ? normalizeCitations(splitFrontmatter(document.content).body) : ''),
     [document],
   );
   const anchorOrder = useMemo(() => extractAnchorOrder(citeBody), [citeBody]);

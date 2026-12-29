@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 /** Fenced code block wrapper with one-click Copy button. */
@@ -8,14 +8,32 @@ export const CodeBlockPre: React.FC<React.HTMLAttributes<HTMLPreElement>> = ({
   ...props
 }) => {
   const preRef = useRef<HTMLPreElement>(null);
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
   const [copied, setCopied] = useState(false);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (resetTimerRef.current !== null) {
+        clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const handleCopyCode = () => {
-    const raw = preRef.current?.innerText ?? '';
+    const raw = preRef.current?.innerText ?? preRef.current?.textContent ?? '';
     if (!raw) return;
     navigator.clipboard?.writeText(raw).then(() => {
+      if (!mountedRef.current) return;
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (resetTimerRef.current !== null) clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = setTimeout(() => {
+        resetTimerRef.current = null;
+        setCopied(false);
+      }, 1800);
     }).catch(() => {});
   };
 

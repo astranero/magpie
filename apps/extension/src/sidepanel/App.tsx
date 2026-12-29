@@ -1,4 +1,4 @@
-import { useCallback, useMemo, lazy, Suspense } from 'react';
+import { memo, useCallback, useMemo, useRef, lazy, Suspense } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { FileText } from 'lucide-react';
@@ -6,7 +6,7 @@ import type { ChatViewProps } from './components/ChatView';
 import { CHAT_STREAM_PORT, RUNTIME_ACTION } from '../lib/messages';
 import { Header } from './components/layout/Header';
 import { Navbar } from './components/layout/Navbar';
-import { Button } from '@/components/ui/button';
+import { Button } from '../components/ui/button';
 import { timeAgo } from '../lib/format';
 import type { TabInfo, View } from './types';
 import { resolveCitations, type ActiveDeckState, type ToastState } from './hooks/sidepanelUtils';
@@ -21,6 +21,7 @@ import {
 } from './hooks/viewProps';
 
 import { reloadableImport } from './App-chunk-reload';
+import { SubviewFocusTarget, useSubviewReturnFocus } from './App-focus';
 
 // Lazy-load view components — they're heavy (markdown renderer, KaTeX, icons)
 // and only one view is visible at a time. Code-splitting shaves ~600 KB from
@@ -85,41 +86,61 @@ function LoreTabContextBar({ view, tabInfo, capturing, onCapture, t }: {
   );
 }
 
+const MemoizedLoreView = memo(
+  function MemoizedLoreView({ ctrl }: { ctrl: SidepanelController }) {
+    return (
+      <Suspense fallback={null}>
+        <LoreView {...buildLoreViewProps(ctrl)} />
+      </Suspense>
+    );
+  },
+  (_prev, next) => next.ctrl.panel.view !== 'lore',
+);
+
 function DocumentPanel({ ctrl }: { ctrl: SidepanelController }) {
+  const hostRef = useRef<HTMLDivElement>(null);
   if (ctrl.panel.view !== 'document') return null;
   const activeDoc =
     ctrl.workspace.documents.find((d) => d.id === ctrl.workspace.activeDocumentId) ||
     ctrl.workspace.globalDocuments.find((d) => d.id === ctrl.workspace.activeDocumentId) ||
     null;
+  const focusKey = `${ctrl.workspace.activeDocumentId ?? 'missing'}:${activeDoc ? 'loaded' : 'empty'}`;
   return (
-    <Suspense fallback={null}>
-      <DocumentView
-        document={activeDoc}
-        highlightAnchorId={ctrl.workspace.highlightAnchorId}
-        onBack={() => {
-          ctrl.workspace.setActiveDocumentId(null);
-          ctrl.workspace.setHighlightAnchorId(null);
-          ctrl.panel.setView(ctrl.panel.docReturnViewRef.current);
-        }}
-        timeAgo={timeAgo}
-        onOpenExternalLink={ctrl.preview.openLinkInTab}
-        resolveCitations={resolveCitations}
-        onOpenDocument={(docId, anchorId) => ctrl.workspace.openDocById(docId, anchorId)}
-        onTagClick={(tag) => {
-          ctrl.workspace.setLoreSearchQuery('tag:' + tag);
-          ctrl.panel.setView('lore');
-        }}
-      />
-    </Suspense>
+    <div ref={hostRef} tabIndex={-1} className="flex-1 min-h-0 flex flex-col overflow-hidden outline-none">
+      <Suspense fallback={null}>
+        <DocumentView
+          document={activeDoc}
+          highlightAnchorId={ctrl.workspace.highlightAnchorId}
+          onBack={() => {
+            ctrl.workspace.setActiveDocumentId(null);
+            ctrl.workspace.setHighlightAnchorId(null);
+            ctrl.panel.setView(ctrl.panel.docReturnViewRef.current);
+          }}
+          timeAgo={timeAgo}
+          onOpenExternalLink={ctrl.preview.openLinkInTab}
+          resolveCitations={resolveCitations}
+          onOpenDocument={(docId, anchorId) => ctrl.workspace.openDocById(docId, anchorId)}
+          onTagClick={(tag) => {
+            ctrl.workspace.setLoreSearchQuery('tag:' + tag);
+            ctrl.panel.setView('lore');
+          }}
+        />
+        <SubviewFocusTarget containerRef={hostRef} focusKey={focusKey} />
+      </Suspense>
+    </div>
   );
 }
 
 function DeckPanel({ view, activeDeck, onBack }: { view: View; activeDeck: ActiveDeckState | null; onBack: () => void }) {
+  const hostRef = useRef<HTMLDivElement>(null);
   if (view !== 'flashcards' || !activeDeck) return null;
   return (
-    <Suspense fallback={null}>
-      <DeckView title={activeDeck.title} cards={activeDeck.cards} onBack={onBack} />
-    </Suspense>
+    <div ref={hostRef} tabIndex={-1} className="flex-1 min-h-0 flex flex-col overflow-hidden outline-none">
+      <Suspense fallback={null}>
+        <DeckView title={activeDeck.title} cards={activeDeck.cards} onBack={onBack} />
+        <SubviewFocusTarget containerRef={hostRef} focusKey={`${activeDeck.title}:${activeDeck.cards.length}`} />
+      </Suspense>
+    </div>
   );
 }
 
@@ -146,6 +167,72 @@ function SidepanelOverlays({ ctrl }: { ctrl: SidepanelController }) {
         </Suspense>
       )}
     </>
+  );
+}
+
+function SidepanelViews({
+  ctrl,
+  modelEntries,
+  refreshChatModels,
+  chatViewProps,
+}: {
+  ctrl: SidepanelController;
+  modelEntries: ReturnType<typeof buildModelEntries>;
+  refreshChatModels: () => Promise<void>;
+  chatViewProps: Omit<ChatViewProps, 'modelEntries' | 'onRefreshModels'>;
+}) {
+  const loreHostRef = useRef<HTMLDivElement>(null);
+  const chatHostRef = useRef<HTMLDivElement>(null);
+  const settingsHostRef = useRef<HTMLDivElement>(null);
+  const hasVisitedLoreRef = useRef(false);
+  if (ctrl.panel.view === 'lore') hasVisitedLoreRef.current = true;
+
+  const getViewContainer = useCallback((v: View) => {
+    if (v === 'lore') return loreHostRef.current;
+    if (v === 'chat') return chatHostRef.current;
+    if (v === 'settings') return settingsHostRef.current;
+    return null;
+  }, []);
+  useSubviewReturnFocus(ctrl.panel.view, getViewContainer);
+
+  // Keep LoreView strictly unmounted on startup and during chat/settings/deck
+  // so lazy code-splitting works and 60fps chat streams never re-render it.
+  // Keep it hidden (and memo-frozen) only while reading a doc opened from Lore
+  // so returning via Back restores exact focus and scroll state.
+  const showLoreHost =
+    ctrl.panel.view === 'lore' ||
+    (hasVisitedLoreRef.current && ctrl.panel.view === 'document' && ctrl.panel.docReturnViewRef.current === 'lore');
+
+  return (
+    <div className="flex-1 overflow-hidden flex flex-col relative">
+      {showLoreHost && (
+        <div
+          ref={loreHostRef}
+          tabIndex={-1}
+          className={`flex-1 min-h-0 flex-col overflow-hidden outline-none ${ctrl.panel.view === 'lore' ? 'flex' : 'hidden'}`}
+        >
+          <MemoizedLoreView ctrl={ctrl} />
+        </div>
+      )}
+      <DocumentPanel ctrl={ctrl} />
+      <DeckPanel view={ctrl.panel.view} activeDeck={ctrl.panel.activeDeck} onBack={() => ctrl.panel.setView('chat')} />
+      <div
+        ref={chatHostRef}
+        tabIndex={-1}
+        className={`flex-1 min-h-0 flex-col overflow-hidden outline-none ${ctrl.panel.view === 'chat' ? 'flex' : 'hidden'}`}
+      >
+        <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">Loading…</div>}>
+          <ChatView {...chatViewProps} modelEntries={modelEntries} onRefreshModels={refreshChatModels} />
+        </Suspense>
+      </div>
+      {ctrl.panel.view === 'settings' && (
+        <div ref={settingsHostRef} tabIndex={-1} className="flex-1 min-h-0 flex flex-col overflow-hidden outline-none">
+          <Suspense fallback={null}>
+            <SettingsView {...buildSettingsViewProps(ctrl)} />
+          </Suspense>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -177,25 +264,12 @@ export default function App() {
           onCapture={ctrl.workspace.capture}
           t={t}
         />
-        <div className="flex-1 overflow-hidden flex flex-col relative">
-          <div className={`flex-1 min-h-0 flex-col overflow-hidden ${ctrl.panel.view === 'lore' ? 'flex' : 'hidden'}`}>
-            <Suspense fallback={null}>
-              <LoreView {...buildLoreViewProps(ctrl)} />
-            </Suspense>
-          </div>
-          <DocumentPanel ctrl={ctrl} />
-          <DeckPanel view={ctrl.panel.view} activeDeck={ctrl.panel.activeDeck} onBack={() => ctrl.panel.setView('chat')} />
-          <div className={`flex-1 min-h-0 flex-col overflow-hidden ${ctrl.panel.view === 'chat' ? 'flex' : 'hidden'}`}>
-            <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">Loading…</div>}>
-              <ChatView {...chatViewProps} modelEntries={modelEntries} onRefreshModels={refreshChatModels} />
-            </Suspense>
-          </div>
-          {ctrl.panel.view === 'settings' && (
-            <Suspense fallback={null}>
-              <SettingsView {...buildSettingsViewProps(ctrl)} />
-            </Suspense>
-          )}
-        </div>
+        <SidepanelViews
+          ctrl={ctrl}
+          modelEntries={modelEntries}
+          refreshChatModels={refreshChatModels}
+          chatViewProps={chatViewProps}
+        />
       </main>
       <SidepanelOverlays ctrl={ctrl} />
       <Navbar {...buildNavbarProps(ctrl)} />

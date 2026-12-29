@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useRef } from 'react';
+import type { TFunction } from 'i18next';
+import i18n from '../../i18n';
 import { contentHasTag } from '../../lib/frontmatter';
 import { collectDirectoryFiles, inlineRelativeImages } from '../../lib/import-helpers';
 import type { LocalDocument, Project } from '../types';
 import { msg, sanitizeSegment, type ShowToastFn } from './sidepanelUtils';
 
-interface UseWorkspaceIOArgs {
+export interface UseWorkspaceIOArgs {
   activeProjectId: string;
   projects: Project[];
   documents: LocalDocument[];
   showToast: ShowToastFn;
   loadDocuments: (projectId: string) => Promise<void>;
   setImporting: React.Dispatch<React.SetStateAction<boolean>>;
+  t?: TFunction;
 }
 
 interface ExportImage {
@@ -61,16 +64,61 @@ export async function materializeDocImages(
   return rewriteDocImageRefs(docId, content, imgs);
 }
 
-async function writeExportedImages(wsDir: FileSystemDirectoryHandle, images: ExportImage[]): Promise<number> {
+async function writeToFileHandle(
+  fh: FileSystemFileHandle,
+  data: FileSystemWriteChunkType
+): Promise<void> {
+  const w = await fh.createWritable();
+  try {
+    await w.write(data);
+    await w.close();
+  } catch (err) {
+    await w.abort().catch(() => {});
+    throw err;
+  }
+}
+
+async function cleanupOpfsEntries(
+  root: FileSystemDirectoryHandle,
+  names: readonly string[]
+): Promise<void> {
+  await Promise.all(names.map((name) => root.removeEntry(name).catch(() => {})));
+}
+
+export function allocateUniqueFileName(
+  rawName: string,
+  docId: string,
+  usedNames: Set<string>
+): string {
+  const base = sanitizeSegment(rawName) || 'untitled';
+  let candidate = `${base}.md`;
+  if (!usedNames.has(candidate.toLowerCase())) {
+    usedNames.add(candidate.toLowerCase());
+    return candidate;
+  }
+  const idSuffix = (sanitizeSegment(docId) || 'dup').slice(0, 6);
+  const stem = base.slice(0, Math.max(1, 100 - idSuffix.length - 1));
+  candidate = `${stem}-${idSuffix}.md`;
+  let counter = 2;
+  while (usedNames.has(candidate.toLowerCase())) {
+    candidate = `${stem}-${idSuffix}-${counter}.md`;
+    counter++;
+  }
+  usedNames.add(candidate.toLowerCase());
+  return candidate;
+}
+
+export async function writeExportedImages(wsDir: FileSystemDirectoryHandle, images: ExportImage[]): Promise<number> {
   if (images.length === 0) return 0;
   const imgDir = await wsDir.getDirectoryHandle('images', { create: true });
   let count = 0;
   for (const im of images) {
     try {
+      const resp = await fetch(im.dataUrl);
+      if (resp.ok === false) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
       const ifh = await imgDir.getFileHandle(im.name, { create: true });
-      const iw = await ifh.createWritable();
-      await iw.write(await (await fetch(im.dataUrl)).blob());
-      await iw.close();
+      await writeToFileHandle(ifh, blob);
       count++;
     } catch (e) {
       console.warn('[export] image failed:', im.name, e);
@@ -79,17 +127,16 @@ async function writeExportedImages(wsDir: FileSystemDirectoryHandle, images: Exp
   return count;
 }
 
-async function writeExportedDoc(
+export async function writeExportedDoc(
   wsDir: FileSystemDirectoryHandle,
-  file: { id: string; name: string; content?: string }
+  file: { id: string; name: string; content?: string },
+  usedNames: Set<string> = new Set()
 ): Promise<{ written: number; imagesWritten: number }> {
-  const fileName = `${sanitizeSegment(file.name) || 'untitled'}.md`;
+  const fileName = allocateUniqueFileName(file.name, file.id, usedNames);
   try {
     const { content, images } = await materializeDocImages(file.id, file.content || '');
     const fh = await wsDir.getFileHandle(fileName, { create: true });
-    const w = await fh.createWritable();
-    await w.write(content);
-    await w.close();
+    await writeToFileHandle(fh, content);
     const imagesWritten = await writeExportedImages(wsDir, images);
     return { written: 1, imagesWritten };
   } catch (e) {
@@ -113,21 +160,26 @@ async function collectFolderMarkdownFiles(
   return files;
 }
 
-async function streamPdfsToOpfs(
+export async function streamPdfsToOpfs(
   handles: FileSystemFileHandle[]
 ): Promise<Array<{ name: string; opfsName: string; size: number }>> {
   const root = await navigator.storage.getDirectory();
   const files: Array<{ name: string; opfsName: string; size: number }> = [];
-  for (const h of handles) {
-    const file: File = await h.getFile();
-    const opfsName = `import-${crypto.randomUUID?.() ?? Date.now()}.pdf`;
-    const fh = await root.getFileHandle(opfsName, { create: true });
-    const w = await fh.createWritable();
-    await w.write(file);
-    await w.close();
-    files.push({ name: file.name, opfsName, size: file.size });
+  const createdNames: string[] = [];
+  try {
+    for (const h of handles) {
+      const file: File = await h.getFile();
+      const opfsName = `import-${crypto.randomUUID?.() ?? Date.now()}.pdf`;
+      const fh = await root.getFileHandle(opfsName, { create: true });
+      createdNames.push(opfsName);
+      await writeToFileHandle(fh, file);
+      files.push({ name: file.name, opfsName, size: file.size });
+    }
+    return files;
+  } catch (err) {
+    await cleanupOpfsEntries(root, createdNames);
+    throw err;
   }
-  return files;
 }
 
 function handleFileStageProgress(
@@ -183,24 +235,50 @@ function handleImportBroadcast(
   }
 }
 
-async function runSendImportedFiles(
+function translateIO(t: TFunction | undefined, key: string, opts?: Record<string, unknown>): string {
+  return t ? String(t(key, opts)) : String(i18n.t(key, opts));
+}
+
+function extractImportErrors(res: Record<string, unknown>, fileName: string): string[] {
+  const resErrors = Array.isArray(res.errors) ? res.errors.map(String).filter(Boolean) : [];
+  if (resErrors.length > 0) return resErrors;
+  return [`${fileName}: ${String(res.error || 'Import failed')}`];
+}
+
+export async function runSendImportedFiles(
   ctx: UseWorkspaceIOArgs,
   files: Array<{ name: string; content: string }>
 ): Promise<void> {
   if (!ctx.activeProjectId) { ctx.showToast('error', 'No active session'); return; }
   let imported = 0;
   const total = files.length;
+  const errors: string[] = [];
   for (let i = 0; i < total; i++) {
     const file = files[i];
-    ctx.showToast('success', `Importing Markdown ${i + 1}/${total}: ${file.name}...`);
+    ctx.showToast('info', `Importing Markdown ${i + 1}/${total}: ${file.name}...`);
     const res = await msg('IMPORT_LOCAL_MD', { projectId: ctx.activeProjectId, files: [file] });
-    if (res.success && Number(res.imported) > 0) imported++;
+    if (res.success && Number(res.imported) > 0) {
+      imported++;
+    } else {
+      errors.push(...extractImportErrors(res, file.name));
+    }
   }
-  ctx.showToast('success', `✓ Imported ${imported}/${total} markdown file(s)`);
+  if (imported === 0) {
+    const detail = errors[0] ? `: ${errors[0]}` : '';
+    ctx.showToast('error', `Failed to import ${total} markdown file(s)${detail}`);
+    return;
+  }
+  if (imported < total) {
+    const failed = total - imported;
+    const detail = errors[0] ? `: ${errors[0]}` : '';
+    ctx.showToast('error', `Imported ${imported}/${total} markdown file(s) — ${failed} failed${detail}`);
+  } else {
+    ctx.showToast('success', `✓ Imported ${imported}/${total} markdown file(s)`);
+  }
   void ctx.loadDocuments(ctx.activeProjectId);
 }
 
-async function runExportWorkspaceToFolder(ctx: UseWorkspaceIOArgs): Promise<void> {
+export async function runExportWorkspaceToFolder(ctx: UseWorkspaceIOArgs): Promise<void> {
   if (typeof window.showDirectoryPicker !== 'function') {
     ctx.showToast('error', "This browser can't open a folder picker — use a Chromium browser.");
     return;
@@ -212,17 +290,22 @@ async function runExportWorkspaceToFolder(ctx: UseWorkspaceIOArgs): Promise<void
   if (files.length === 0) { ctx.showToast('error', 'Nothing to export in this workspace yet.'); return; }
   try {
     const dir = await window.showDirectoryPicker({ mode: 'readwrite' });
-    const wsName = sanitizeSegment(project?.title || 'workspace');
+    const wsName = sanitizeSegment(project?.title || '') || 'workspace';
     const wsDir = await dir.getDirectoryHandle(wsName, { create: true });
+    const usedNames = new Set<string>();
     let written = 0;
     let imagesWritten = 0;
     for (const f of files) {
-      const counts = await writeExportedDoc(wsDir, f);
+      const counts = await writeExportedDoc(wsDir, f, usedNames);
       written += counts.written;
       imagesWritten += counts.imagesWritten;
     }
-    const imgSuffix = imagesWritten ? ` + ${imagesWritten} image(s)` : '';
-    ctx.showToast('success', `Exported ${written} file(s)${imgSuffix} to ${dir.name}/${wsName}/`);
+    const baseToast = translateIO(ctx.t, 'toast.exportSuccess', {
+      count: written,
+      path: `${dir.name}/${wsName}/`,
+    });
+    const imgSuffix = imagesWritten ? ` (+ ${imagesWritten} image(s))` : '';
+    ctx.showToast('success', `${baseToast}${imgSuffix}`);
   } catch (err: unknown) {
     if ((err as { name?: string })?.name !== 'AbortError') {
       console.error('[export] failed:', err);
@@ -273,23 +356,41 @@ async function runImportMarkdownFolder(ctx: UseWorkspaceIOArgs): Promise<void> {
   }
 }
 
-async function runImportPdfFiles(ctx: UseWorkspaceIOArgs): Promise<void> {
+export async function runImportPdfFiles(ctx: UseWorkspaceIOArgs): Promise<void> {
   if (typeof window.showOpenFilePicker !== 'function') {
     ctx.showToast('error', "This browser can't open a file picker — use a Chromium browser.");
     return;
   }
+  let stagedNames: string[] = [];
+  let accepted = false;
   try {
     const handles = await window.showOpenFilePicker({
       multiple: true,
       types: [{ description: 'PDF', accept: { 'application/pdf': ['.pdf'] } }],
     });
     if (!ctx.activeProjectId) { ctx.showToast('error', 'No active session'); return; }
+    ctx.setImporting(true);
     const files = await streamPdfsToOpfs(handles);
     if (files.length === 0) return;
+    stagedNames = files.map((f) => f.opfsName);
+    const res = await msg('IMPORT_LOCAL_PDF', { projectId: ctx.activeProjectId, files });
+    if (!res.success) {
+      const root = await navigator.storage.getDirectory().catch(() => null);
+      if (root) await cleanupOpfsEntries(root, stagedNames);
+      stagedNames = [];
+      ctx.showToast('error', (res.error as string) || 'PDF import failed');
+      return;
+    }
+    accepted = true;
     ctx.showToast('success', `📄 Sending ${files.length} PDF(s) for background parsing...`);
-    void msg('IMPORT_LOCAL_PDF', { projectId: ctx.activeProjectId, files });
   } catch (err: unknown) {
+    if (!accepted && stagedNames.length > 0) {
+      const root = await navigator.storage?.getDirectory?.().catch(() => null);
+      if (root) await cleanupOpfsEntries(root, stagedNames);
+    }
     if ((err as { name?: string })?.name !== 'AbortError') ctx.showToast('error', 'PDF import failed');
+  } finally {
+    ctx.setImporting(false);
   }
 }
 

@@ -1,12 +1,17 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RUNTIME_ACTION } from '../../../lib/messages';
 import type { ChatMessage } from '../../types';
 import {
   buildRuntimeActionMap,
+  connectSidepanelLifecyclePort,
   dispatchRuntimeBridgeMessage,
   findStaleResearchProjects,
   markOrphanedStartedPlansFailed,
   pollResearchHealth,
+  useRuntimeBridge,
   type BridgeRuntimeRefs,
   type UseRuntimeBridgeArgs,
 } from '../useRuntimeBridge';
@@ -284,5 +289,177 @@ describe('pollResearchHealth React 18 deferred batching fix (FILE-34-01)', () =>
     expect(findStaleResearchProjects({ 'proj-1': true }, null, { 'proj-1': 100_000 }, 150_000)).toEqual([]);
     expect(findStaleResearchProjects({ 'proj-1': true }, 'proj-1', { 'proj-1': 0 }, 200_000)).toEqual([]);
     expect(findStaleResearchProjects({ 'proj-1': true }, null, { 'proj-1': 0 }, 200_000)).toEqual(['proj-1']);
+  });
+});
+
+describe('connectSidepanelLifecyclePort & unmount cleanup (XC-15-XC-15-02 & FILE-34-FILE34-03)', () => {
+  it('does not connect an orphaned port if unmounted before chrome.tabs.query resolves', () => {
+    let resolveTabs!: (tabs: Array<{ id?: number }>) => void;
+    const connect = vi.fn(() => ({ postMessage: vi.fn(), disconnect: vi.fn() }));
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: {
+        tabs: { query: vi.fn((_q: unknown, cb: (tabs: Array<{ id?: number }>) => void) => { resolveTabs = cb; }) },
+        runtime: { connect },
+      },
+    });
+
+    const cleanup = connectSidepanelLifecyclePort();
+    // Simulate StrictMode unmount before tabs.query finishes
+    cleanup();
+    resolveTabs([{ id: 42 }]);
+
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('connects and disconnects lifecycle port normally when resolved before unmount', () => {
+    const postMessage = vi.fn();
+    const disconnect = vi.fn();
+    const connect = vi.fn(() => ({ postMessage, disconnect }));
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: {
+        tabs: { query: vi.fn((_q: unknown, cb: (tabs: Array<{ id?: number }>) => void) => cb([{ id: 9 }])) },
+        runtime: { connect },
+      },
+    });
+
+    const cleanup = connectSidepanelLifecyclePort();
+    expect(connect).toHaveBeenCalledWith({ name: 'sidepanel-lifecycle' });
+    expect(postMessage).toHaveBeenCalledWith({ type: 'OPEN', tabId: 9 });
+    cleanup();
+    expect(disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('XC-01-XC-01-08 & FILE-56-05: reconnects sidepanel-lifecycle port on SW eviction disconnect and cancels retry on unmount', () => {
+    vi.useFakeTimers();
+    const ports: Array<{
+      postMessage: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+      emitDisconnect: () => void;
+    }> = [];
+
+    const connect = vi.fn(() => {
+      const discListeners: Array<() => void> = [];
+      const entry = {
+        postMessage: vi.fn(),
+        disconnect: vi.fn(),
+        onDisconnect: { addListener: vi.fn((fn: () => void) => { discListeners.push(fn); }) },
+        emitDisconnect: () => { for (const fn of discListeners) fn(); },
+      };
+      ports.push(entry);
+      return entry;
+    });
+
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: {
+        tabs: { query: vi.fn((_q: unknown, cb: (tabs: Array<{ id?: number }>) => void) => cb([{ id: 77 }])) },
+        runtime: { id: EXT_ID, connect },
+      },
+    });
+
+    const cleanup = connectSidepanelLifecyclePort();
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(ports[0].postMessage).toHaveBeenCalledWith({ type: 'OPEN', tabId: 77 });
+
+    // Simulate MV3 SW idle eviction after 10s -> reconnects after 1s backoff
+    vi.advanceTimersByTime(10_000);
+    ports[0].emitDisconnect();
+    expect(connect).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(1_000);
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(ports[1].postMessage).toHaveBeenCalledWith({ type: 'OPEN', tabId: 77 });
+
+    // Rapid second disconnect backs off to 2s, then unmount cancels the pending timer
+    ports[1].emitDisconnect();
+    vi.advanceTimersByTime(1_000);
+    expect(connect).toHaveBeenCalledTimes(2); // still waiting on 2s backoff
+    cleanup();
+    vi.advanceTimersByTime(10_000);
+    expect(connect).toHaveBeenCalledTimes(2); // no reconnect after unmount
+  });
+
+  it('XC-01-XC-01-08: stops reconnecting when extension context is invalidated', () => {
+    vi.useFakeTimers();
+    let emitDisc!: () => void;
+    const connect = vi.fn(() => ({
+      postMessage: vi.fn(),
+      disconnect: vi.fn(),
+      onDisconnect: { addListener: vi.fn((fn: () => void) => { emitDisc = fn; }) },
+    }));
+    const runtime: { id?: string; connect: typeof connect } = {
+      id: EXT_ID,
+      connect,
+    };
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: {
+        tabs: { query: vi.fn((_q: unknown, cb: (tabs: Array<{ id?: number }>) => void) => cb([{ id: 55 }])) },
+        runtime,
+      },
+    });
+
+    const cleanup = connectSidepanelLifecyclePort();
+    expect(runtime.connect).toHaveBeenCalledTimes(1);
+
+    // Extension reloaded -> chrome.runtime.id becomes undefined
+    runtime.id = undefined;
+    emitDisc();
+    vi.advanceTimersByTime(60_000);
+    expect(runtime.connect).toHaveBeenCalledTimes(1);
+    cleanup();
+  });
+
+  it('clears pending log flush timer and buffer on unmount so callbacks never fire after unmount', async () => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.useFakeTimers();
+
+    let registeredListener: ((m: unknown, sender: unknown) => void) | null = null;
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: {
+        tabs: { query: vi.fn() },
+        runtime: {
+          id: EXT_ID,
+          connect: vi.fn(),
+          sendMessage: (_p: unknown, cb?: (r: unknown) => void) => cb?.({ success: false }),
+          onMessage: {
+            addListener: vi.fn((fn: (m: unknown, sender: unknown) => void) => { registeredListener = fn; }),
+            removeListener: vi.fn(),
+          },
+          lastError: undefined,
+        },
+      },
+    });
+
+    const h = makeBridgeHarness();
+    function Harness() {
+      useRuntimeBridge(h.ctx);
+      return null;
+    }
+
+    const root = createRoot(document.createElement('div'));
+    await act(async () => { root.render(React.createElement(Harness)); });
+
+    expect(registeredListener).not.toBeNull();
+    registeredListener!(
+      { action: RUNTIME_ACTION.DEEP_RESEARCH_LOG, projectId: 'proj-1', status: 'buffered log' },
+      { id: EXT_ID }
+    );
+    expect(vi.getTimerCount()).toBe(1);
+
+    await act(async () => { root.unmount(); });
+    expect(vi.getTimerCount()).toBe(0);
+
+    vi.advanceTimersByTime(1000);
+    expect(h.ctx.setResearchLogs).not.toHaveBeenCalled();
+    expect(h.ctx.setResearching).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
+import type { TFunction } from 'i18next';
+import i18n from '../../i18n';
 import type { DriveFile } from '@/sidepanel/components/DriveImportDialog';
 import { msg, type ShowToastFn } from './sidepanelUtils';
 
@@ -13,6 +15,7 @@ interface UseDriveSyncArgs {
   showToast: ShowToastFn;
   loadDocuments: (projectId: string) => Promise<void>;
   setImporting: React.Dispatch<React.SetStateAction<boolean>>;
+  t?: TFunction;
 }
 
 export interface DriveActionCtx extends UseDriveSyncArgs {
@@ -23,23 +26,31 @@ export interface DriveActionCtx extends UseDriveSyncArgs {
   setProfile: React.Dispatch<React.SetStateAction<DriveProfile | null>>;
 }
 
+function translate(t: TFunction | undefined, key: string, opts?: Record<string, unknown>): string {
+  return t ? String(t(key, opts)) : String(i18n.t(key, opts));
+}
+
 function fetchGoogleProfile(
   token: string,
   setProfile: (p: DriveProfile | null) => void,
-  onUnauthorized?: () => void
+  onUnauthorized?: () => void,
+  isStale?: () => boolean
 ): void {
   fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
     headers: { Authorization: `Bearer ${token}` },
   })
     .then(async (r) => {
+      if (isStale?.()) return;
       if (r.status === 401) {
         await msg('CLEAR_OAUTH_TOKEN').catch(() => {});
+        if (isStale?.()) return;
         setProfile(null);
         onUnauthorized?.();
         return;
       }
       if (!r.ok) return;
       const d = (await r.json()) as { email?: string; name?: string; picture?: string };
+      if (isStale?.()) return;
       if (d.email) setProfile({ name: d.name || 'User', email: d.email, picture: d.picture || '' });
     })
     .catch(() => {});
@@ -56,6 +67,10 @@ async function ensureIdentityPermission(showToast: ShowToastFn): Promise<boolean
     }
   } catch { /* older Chrome without runtime optional perms */ }
   return true;
+}
+
+function extractErrors(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.map(String).filter(Boolean) : [];
 }
 
 function formatSyncErrorToast(
@@ -78,7 +93,8 @@ export function showSyncResultToast(
   res: Record<string, unknown>,
   verb: 'Synced' | 'Resynced',
   fallbackError: string,
-  showToast: ShowToastFn
+  showToast: ShowToastFn,
+  t?: TFunction
 ): boolean {
   if (!res.success) {
     showToast('error', (res.error as string) || fallbackError);
@@ -86,13 +102,17 @@ export function showSyncResultToast(
   }
   const synced = Number(res.synced) || 0;
   const total = Number(res.total) || 0;
-  const errors = Array.isArray(res.errors) ? res.errors.map(String).filter(Boolean) : [];
+  const errors = extractErrors(res.errors);
   if (errors.length > 0) {
     showToast('error', formatSyncErrorToast(verb, synced, total, errors));
     return synced > 0;
   }
   if (synced > 0) {
-    showToast('success', `✓ ${verb} ${synced}/${total || synced} documents to Drive`);
+    const denom = total || synced;
+    const text = verb === 'Synced'
+      ? `✓ ${translate(t, 'toast.syncSuccess', { synced, total: denom })}`
+      : `✓ ${verb} ${synced}/${denom} documents to Drive`;
+    showToast('success', text);
     return true;
   }
   if (total > 0) {
@@ -104,12 +124,75 @@ export function showSyncResultToast(
   return true;
 }
 
+function formatImportErrorToast(
+  imported: number,
+  total: number,
+  failed: number,
+  firstError?: string
+): string {
+  const detail = firstError ? `: ${firstError}` : '.';
+  if (imported === 0) return `Failed to import ${failed} selected file(s) from Drive${detail}`;
+  const denom = total || imported + failed;
+  return `Imported ${imported}/${denom} document${denom === 1 ? '' : 's'} from Drive — ${failed} failed${detail}`;
+}
+
+export function showImportResultToast(
+  res: Record<string, unknown>,
+  showToast: ShowToastFn
+): boolean {
+  if (!res.success) {
+    showToast('error', (res.error as string) || 'Import failed');
+    return false;
+  }
+  const imported = Number(res.imported) || 0;
+  const total = Number(res.total) || 0;
+  const skipped = Number(res.skipped) || 0;
+  const errors = extractErrors(res.errors);
+  const failed = Math.max(errors.length, Math.max(0, total - imported - skipped));
+  if (failed > 0) {
+    showToast('error', formatImportErrorToast(imported, total, failed, errors[0]));
+    return imported > 0;
+  }
+  if (imported > 0) {
+    showToast('success', `✓ Imported ${imported} document${imported === 1 ? '' : 's'} from Drive`);
+    return true;
+  }
+  showToast('info', 'Nothing new to import — Drive matches your library.');
+  return false;
+}
+
 function formatReconcileToast(imported: number, projectsCreated: number): string {
   if (imported <= 0) return 'Drive is already in sync with your local library.';
   const docSuffix = imported === 1 ? '' : 's';
   const wsSuffix = projectsCreated === 1 ? '' : 's';
   const intoPart = projectsCreated ? ` into ${projectsCreated} workspace${wsSuffix}` : '';
   return `✓ Restored ${imported} document${docSuffix} from Drive${intoPart}`;
+}
+
+export function showReconcileResultToast(
+  res: Record<string, unknown>,
+  showToast: ShowToastFn
+): boolean {
+  if (!res.success) {
+    showToast('error', (res.error as string) || 'Could not restore from Drive.');
+    return false;
+  }
+  const imported = Number(res.imported) || 0;
+  const projectsCreated = Number(res.projectsCreated) || 0;
+  const errors = extractErrors(res.errors);
+  if (errors.length > 0) {
+    const count = errors.length;
+    const first = errors[0];
+    if (imported > 0) {
+      const docSuffix = imported === 1 ? '' : 's';
+      showToast('error', `Restored ${imported} document${docSuffix} from Drive — ${count} failed: ${first}`);
+      return true;
+    }
+    showToast('error', `Restore from Drive failed (${count} error${count === 1 ? '' : 's'}): ${first}`);
+    return false;
+  }
+  showToast(imported > 0 ? 'success' : 'info', formatReconcileToast(imported, projectsCreated));
+  return true;
 }
 
 function formatLoginError(rawError: unknown): string {
@@ -131,7 +214,8 @@ export async function runSyncToDrive(ctx: DriveActionCtx): Promise<void> {
   ctx.setSyncStatus('Uploading to Drive…');
   try {
     const res = await msg('SYNC_TO_DRIVE', { interactive: true });
-    if (showSyncResultToast(res, 'Synced', 'Sync failed — sign in to Google in Settings', ctx.showToast)) {
+    const fallbackError = translate(ctx.t, 'toast.syncFailed');
+    if (showSyncResultToast(res, 'Synced', fallbackError, ctx.showToast, ctx.t)) {
       if (ctx.activeProjectId) void ctx.loadDocuments(ctx.activeProjectId);
     }
   } catch (e: unknown) {
@@ -162,31 +246,48 @@ export async function runForceResync(ctx: DriveActionCtx): Promise<void> {
   }
 }
 
-async function runReconcileFromDrive(ctx: DriveActionCtx): Promise<void> {
+export async function runReconcileFromDrive(ctx: DriveActionCtx): Promise<boolean> {
   ctx.setImporting(true);
   ctx.setSyncStatus('Restoring from Drive…');
   try {
     const res = await msg('RECONCILE_FROM_DRIVE', { interactive: true });
-    if (!res.success) { ctx.showToast('error', (res.error as string) || 'Could not restore from Drive.'); return; }
-    const imported = Number(res.imported) || 0;
-    const projectsCreated = Number(res.projectsCreated) || 0;
-    ctx.showToast(imported > 0 ? 'success' : 'info', formatReconcileToast(imported, projectsCreated));
-    if (ctx.activeProjectId) void ctx.loadDocuments(ctx.activeProjectId);
+    const ok = showReconcileResultToast(res, ctx.showToast);
+    if (ok && ctx.activeProjectId) void ctx.loadDocuments(ctx.activeProjectId);
+    return ok;
   } catch (e: unknown) {
     ctx.showToast('error', (e as Error)?.message || 'Could not restore from Drive.');
+    return false;
   } finally {
     ctx.setImporting(false);
     ctx.setSyncStatus('');
   }
 }
 
-async function runDriveLogin(ctx: DriveActionCtx): Promise<void> {
-  if (!(await ensureIdentityPermission(ctx.showToast))) return;
+export async function runDriveLogin(
+  getCtx: () => DriveActionCtx,
+  authGenRef: MutableRefObject<number>
+): Promise<void> {
+  const gen = ++authGenRef.current;
+  const isStale = () => authGenRef.current !== gen;
+  if (!(await ensureIdentityPermission(getCtx().showToast))) return;
+  if (isStale()) return;
   const res = await msg('GET_OAUTH_TOKEN_INTERACTIVE');
+  if (isStale()) return;
+  const ctx = getCtx();
   if (res.success && res.token) {
     ctx.setAuthed(true);
-    fetchGoogleProfile(res.token as string, ctx.setProfile, () => ctx.setAuthed(false));
-    runReconcileFromDrive(ctx).then(() => runSyncToDrive(ctx)).catch(() => {});
+    fetchGoogleProfile(
+      res.token as string,
+      ctx.setProfile,
+      () => {
+        if (!isStale()) authGenRef.current++;
+        getCtx().setAuthed(false);
+      },
+      isStale
+    );
+    const reconciled = await runReconcileFromDrive(getCtx());
+    if (!reconciled || isStale()) return;
+    await runSyncToDrive(getCtx());
   } else {
     ctx.showToast('error', formatLoginError(res.error));
   }
@@ -210,20 +311,16 @@ async function runImportFromDrive(ctx: DriveActionCtx): Promise<void> {
   }
 }
 
-async function executeDriveImport(ctx: DriveActionCtx, fileIds: string[]): Promise<void> {
+export async function executeDriveImport(ctx: DriveActionCtx, fileIds: string[]): Promise<void> {
   ctx.setDriveFiles(null);
   if (!ctx.activeProjectId) return;
   ctx.setImporting(true);
   ctx.setSyncStatus(`Importing 0/${fileIds.length} from Drive…`);
   try {
     const res = await msg('IMPORT_FROM_DRIVE', { projectId: ctx.activeProjectId, fileIds });
-    if (!res.success) { ctx.showToast('error', (res.error as string) || 'Import failed'); return; }
-    const n = Number(res.imported) || 0;
-    const msgText = n > 0
-      ? `✓ Imported ${n} document${n === 1 ? '' : 's'} from Drive`
-      : 'Nothing new to import — Drive matches your library.';
-    ctx.showToast(n > 0 ? 'success' : 'info', msgText);
-    if (n > 0) void ctx.loadDocuments(ctx.activeProjectId);
+    if (showImportResultToast(res, ctx.showToast)) {
+      void ctx.loadDocuments(ctx.activeProjectId);
+    }
   } catch (e: unknown) {
     ctx.showToast('error', (e as Error)?.message || 'Import failed');
   } finally {
@@ -239,24 +336,41 @@ export function useDriveSync(args: UseDriveSyncArgs) {
   const [driveFiles, setDriveFiles] = useState<DriveFile[] | null>(null);
   const [profile, setProfile] = useState<DriveProfile | null>(null);
 
+  const authGenRef = useRef(0);
   const ctxRef = useRef<DriveActionCtx>({ ...args, setAuthed, setSyncing, setSyncStatus, setDriveFiles, setProfile });
   ctxRef.current = { ...args, setAuthed, setSyncing, setSyncStatus, setDriveFiles, setProfile };
 
   useEffect(() => {
+    const gen = authGenRef.current;
+    const isStale = () => authGenRef.current !== gen;
     msg('GET_OAUTH_TOKEN_SILENT').then((res) => {
+      if (isStale()) return;
       if (res.success && res.token) {
         setAuthed(true);
-        fetchGoogleProfile(res.token as string, setProfile, () => setAuthed(false));
+        fetchGoogleProfile(
+          res.token as string,
+          setProfile,
+          () => {
+            if (!isStale()) authGenRef.current++;
+            setAuthed(false);
+          },
+          isStale
+        );
       }
     });
   }, []);
 
-  const login = useCallback(() => runDriveLogin(ctxRef.current), []);
-  const logout = useCallback(async () => { await msg('CLEAR_OAUTH_TOKEN'); setAuthed(false); setProfile(null); }, []);
+  const login = useCallback(() => runDriveLogin(() => ctxRef.current, authGenRef), []);
+  const logout = useCallback(async () => {
+    authGenRef.current++;
+    await msg('CLEAR_OAUTH_TOKEN');
+    setAuthed(false);
+    setProfile(null);
+  }, []);
   const syncToDrive = useCallback(() => runSyncToDrive(ctxRef.current), []);
   const forceResync = useCallback(() => runForceResync(ctxRef.current), []);
   const importFromDrive = useCallback(() => runImportFromDrive(ctxRef.current), []);
-  const reconcileFromDrive = useCallback(() => runReconcileFromDrive(ctxRef.current), []);
+  const reconcileFromDrive = useCallback(() => { void runReconcileFromDrive(ctxRef.current); }, []);
   const runDriveImport = useCallback((fileIds: string[]) => executeDriveImport(ctxRef.current, fileIds), []);
 
   return {

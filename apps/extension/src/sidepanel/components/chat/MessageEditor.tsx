@@ -94,6 +94,11 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
         onSubmit={submit}
         onCancel={onCancel}
       />
+      <span role="status" aria-live="polite" className="sr-only">
+        {armed
+          ? `Press Enter again or confirm to discard ${discards} message${discards === 1 ? '' : 's'} below and re-run.`
+          : ''}
+      </span>
     </div>
   );
 };

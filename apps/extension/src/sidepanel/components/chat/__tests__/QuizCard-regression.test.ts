@@ -133,4 +133,107 @@ describe('QuizCard grading error recovery (FILE64-2)', () => {
     expect(container.textContent).not.toContain("Couldn't grade that");
     expect(container.textContent).toContain('1/1 answered');
   });
+
+  it('scopes MCQ radio input names per QuizCard instance so cards do not collide (FILE64-3)', () => {
+    const mcqQuiz: QuizQuestion[] = [
+      {
+        type: 'mcq',
+        prompt: 'Which planet is red?',
+        options: ['Earth', 'Mars'],
+        answerIndex: 1,
+      },
+    ];
+    const onGrade = vi.fn();
+
+    act(() => {
+      root.render(
+        React.createElement(
+          'div',
+          null,
+          React.createElement(QuizCard, { quiz: mcqQuiz, onGrade }),
+          React.createElement(QuizCard, { quiz: mcqQuiz, onGrade }),
+        ),
+      );
+    });
+
+    const radios = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+    expect(radios).toHaveLength(4);
+    expect(radios[0].name).toBe(radios[1].name);
+    expect(radios[2].name).toBe(radios[3].name);
+    expect(radios[0].name).not.toBe(radios[2].name);
+
+    // Selecting option in first card and then second card keeps both checked.
+    act(() => {
+      radios[1].click();
+    });
+    act(() => {
+      radios[2].click();
+    });
+    expect(radios[1].checked).toBe(true);
+    expect(radios[2].checked).toBe(true);
+  });
+
+  it('disables Reveal answer during in-flight grading and avoids stale verdict overwrite (FILE64-4)', async () => {
+    let resolveGrade!: (res: QuizGradeResult) => void;
+    const pendingGrade = new Promise<QuizGradeResult>((resolve) => {
+      resolveGrade = resolve;
+    });
+    const onGrade = vi.fn().mockReturnValue(pendingGrade);
+    const quiz: QuizQuestion[] = [
+      {
+        type: 'open',
+        prompt: 'Define idempotence.',
+        modelAnswer: 'Applying an operation multiple times yields the same result.',
+      },
+    ];
+
+    act(() => {
+      root.render(React.createElement(QuizCard, { quiz, onGrade }));
+    });
+
+    const textarea = container.querySelector('textarea')!;
+    expect(textarea.getAttribute('aria-label')).toBe('Answer for question 1');
+
+    act(() => {
+      setTextareaValue(textarea, 'Same result each time');
+    });
+
+    act(() => {
+      findButton(container, 'Check answer')!.click();
+    });
+
+    const revealBtn = findButton(container, 'Reveal answer');
+    expect(revealBtn?.disabled).toBe(true);
+
+    const spinner = container.querySelector('.animate-spin');
+    expect(spinner).not.toBeNull();
+    expect(spinner!.getAttribute('class')).toContain('motion-reduce:animate-none');
+
+    await act(async () => {
+      resolveGrade({ verdict: 'incorrect', feedback: 'Too brief.' });
+      await pendingGrade;
+    });
+
+    const verdictEl = Array.from(container.querySelectorAll('span')).find(
+      (s) => s.textContent?.trim() === 'incorrect',
+    );
+    expect(verdictEl?.className).toContain('text-red-700');
+    expect(verdictEl?.className).not.toContain('text-red-600');
+  });
+
+  it('assigns distinct accessible aria-labels to every open-answer textarea (XC13-12)', () => {
+    const quiz: QuizQuestion[] = [
+      { type: 'open', prompt: 'First question?', modelAnswer: 'First answer.' },
+      { type: 'open', prompt: 'Second question?', modelAnswer: 'Second answer.' },
+    ];
+    act(() => {
+      root.render(React.createElement(QuizCard, { quiz, onGrade: vi.fn() }));
+    });
+    const textareas = Array.from(container.querySelectorAll('textarea'));
+    expect(textareas).toHaveLength(2);
+    expect(textareas.map((el) => el.getAttribute('aria-label'))).toEqual([
+      'Answer for question 1',
+      'Answer for question 2',
+    ]);
+  });
 });

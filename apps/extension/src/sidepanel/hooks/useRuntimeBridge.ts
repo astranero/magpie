@@ -264,20 +264,81 @@ export function dispatchRuntimeBridgeMessage(
   return true;
 }
 
-function connectSidepanelLifecyclePort(): () => void {
-  let lifecyclePort: chrome.runtime.Port | null = null;
-  if (typeof chrome !== 'undefined' && chrome.runtime?.connect && chrome.tabs?.query) {
+const LIFECYCLE_RECONNECT_INITIAL_MS = 1_000;
+const LIFECYCLE_RECONNECT_MAX_MS = 30_000;
+const LIFECYCLE_STABLE_MS = 5_000;
+
+interface LifecyclePortState {
+  port: chrome.runtime.Port | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  retryDelayMs: number;
+  connectedAt: number;
+  tabId: number | null;
+  disposed: boolean;
+}
+
+function isRuntimeContextValid(): boolean {
+  if (typeof chrome === 'undefined' || typeof chrome.runtime?.connect !== 'function') return false;
+  return !('id' in chrome.runtime) || Boolean(chrome.runtime.id);
+}
+
+function scheduleLifecycleReconnect(state: LifecyclePortState): void {
+  if (state.disposed || state.timer !== null || state.tabId === null || !isRuntimeContextValid()) return;
+  const delay = state.retryDelayMs;
+  state.retryDelayMs = Math.min(state.retryDelayMs * 2, LIFECYCLE_RECONNECT_MAX_MS);
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    if (!state.disposed && state.tabId !== null) openLifecyclePort(state, state.tabId);
+  }, delay);
+}
+
+function openLifecyclePort(state: LifecyclePortState, tabId: number): void {
+  if (state.disposed || !isRuntimeContextValid()) return;
+  try {
+    const port = chrome.runtime.connect({ name: 'sidepanel-lifecycle' });
+    state.port = port;
+    state.connectedAt = Date.now();
+    port.onDisconnect?.addListener(() => {
+      if (state.port === port) state.port = null;
+      if (state.disposed) return;
+      if (Date.now() - state.connectedAt >= LIFECYCLE_STABLE_MS) {
+        state.retryDelayMs = LIFECYCLE_RECONNECT_INITIAL_MS;
+      }
+      scheduleLifecycleReconnect(state);
+    });
+    port.postMessage({ type: 'OPEN', tabId });
+  } catch {
+    state.port = null;
+    scheduleLifecycleReconnect(state);
+  }
+}
+
+export function connectSidepanelLifecyclePort(): () => void {
+  const state: LifecyclePortState = {
+    port: null,
+    timer: null,
+    retryDelayMs: LIFECYCLE_RECONNECT_INITIAL_MS,
+    connectedAt: 0,
+    tabId: null,
+    disposed: false,
+  };
+  if (typeof chrome !== 'undefined' && typeof chrome.runtime?.connect === 'function' && typeof chrome.tabs?.query === 'function') {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      if (state.disposed) return;
       const tabId = tabs?.[0]?.id;
       if (typeof tabId !== 'number') return;
-      try {
-        lifecyclePort = chrome.runtime.connect({ name: 'sidepanel-lifecycle' });
-        lifecyclePort.postMessage({ type: 'OPEN', tabId });
-      } catch { /* worker asleep — toggle degrades gracefully */ }
+      state.tabId = tabId;
+      openLifecyclePort(state, tabId);
     });
   }
   return () => {
-    try { lifecyclePort?.disconnect(); } catch { /* already gone */ }
+    state.disposed = true;
+    if (state.timer !== null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    try { state.port?.disconnect(); } catch { /* already gone */ }
+    state.port = null;
   };
 }
 
@@ -373,6 +434,7 @@ export function useRuntimeBridge(args: UseRuntimeBridgeArgs): void {
         clearTimeout(logFlushTimerRef.current);
         logFlushTimerRef.current = null;
       }
+      logBufferRef.current = {};
       disconnectLifecycle();
     };
   }, []);

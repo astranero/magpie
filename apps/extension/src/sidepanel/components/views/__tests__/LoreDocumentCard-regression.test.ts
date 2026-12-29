@@ -89,4 +89,22 @@ describe('LoreDocumentCard external URL safety', () => {
     expect(container.querySelector('button[title="Open original source"]')).toBeNull();
     expect(openSpy).not.toHaveBeenCalled();
   });
+
+  it('FILE-46-05: sets type="button" on all card buttons and descriptive aria-labels on icon-only DocActionRow controls', () => {
+    renderCard('https://example.com/article');
+
+    const allButtons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
+    expect(allButtons.length).toBeGreaterThanOrEqual(6);
+    for (const btn of allButtons) {
+      expect(btn.getAttribute('type')).toBe('button');
+    }
+
+    const readBtn = container.querySelector<HTMLButtonElement>('button[title="Read full document text"]');
+    const exportBtn = container.querySelector<HTMLButtonElement>('button[title="Export as Markdown"]');
+    const sourceBtn = container.querySelector<HTMLButtonElement>('button[title="Open original source"]');
+
+    expect(readBtn?.getAttribute('aria-label')).toBe('Read Saved Source');
+    expect(exportBtn?.getAttribute('aria-label')).toBe('Export Saved Source as Markdown');
+    expect(sourceBtn?.getAttribute('aria-label')).toBe('Open original source for Saved Source');
+  });
 });

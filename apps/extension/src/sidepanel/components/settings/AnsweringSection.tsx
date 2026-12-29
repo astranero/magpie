@@ -1,5 +1,7 @@
-import React, { useState } from 'react';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import React, { useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import '../../../i18n';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../components/ui/select';
 import { getCrashLog, clearCrashLog, formatCrashLog } from '../../../lib/crash-log';
 import { Section } from '../Section';
 import { ToggleSwitchRow } from './ToggleRow';
@@ -51,38 +53,121 @@ function parseAnsweringStorage(prev: AnsweringState, r: Record<string, unknown>)
   };
 }
 
+const LOCATION_SAVE_DEBOUNCE_MS = 300;
+
+function useLocationPersistence(
+  value: string,
+  updateField: <K extends keyof AnsweringState>(
+    key: K,
+    next: AnsweringState[K],
+    persistKey?: string,
+  ) => void,
+) {
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dirtyRef = useRef(false);
+  const latestRef = useRef(value);
+  latestRef.current = value;
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (dirtyRef.current) {
+        dirtyRef.current = false;
+        saveChromeSetting({ userLocation: latestRef.current.trim() });
+      }
+    };
+  }, []);
+
+  const handleChange = (next: string) => {
+    latestRef.current = next;
+    dirtyRef.current = true;
+    updateField('userLocation', next);
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      dirtyRef.current = false;
+      saveChromeSetting({ userLocation: latestRef.current.trim() });
+    }, LOCATION_SAVE_DEBOUNCE_MS);
+  };
+
+  const handleBlur = () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const trimmed = latestRef.current.trim();
+    latestRef.current = trimmed;
+    dirtyRef.current = false;
+    updateField('userLocation', trimmed, 'userLocation');
+  };
+
+  return { handleChange, handleBlur };
+}
+
+function useTimedStatus() {
+  const [status, setStatus] = useState('');
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
+  const showStatus = (message: string, durationMs: number) => {
+    if (!mountedRef.current) return;
+    setStatus(message);
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      setStatus('');
+    }, durationMs);
+  };
+
+  return { status, showStatus };
+}
+
 const DiagnosticsControl: React.FC = () => {
-  const [diagStatus, setDiagStatus] = useState('');
+  const { status: diagStatus, showStatus } = useTimedStatus();
 
   const handleCopy = async () => {
     const log = await getCrashLog();
     const text = log.length ? formatCrashLog(log) : '(no breadcrumbs recorded)';
     try {
       await navigator.clipboard.writeText(text);
-      setDiagStatus(`Copied ${log.length} breadcrumb(s)`);
+      showStatus(`Copied ${log.length} breadcrumb(s)`, 3000);
     } catch {
-      setDiagStatus('Copy failed');
+      showStatus('Copy failed', 3000);
     }
-    setTimeout(() => setDiagStatus(''), 3000);
   };
 
   const handleClear = async () => {
     await clearCrashLog();
-    setDiagStatus('Cleared');
-    setTimeout(() => setDiagStatus(''), 2000);
+    showStatus('Cleared', 2000);
   };
 
   return (
     <div className="space-y-1.5">
-      <label className="text-xs font-medium">Diagnostics</label>
+      <div className="text-xs font-medium">Diagnostics</div>
       <div className="flex gap-2 items-center">
         <button
+          type="button"
           className="flex-1 h-8 text-xs font-medium rounded-lg border border-border hover:bg-muted transition-colors"
           onClick={handleCopy}
         >
           Copy crash log
         </button>
         <button
+          type="button"
           className="h-8 px-3 text-xs font-medium rounded-lg text-muted-foreground hover:text-foreground"
           onClick={handleClear}
         >
@@ -100,55 +185,68 @@ const DiagnosticsControl: React.FC = () => {
 const AnsweringToggles: React.FC<{
   state: AnsweringState;
   onToggle: (key: 'webFallback' | 'webDataAgent' | 'jinaEnabled', storageKey: string) => void;
-}> = ({ state, onToggle }) => (
-  <>
-    <ToggleSwitchRow
-      label="Search the web when nothing matches (chat)"
-      description="Query search engines in chat if your workspace and open page can't answer. /research always searches."
-      checked={state.webFallback}
-      title="Toggle web-search fallback"
-      onToggle={() => onToggle('webFallback', 'chatWebFallback')}
-    />
-    <ToggleSwitchRow
-      label={
-        <>
-          Web-data agent (<code>/data</code>)
-        </>
-      }
-      description={
-        <>
-          Let <code>/data</code> discover a site's public APIs (from the page's own network calls)
-          and fetch + analyze them. Credential-free — public data only. Off by default.
-        </>
-      }
-      checked={state.webDataAgent}
-      title="Toggle the web-data agent"
-      onToggle={() => onToggle('webDataAgent', 'webDataAgentEnabled')}
-    />
-    <ToggleSwitchRow
-      align="start"
-      label="Jina Reader proxy for research scraping"
-      description="Scrape web content through r.jina.ai for high-quality parser extraction."
-      checked={state.jinaEnabled}
-      title="Toggle Jina Reader proxy"
-      onToggle={() => onToggle('jinaEnabled', 'jinaReaderEnabled')}
-    />
-  </>
-);
+}> = ({ state, onToggle }) => {
+  const { t } = useTranslation();
+  return (
+    <>
+      <ToggleSwitchRow
+        label={t('settings.webFallback')}
+        description={t('settings.webFallbackDesc')}
+        checked={state.webFallback}
+        title="Toggle web-search fallback"
+        onToggle={() => onToggle('webFallback', 'chatWebFallback')}
+      />
+      <ToggleSwitchRow
+        label={
+          <>
+            Web-data agent (<code>/data</code>)
+          </>
+        }
+        description={
+          <>
+            Let <code>/data</code> discover a site's public APIs (from the page's own network calls)
+            and fetch + analyze them. Credential-free — public data only. Off by default.
+          </>
+        }
+        checked={state.webDataAgent}
+        title="Toggle the web-data agent"
+        onToggle={() => onToggle('webDataAgent', 'webDataAgentEnabled')}
+      />
+      <ToggleSwitchRow
+        align="start"
+        label="Jina Reader proxy for research scraping"
+        description="Scrape web content through r.jina.ai for high-quality parser extraction."
+        checked={state.jinaEnabled}
+        title="Toggle Jina Reader proxy"
+        onToggle={() => onToggle('jinaEnabled', 'jinaReaderEnabled')}
+      />
+    </>
+  );
+};
 
 const PageContextSelect: React.FC<{
   value: PageContextStrategy;
   onChange: (value: PageContextStrategy) => void;
 }> = ({ value, onChange }) => (
   <div className="space-y-1.5">
-    <label className="text-xs font-medium">Page context — gathering extra detail</label>
+    <label
+      id="answering-page-context-label"
+      htmlFor="answering-page-context"
+      className="text-xs font-medium"
+    >
+      Page context — gathering extra detail
+    </label>
     <Select
       value={value}
       onValueChange={(v) => {
         if (v) onChange(v as PageContextStrategy);
       }}
     >
-      <SelectTrigger className="w-full rounded-lg text-xs">
+      <SelectTrigger
+        id="answering-page-context"
+        aria-labelledby="answering-page-context-label"
+        className="w-full rounded-lg text-xs"
+      >
         <SelectValue />
       </SelectTrigger>
       <SelectContent className="border border-border rounded-lg shadow-card">
@@ -171,12 +269,14 @@ const PageContextSelect: React.FC<{
 );
 
 export const AnsweringSection: React.FC = () => {
+  const { t } = useTranslation();
   const { state, updateField } = useChromeStorageState(
     DEFAULT_ANSWERING_STATE,
     ANSWERING_STORAGE_KEYS,
     parseAnsweringStorage,
   );
   const tzGuess = guessTimezoneCity();
+  const locationPersistence = useLocationPersistence(state.userLocation, updateField);
 
   const toggleFlag = (key: 'webFallback' | 'webDataAgent' | 'jinaEnabled', storageKey: string) => {
     updateField(key, !state[key], storageKey);
@@ -185,7 +285,7 @@ export const AnsweringSection: React.FC = () => {
   return (
     <Section
       id="answering"
-      title="Answering"
+      title={t('settings.answering')}
       subtitle="Configure response generation sources."
       defaultOpen={false}
     >
@@ -195,12 +295,15 @@ export const AnsweringSection: React.FC = () => {
         onChange={(v) => updateField('pageCtxStrategy', v, 'pageContextStrategy')}
       />
       <div className="space-y-1.5">
-        <label className="text-xs font-medium">Your location</label>
+        <label htmlFor="answering-user-location" className="text-xs font-medium">
+          Your location
+        </label>
         <input
+          id="answering-user-location"
           type="text"
           value={state.userLocation}
-          onChange={(e) => updateField('userLocation', e.target.value)}
-          onBlur={() => saveChromeSetting({ userLocation: state.userLocation.trim() })}
+          onChange={(e) => locationPersistence.handleChange(e.target.value)}
+          onBlur={locationPersistence.handleBlur}
           placeholder={tzGuess ? `e.g. ${tzGuess}` : 'City, region or country'}
           className="w-full rounded-lg border border-border bg-background px-3 py-2 text-xs font-mono"
         />

@@ -3,7 +3,13 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
-import { CITATION_REGEX, normalizeCitations } from '../../../lib/citations';
+import {
+  buildAnchorNumberMap,
+  extractAnchorOrder,
+  linkifyAnchorMarkers,
+  normalizeCitations,
+  transformOutsideCode,
+} from '../../../lib/citations';
 import { sanitizeMarkdownUrl } from '../../../lib/markdown-safety';
 import { stripInvisibleMathOps } from '../../../lib/unicode-text';
 import { ResolvedCitation } from '../../types';
@@ -32,8 +38,10 @@ export interface MarkdownMessageProps {
 interface CitationGroup {
   docId: string;
   docTitle: string;
-  entries: { idx: number; anchor: string; cite: ResolvedCitation }[];
+  entries: { num: number; anchor: string; cite: ResolvedCitation }[];
 }
+
+export { extractAnchorOrder };
 
 function escapeCurrencyInMath(inner: string, includeInr = false): string {
   const base = inner
@@ -43,58 +51,127 @@ function escapeCurrencyInMath(inner: string, includeInr = false): string {
   return includeInr ? base.replace(/₹/g, '\\text{INR}') : base;
 }
 
+function findUnescapedMarker(seg: string, from: number, marker: string): number {
+  let j = from;
+  while (j < seg.length) {
+    if (seg.startsWith(marker, j)) return j;
+    j += seg[j] === '\\' ? 2 : 1;
+  }
+  return -1;
+}
+
+function tryConsumeDelimited(
+  seg: string,
+  i: number,
+  open: string,
+  close: string,
+  wrap: string
+): { text: string; next: number } | null {
+  if (!seg.startsWith(open, i)) return null;
+  const end = findUnescapedMarker(seg, i + open.length, close);
+  if (end === -1) return null;
+  const inner = escapeCurrencyInMath(seg.slice(i + open.length, end), true);
+  return { text: `${wrap}${inner}${wrap}`, next: end + close.length };
+}
+
+function isInvalidInlineClose(seg: string, closeIdx: number): boolean {
+  const prevCh = seg[closeIdx - 1];
+  const afterCh = seg[closeIdx + 1] ?? '';
+  if (/\s/.test(prevCh) || prevCh === '(' || prevCh === '[') return true;
+  if (prevCh === '"' && /\s/.test(seg[closeIdx - 2] ?? '')) return true;
+  return afterCh === '$' || /\d/.test(afterCh);
+}
+
+function findInlineMathEnd(seg: string, openIdx: number): number {
+  const nextCh = seg[openIdx + 1];
+  if (!nextCh || /\s/.test(nextCh) || nextCh === '$') return -1;
+  let j = openIdx + 1;
+  while (j < seg.length) {
+    const ch = seg[j];
+    if (ch === '\n') return -1;
+    if (ch === '\\') { j += 2; continue; }
+    if (ch === '$') return isInvalidInlineClose(seg, j) ? -1 : j;
+    j += 1;
+  }
+  return -1;
+}
+
+function consumeBackslashToken(seg: string, i: number): { text: string; next: number } {
+  const delimited =
+    tryConsumeDelimited(seg, i, '\\[', '\\]', '$$') ??
+    tryConsumeDelimited(seg, i, '\\(', '\\)', '$');
+  if (delimited) return delimited;
+  const next = seg[i + 1];
+  if (next === '\\' || next === '$') return { text: seg.slice(i, i + 2), next: i + 2 };
+  return { text: '\\', next: i + 1 };
+}
+
+function consumeDollarToken(seg: string, i: number): { text: string; next: number } {
+  const display = tryConsumeDelimited(seg, i, '$$', '$$', '$$');
+  if (display) return display;
+  if (seg[i + 1] === '$') return { text: '$$', next: i + 2 };
+  const end = findInlineMathEnd(seg, i);
+  if (end !== -1) {
+    return { text: `$${escapeCurrencyInMath(seg.slice(i + 1, end), true)}$`, next: end + 1 };
+  }
+  return { text: /\d/.test(seg[i + 1] ?? '') ? '\\$' : '$', next: i + 1 };
+}
+
+function normalizeLatexSegment(seg: string): string {
+  let out = '';
+  let i = 0;
+  while (i < seg.length) {
+    const ch = seg[i];
+    if (ch === '\\') {
+      const tok = consumeBackslashToken(seg, i);
+      out += tok.text;
+      i = tok.next;
+    } else if (ch === '$') {
+      const tok = consumeDollarToken(seg, i);
+      out += tok.text;
+      i = tok.next;
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
 /**
  * Convert classic TeX delimiters `\( \)` / `\[ \]` to `$` / `$$` and guard
  * currency symbols outside/inside math while leaving code spans/fences untouched.
  */
-function normalizeLatexDelimiters(text: string): string {
-  const parts = text.split(/(```[\s\S]*?```|`[^`]*`)/g);
-  for (let i = 0; i < parts.length; i += 2) {
-    parts[i] = parts[i]
-      .replace(/(\\)?\\\[([\s\S]*?)\\\]/g, (full, esc, inner) =>
-        esc ? full : `$$${escapeCurrencyInMath(inner)}$$`
-      )
-      .replace(/(\\)?\\\(([\s\S]*?)\\\)/g, (full, esc, inner) =>
-        esc ? full : `$${escapeCurrencyInMath(inner)}$`
-      )
-      .replace(/(?<![\\$])\$(?=\d)/g, '\\$')
-      .replace(/(\$\$[\s\S]*?\$\$|\$[^$\n]+\$)/g, block => escapeCurrencyInMath(block, true));
-  }
-  return parts.join('');
+export function normalizeLatexDelimiters(text: string): string {
+  return transformOutsideCode(text, normalizeLatexSegment);
 }
 
-function extractAnchorOrder(text: string): string[] {
-  const seen = new Set<string>();
-  const patterns = [
-    new RegExp(CITATION_REGEX.source, 'g'),
-    /\(#cite:([a-z]\w{1,8}\.s\d+\.p\d+(?:\.\d+)?)\)/gi,
-  ];
-  for (const re of patterns) {
-    for (const match of text.matchAll(re)) {
-      if (match[1]) seen.add(match[1]);
-    }
-  }
-  return [...seen];
+export function linkifyCitations(text: string, anchorOrder: string[]): string {
+  return linkifyAnchorMarkers(text, anchorOrder);
 }
 
 function groupCitationsByDoc(
   anchorOrder: string[],
-  citations: Map<string, ResolvedCitation>
+  citations: Map<string, ResolvedCitation>,
+  anchorNumbers: Map<string, number>
 ): CitationGroup[] {
   const groups: CitationGroup[] = [];
   const groupMap = new Map<string, number>();
   anchorOrder.forEach((anchor, idx) => {
     const cite = citations.get(anchor);
     if (!cite) return;
+    const num = anchorNumbers.get(anchor) ?? idx + 1;
     const existing = groupMap.get(cite.docId);
     if (existing !== undefined) {
-      groups[existing].entries.push({ idx, anchor, cite });
+      groups[existing].entries.push({ num, anchor, cite });
       return;
     }
     groupMap.set(cite.docId, groups.length);
-    groups.push({ docId: cite.docId, docTitle: cite.docTitle, entries: [{ idx, anchor, cite }] });
+    groups.push({ docId: cite.docId, docTitle: cite.docTitle, entries: [{ num, anchor, cite }] });
   });
-  return groups;
+  return groups.sort(
+    (a, b) => Math.min(...a.entries.map(e => e.num)) - Math.min(...b.entries.map(e => e.num))
+  );
 }
 
 function formatCiteSection(cite: ResolvedCitation): string {
@@ -139,12 +216,14 @@ const CitationChip: React.FC<{
 };
 
 interface MarkdownLinkProps extends React.AnchorHTMLAttributes<HTMLAnchorElement> {
+  node?: unknown;
   citations: Map<string, ResolvedCitation>;
   onOpenDocument?: (docId: string, anchorId?: string) => void;
   onOpenExternalLink?: (url: string) => void;
 }
 
 const MarkdownLink: React.FC<MarkdownLinkProps> = ({
+  node: _node,
   href,
   children,
   citations,
@@ -152,6 +231,7 @@ const MarkdownLink: React.FC<MarkdownLinkProps> = ({
   onOpenExternalLink,
   ...props
 }) => {
+  void _node;
   if (href?.startsWith('#cite:')) {
     const anchor = href.slice(6);
     return (
@@ -198,7 +278,7 @@ const ResolvedSourcesFooter: React.FC<{
     <div className="text-xs font-medium text-muted-foreground mb-1.5">Sources</div>
     <ol className="space-y-1 list-none p-0 m-0">
       {groups.map(group => {
-        const nums = group.entries.map(e => e.idx + 1);
+        const nums = [...new Set(group.entries.map(e => e.num))].sort((a, b) => a - b);
         const firstAnchor = group.entries[0].anchor;
         return (
           <li key={group.docId} className="flex items-start gap-1.5 text-[11px] text-muted-foreground">
@@ -265,14 +345,15 @@ const StreamingPlaintext: React.FC<{ rawText: string; compact?: boolean; announc
 
 const SourcesSection: React.FC<{
   anchorOrder: string[];
+  anchorNumbers: Map<string, number>;
   citations: Map<string, ResolvedCitation>;
   sources?: Array<{ docId: string; docTitle: string; url?: string }>;
   onOpenDocument?: (docId: string, anchorId?: string) => void;
-}> = ({ anchorOrder, citations, sources, onOpenDocument }) => {
+}> = ({ anchorOrder, anchorNumbers, citations, sources, onOpenDocument }) => {
   if (anchorOrder.length > 0 && citations.size > 0) {
     return (
       <ResolvedSourcesFooter
-        groups={groupCitationsByDoc(anchorOrder, citations)}
+        groups={groupCitationsByDoc(anchorOrder, citations, anchorNumbers)}
         onOpenDocument={onOpenDocument}
       />
     );
@@ -292,7 +373,10 @@ function useCitationResolution(
 
   useEffect(() => {
     let alive = true;
-    if (anchorOrder.length === 0) return undefined;
+    if (anchorOrder.length === 0) {
+      setCitations(prev => (prev.size === 0 ? prev : new Map()));
+      return undefined;
+    }
     const timer = setTimeout(() => {
       const resolveText = text + '\n' + anchorOrder.map(a => `[${a}]`).join(' ');
       resolveCitations(resolveText)
@@ -337,29 +421,33 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
     [rawText, fastPath]
   );
   const anchorOrder = useMemo(() => (fastPath ? [] : extractAnchorOrder(text)), [text, fastPath]);
+  const anchorNumbers = useMemo(
+    () => (fastPath ? new Map<string, number>() : buildAnchorNumberMap(text, anchorOrder)),
+    [text, anchorOrder, fastPath]
+  );
   const citations = useCitationResolution(text, anchorOrder, resolveCitations);
   const announce = useStreamAnnounce(streaming, rawText);
   const components = useMemo<React.ComponentProps<typeof ReactMarkdown>['components']>(
     () => ({
       pre: CodeBlockPre,
-      a: linkProps => (
-        <MarkdownLink
-          {...linkProps}
-          citations={citations}
-          onOpenDocument={onOpenDocument}
-          onOpenExternalLink={onOpenExternalLink}
-        />
-      ),
+      a: ({ node: _node, ...linkProps }) => {
+        void _node;
+        return (
+          <MarkdownLink
+            {...linkProps}
+            citations={citations}
+            onOpenDocument={onOpenDocument}
+            onOpenExternalLink={onOpenExternalLink}
+          />
+        );
+      },
     }),
     [citations, onOpenDocument, onOpenExternalLink]
   );
 
   if (fastPath) return <StreamingPlaintext rawText={rawText} compact={compact} announce={announce} />;
 
-  const processed = text.replace(
-    new RegExp(CITATION_REGEX.source, 'g'),
-    (_full, anchor) => `[${anchorOrder.indexOf(anchor) + 1}](#cite:${anchor})`
-  );
+  const processed = linkifyAnchorMarkers(text, anchorOrder, anchorNumbers);
 
   return (
     <div>
@@ -374,7 +462,13 @@ const MarkdownMessageInner: React.FC<MarkdownMessageProps> = ({
           {processed}
         </ReactMarkdown>
       </div>
-      <SourcesSection anchorOrder={anchorOrder} citations={citations} sources={sources} onOpenDocument={onOpenDocument} />
+      <SourcesSection
+        anchorOrder={anchorOrder}
+        anchorNumbers={anchorNumbers}
+        citations={citations}
+        sources={sources}
+        onOpenDocument={onOpenDocument}
+      />
     </div>
   );
 };

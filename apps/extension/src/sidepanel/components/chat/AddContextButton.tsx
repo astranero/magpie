@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { FileText, Image as ImageIcon, Paperclip } from 'lucide-react';
 
 const ContextMenuOption: React.FC<{
@@ -10,10 +10,14 @@ const ContextMenuOption: React.FC<{
 }> = ({ icon, iconBgClass, title, description, onClick }) => (
   <button
     type="button"
+    role="menuitem"
     onClick={onClick}
-    className="w-full text-left p-2 rounded-lg hover:bg-accent text-foreground flex items-start gap-3 transition-colors group"
+    className="w-full text-left p-2 rounded-lg hover:bg-accent text-foreground flex items-start gap-3 transition-colors motion-reduce:transition-none group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
   >
-    <div className={`h-8 w-8 rounded-lg flex items-center justify-center shrink-0 transition-colors ${iconBgClass}`}>
+    <div
+      aria-hidden="true"
+      className={`h-8 w-8 rounded-lg flex items-center justify-center shrink-0 transition-colors motion-reduce:transition-none ${iconBgClass}`}
+    >
       {icon}
     </div>
     <div className="min-w-0 flex-1">
@@ -24,12 +28,18 @@ const ContextMenuOption: React.FC<{
 );
 
 const AddContextMenu: React.FC<{
+  id: string;
   onUploadPdf?: () => void;
   onUploadMarkdown?: () => void;
   onPickImage?: () => void;
   onClose: () => void;
-}> = ({ onUploadPdf, onUploadMarkdown, onPickImage, onClose }) => (
-  <div className="absolute bottom-full left-0 mb-1.5 w-64 rounded-xl border border-border bg-popover text-popover-foreground shadow-card p-1.5 z-[100] flex flex-col gap-1 animate-in fade-in slide-in-from-bottom-2">
+}> = ({ id, onUploadPdf, onUploadMarkdown, onPickImage, onClose }) => (
+  <div
+    id={id}
+    role="menu"
+    aria-label="Add files"
+    className="absolute bottom-full left-0 mb-1.5 w-64 rounded-xl border border-border bg-popover text-popover-foreground shadow-card p-1.5 z-[100] flex flex-col gap-1 animate-in fade-in slide-in-from-bottom-2 motion-reduce:animate-none"
+  >
     <ContextMenuOption
       icon={<FileText size={16} />}
       iconBgClass="bg-red-500/10 text-red-500 group-hover:bg-red-500/20"
@@ -56,6 +66,32 @@ const AddContextMenu: React.FC<{
   </div>
 );
 
+function useMenuDismiss(
+  isOpen: boolean,
+  containerRef: React.RefObject<HTMLDivElement>,
+  triggerRef: React.RefObject<HTMLButtonElement>,
+  onClose: () => void,
+): void {
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) onClose();
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      onClose();
+      triggerRef.current?.focus();
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isOpen, containerRef, triggerRef, onClose]);
+}
+
 /** Paperclip menu for uploading PDF/Markdown sources or attaching an image. */
 export const AddContextButton: React.FC<{
   onUploadMarkdown?: () => void;
@@ -63,19 +99,13 @@ export const AddContextButton: React.FC<{
   onAttachImage?: (file: File) => void;
 }> = ({ onUploadMarkdown, onUploadPdf, onAttachImage }) => {
   const [isOpen, setIsOpen] = useState(false);
+  const menuId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const closeMenu = useCallback(() => setIsOpen(false), []);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleOutsideClick = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setIsOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutsideClick);
-    return () => document.removeEventListener('mousedown', handleOutsideClick);
-  }, [isOpen]);
+  useMenuDismiss(isOpen, containerRef, triggerRef, closeMenu);
 
   const handleImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -87,21 +117,30 @@ export const AddContextButton: React.FC<{
   return (
     <div ref={containerRef} className="relative shrink-0 self-center pl-2">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setIsOpen(v => !v)}
-        className="h-8 w-8 flex items-center justify-center rounded-lg border border-border hover:bg-accent text-muted-foreground hover:text-foreground transition-all duration-200 shadow-sm focus:outline-none"
+        className="h-8 w-8 flex items-center justify-center rounded-lg border border-border hover:bg-accent text-muted-foreground hover:text-foreground transition-all duration-200 motion-reduce:transition-none shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         title="Add files"
         aria-label="Add files"
+        aria-expanded={isOpen}
+        aria-haspopup="menu"
+        aria-controls={isOpen ? menuId : undefined}
       >
-        <Paperclip size={14} className={`transition-transform duration-200 ${isOpen ? 'rotate-45 text-primary' : ''}`} />
+        <Paperclip
+          size={14}
+          aria-hidden="true"
+          className={`transition-transform duration-200 motion-reduce:transition-none ${isOpen ? 'rotate-45 text-primary' : ''}`}
+        />
       </button>
 
       {isOpen && (
         <AddContextMenu
+          id={menuId}
           onUploadPdf={onUploadPdf}
           onUploadMarkdown={onUploadMarkdown}
           onPickImage={onAttachImage ? () => imageInputRef.current?.click() : undefined}
-          onClose={() => setIsOpen(false)}
+          onClose={closeMenu}
         />
       )}
 

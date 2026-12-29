@@ -1,9 +1,25 @@
-import React, { useEffect, useState } from 'react';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import { Button } from '../../../components/ui/button';
+import { Input } from '../../../components/ui/input';
 import { CustomSkill, sanitizeCustomSkill } from '../../../lib/commands';
 import { Section } from '../Section';
-import { readChromeSettings, saveChromeSetting } from './storage-helpers';
+import { extractErrorMessage } from './storage-helpers';
+
+export async function readStoredCustomSkills(): Promise<CustomSkill[] | null> {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) return null;
+  const r = await chrome.storage.local.get(['customSkills']);
+  return Array.isArray(r.customSkills) ? (r.customSkills as CustomSkill[]) : [];
+}
+
+export async function mutateStoredCustomSkills(
+  updater: (latest: CustomSkill[]) => CustomSkill[],
+): Promise<CustomSkill[] | null> {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) return null;
+  const latest = (await readStoredCustomSkills()) ?? [];
+  const next = updater(latest);
+  await chrome.storage.local.set({ customSkills: next });
+  return next;
+}
 
 function validateNewSkill(
   rawCmd: string,
@@ -44,7 +60,8 @@ const CustomSkillList: React.FC<{
           </div>
           <button
             type="button"
-            className="shrink-0 text-[11px] font-medium text-muted-foreground hover:text-destructive"
+            aria-label={`Remove ${sk.cmd}`}
+            className="shrink-0 rounded text-[11px] font-medium text-muted-foreground hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={() => onRemove(sk.cmd)}
           >
             Remove
@@ -55,10 +72,33 @@ const CustomSkillList: React.FC<{
   );
 };
 
+const SkillInputRow: React.FC<{
+  id: string;
+  label: string;
+  value: string;
+  placeholder: string;
+  onChange: (value: string) => void;
+}> = ({ id, label, value, placeholder, onChange }) => (
+  <div className="space-y-1.5">
+    <label htmlFor={id} className="text-xs font-medium">
+      {label}
+    </label>
+    <Input
+      id={id}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={placeholder}
+      className="rounded-lg text-xs"
+    />
+  </div>
+);
+
 const AddSkillForm: React.FC<{
   existingSkills: CustomSkill[];
   onAdd: (skill: CustomSkill) => void;
 }> = ({ existingSkills, onAdd }) => {
+  const idPrefix = useId();
+  const promptId = `${idPrefix}-prompt`;
   const [newCmd, setNewCmd] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [newPrompt, setNewPrompt] = useState('');
@@ -79,32 +119,19 @@ const AddSkillForm: React.FC<{
 
   return (
     <>
+      <SkillInputRow id={`${idPrefix}-trigger`} label="Trigger" value={newCmd} placeholder="/competitors" onChange={setNewCmd} />
+      <SkillInputRow id={`${idPrefix}-desc`} label="Description" value={newDesc} placeholder="Research the competitive landscape" onChange={setNewDesc} />
       <div className="space-y-1.5">
-        <label className="text-xs font-medium">Trigger</label>
-        <Input
-          value={newCmd}
-          onChange={(e) => setNewCmd(e.target.value)}
-          placeholder="/competitors"
-          className="rounded-lg text-xs"
-        />
-      </div>
-      <div className="space-y-1.5">
-        <label className="text-xs font-medium">Description</label>
-        <Input
-          value={newDesc}
-          onChange={(e) => setNewDesc(e.target.value)}
-          placeholder="Research the competitive landscape"
-          className="rounded-lg text-xs"
-        />
-      </div>
-      <div className="space-y-1.5">
-        <label className="text-xs font-medium">Prompt</label>
+        <label htmlFor={promptId} className="text-xs font-medium">
+          Prompt
+        </label>
         <textarea
+          id={promptId}
           value={newPrompt}
           onChange={(e) => setNewPrompt(e.target.value)}
           placeholder="You are a competitive analyst. For the topic, identify competitors..."
           rows={3}
-          className="w-full rounded-lg border-input bg-background px-3 py-2 text-xs font-mono placeholder:text-muted-foreground focus:outline-none focus:border-primary"
+          className="w-full rounded-lg border border-input bg-background px-3 py-2 text-xs font-mono placeholder:text-muted-foreground focus-visible:outline-none focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-ring"
         />
       </div>
       {skillError && <p className="text-[10px] text-destructive font-mono">{skillError}</p>}
@@ -115,19 +142,81 @@ const AddSkillForm: React.FC<{
   );
 };
 
-export const CustomCommandsSection: React.FC = () => {
+function hasChromeLocalStorage(): boolean {
+  return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);
+}
+
+function subscribeCustomSkillsChanges(onSkills: (skills: CustomSkill[]) => void): () => void {
+  if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) return () => {};
+  const listener = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+    if (area !== 'local' || !('customSkills' in changes)) return;
+    const next = changes.customSkills.newValue;
+    onSkills(Array.isArray(next) ? (next as CustomSkill[]) : []);
+  };
+  chrome.storage.onChanged.addListener(listener);
+  return () => chrome.storage.onChanged.removeListener(listener);
+}
+
+function useCustomSkills() {
   const [customSkills, setCustomSkills] = useState<CustomSkill[]>([]);
+  const [persistError, setPersistError] = useState('');
+  const mountedRef = useRef(true);
+  const versionRef = useRef(0);
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
-    readChromeSettings(['customSkills'], (r) => {
-      if (Array.isArray(r.customSkills)) setCustomSkills(r.customSkills as CustomSkill[]);
+    let alive = true;
+    mountedRef.current = true;
+    const startVersion = versionRef.current;
+
+    const unsubscribe = subscribeCustomSkillsChanges((next) => {
+      versionRef.current += 1;
+      setCustomSkills(next);
     });
+
+    readStoredCustomSkills()
+      .then((loaded) => {
+        if (alive && loaded !== null && versionRef.current === startVersion) {
+          setCustomSkills(loaded);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      alive = false;
+      mountedRef.current = false;
+      unsubscribe();
+    };
   }, []);
 
-  const persistSkills = (list: CustomSkill[]) => {
-    setCustomSkills(list);
-    saveChromeSetting({ customSkills: list });
+  const runQueuedMutation = async (updater: (latest: CustomSkill[]) => CustomSkill[]) => {
+    try {
+      const next = await mutateStoredCustomSkills(updater);
+      if (!mountedRef.current || next === null) return;
+      versionRef.current += 1;
+      setCustomSkills(next);
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        setPersistError(`Failed to save custom commands: ${extractErrorMessage(err, String(err))}`);
+      }
+    }
   };
+
+  const applyMutation = (updater: (latest: CustomSkill[]) => CustomSkill[]) => {
+    if (!hasChromeLocalStorage()) {
+      setCustomSkills(updater);
+      return;
+    }
+    versionRef.current += 1;
+    setPersistError('');
+    writeQueueRef.current = writeQueueRef.current.then(() => runQueuedMutation(updater));
+  };
+
+  return { customSkills, persistError, applyMutation };
+}
+
+export const CustomCommandsSection: React.FC = () => {
+  const { customSkills, persistError, applyMutation } = useCustomSkills();
 
   return (
     <Section
@@ -138,12 +227,19 @@ export const CustomCommandsSection: React.FC = () => {
     >
       <CustomSkillList
         skills={customSkills}
-        onRemove={(cmd) => persistSkills(customSkills.filter((x) => x.cmd !== cmd))}
+        onRemove={(cmd) => applyMutation((latest) => latest.filter((x) => x.cmd !== cmd))}
       />
       <AddSkillForm
         existingSkills={customSkills}
-        onAdd={(skill) => persistSkills([...customSkills, skill])}
+        onAdd={(skill) =>
+          applyMutation((latest) => (latest.some((x) => x.cmd === skill.cmd) ? latest : [...latest, skill]))
+        }
       />
+      {persistError && (
+        <p role="alert" className="text-[10px] text-destructive font-mono">
+          {persistError}
+        </p>
+      )}
       <p className="text-[10px] text-muted-foreground font-mono leading-normal">
         Commands execute prompt directives over workspace library context.
       </p>

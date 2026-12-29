@@ -82,17 +82,17 @@ function useSyncSnapshot(): SyncSnapshot | null {
 function getSyncBadgeProps(pending: number) {
   if (pending === 0) {
     return {
-      textClass: 'text-emerald-600 dark:text-emerald-400',
+      textClass: 'text-emerald-700 dark:text-emerald-400',
       dotClass: 'bg-emerald-500',
       label: 'Up to date',
       pendingValueClass: '',
     };
   }
   return {
-    textClass: 'text-amber-700 dark:text-highlight',
+    textClass: 'text-amber-800 dark:text-highlight',
     dotClass: 'bg-amber-500 animate-pulse motion-reduce:animate-none',
     label: `${pending} pending`,
-    pendingValueClass: 'text-amber-700 dark:text-highlight',
+    pendingValueClass: 'text-amber-800 dark:text-highlight',
   };
 }
 

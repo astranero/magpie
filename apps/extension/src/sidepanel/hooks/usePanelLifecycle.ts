@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { get, set } from 'idb-keyval';
 import { isExtensionOriginSender, type RuntimeSenderLike } from '../../lib/sender-guard';
 import type { LinkPreviewState } from '../components/LinkPreview';
@@ -84,62 +84,102 @@ async function fetchUrlPreview(url: string, setLinkPreview: SetPreviewFn): Promi
   });
 }
 
-function patchPreviewState(setLinkPreview: SetPreviewFn, patch: Partial<LinkPreviewState>): void {
-  setLinkPreview((prev) => (prev ? { ...prev, ...patch } : prev));
+function patchPreviewState(setLinkPreview: SetPreviewFn, url: string, patch: Partial<LinkPreviewState>): void {
+  setLinkPreview((prev) => (prev && prev.url === url ? { ...prev, ...patch } : prev));
 }
 
-async function capturePreviewUrl(
+export async function capturePreviewUrl(
   preview: LinkPreviewState | null,
   activeProjectId: string,
   setLinkPreview: SetPreviewFn,
   showToast: ShowToastFn,
-  loadDocuments: (projectId: string) => Promise<void>
+  loadDocuments: (projectId: string) => Promise<void>,
+  capturingUrlsRef?: MutableRefObject<Set<string>>
 ): Promise<void> {
-  if (!preview?.url || preview.capturing) return;
-  patchPreviewState(setLinkPreview, { capturing: true });
-  const res = await msg('CAPTURE_URL', { url: preview.url, projectId: activeProjectId });
-  if (res.success !== false && res.docId) {
-    patchPreviewState(setLinkPreview, { capturing: false, captured: true });
-    const title = String(res.title || '').slice(0, 40);
-    const toastText = res.isDuplicate
-      ? 'Already in your library — linked to this workspace'
-      : `✓ Captured: "${title}"`;
-    showToast('success', toastText);
-    if (activeProjectId) void loadDocuments(activeProjectId);
-    return;
+  const url = preview?.url;
+  if (!url || preview.capturing || capturingUrlsRef?.current.has(url)) return;
+  capturingUrlsRef?.current.add(url);
+  patchPreviewState(setLinkPreview, url, { capturing: true });
+  try {
+    const res = await msg('CAPTURE_URL', { url, projectId: activeProjectId });
+    if (res.success !== false && res.docId) {
+      patchPreviewState(setLinkPreview, url, { capturing: false, captured: true });
+      const title = String(res.title || '').slice(0, 40);
+      const toastText = res.isDuplicate
+        ? 'Already in your library — linked to this workspace'
+        : `✓ Captured: "${title}"`;
+      showToast('success', toastText);
+      if (activeProjectId) void loadDocuments(activeProjectId);
+      return;
+    }
+    patchPreviewState(setLinkPreview, url, { capturing: false });
+    showToast('error', (res.error as string) || 'Capture failed');
+  } catch (err) {
+    patchPreviewState(setLinkPreview, url, { capturing: false });
+    showToast('error', err instanceof Error ? err.message : 'Capture failed');
+  } finally {
+    capturingUrlsRef?.current.delete(url);
   }
-  patchPreviewState(setLinkPreview, { capturing: false });
-  showToast('error', (res.error as string) || 'Capture failed');
 }
 
 export function useToast() {
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  useEffect(() => () => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+  }, []);
+
   const dismissToast = useCallback(() => {
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
     setToast(null);
   }, []);
 
   const showToast = useCallback<ShowToastFn>((type, text) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast({ type, text });
-    toastTimerRef.current = setTimeout(() => setToast(null), 4000);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 4000);
   }, []);
 
   return { toast, showToast, dismissToast };
 }
 
-function useViewPersistence() {
-  const [view, setView] = useState<View>('chat');
+export function useViewPersistence() {
+  const [view, setViewState] = useState<View>('chat');
+  const hydratedRef = useRef(false);
+  const dirtyRef = useRef(false);
 
-  useEffect(() => {
-    get('ara-last-view')
-      .then((v) => { if (isRestorableView(v)) setView(v); })
-      .catch(() => {});
+  const setView = useCallback<React.Dispatch<React.SetStateAction<View>>>((next) => {
+    dirtyRef.current = true;
+    setViewState(next);
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    get('ara-last-view')
+      .then((v) => {
+        hydratedRef.current = true;
+        if (!cancelled && !dirtyRef.current && isRestorableView(v)) {
+          setViewState(v);
+        }
+      })
+      .catch(() => {
+        hydratedRef.current = true;
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!hydratedRef.current && !dirtyRef.current) return;
     if (isRestorableView(view)) set('ara-last-view', view).catch(() => {});
   }, [view]);
 
@@ -214,11 +254,12 @@ export function useLinkPreview(
   loadDocuments: (projectId: string) => Promise<void>
 ) {
   const [linkPreview, setLinkPreview] = useState<LinkPreviewState | null>(null);
+  const capturingUrlsRef = useRef<Set<string>>(new Set());
 
   const openLinkPreview = useCallback((url: string) => fetchUrlPreview(url, setLinkPreview), []);
   const openLinkInTab = useCallback((url: string) => openUrlInActiveTab(url), []);
   const captureLinkPreview = useCallback(
-    () => capturePreviewUrl(linkPreview, activeProjectId, setLinkPreview, showToast, loadDocuments),
+    () => capturePreviewUrl(linkPreview, activeProjectId, setLinkPreview, showToast, loadDocuments, capturingUrlsRef),
     [linkPreview, activeProjectId, showToast, loadDocuments]
   );
 

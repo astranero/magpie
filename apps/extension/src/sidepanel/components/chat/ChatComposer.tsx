@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Image as ImageIcon, Loader2, Send, Sparkles, StopCircle, XCircle } from 'lucide-react';
 import { Button } from '../../../components/ui/button';
@@ -83,7 +83,7 @@ const ModelRefreshFooter: React.FC<{ onRefresh?: () => Promise<void> }> = ({ onR
         className="w-full h-7 text-xs font-medium text-primary hover:bg-primary/5 border border-primary/20 rounded-lg transition-colors flex items-center justify-center gap-1.5"
       >
         {fetching ? (
-          <><Loader2 size={11} className="animate-spin" /> Fetching…</>
+          <><Loader2 size={11} className="animate-spin motion-reduce:animate-none" /> Fetching…</>
         ) : (
           <><Sparkles size={11} /> Refresh Models</>
         )}
@@ -140,25 +140,28 @@ const SourceModeBar: React.FC<{
     : 'Off: replies are text only. Click to let the model generate images (needs an image-capable model).';
 
   return (
-    <div className="flex items-center gap-0.5 px-1 pb-1" role="radiogroup" aria-label="Answer source">
-      {onSourceModeChange &&
-        SOURCE_MODES.map(([mode, label, title]) => (
-          <button
-            key={mode}
-            type="button"
-            role="radio"
-            aria-checked={sourceMode === mode}
-            title={title}
-            onClick={() => onSourceModeChange(mode)}
-            className={`text-[10px] font-medium px-2 py-0.5 rounded-full transition-colors ${
-              sourceMode === mode
-                ? 'bg-primary/10 text-primary'
-                : 'text-muted-foreground hover:text-foreground hover:bg-accent'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
+    <div className="flex items-center gap-0.5 px-1 pb-1">
+      {onSourceModeChange && (
+        <div className="flex items-center gap-0.5" role="radiogroup" aria-label="Answer source">
+          {SOURCE_MODES.map(([mode, label, title]) => (
+            <button
+              key={mode}
+              type="button"
+              role="radio"
+              aria-checked={sourceMode === mode}
+              title={title}
+              onClick={() => onSourceModeChange(mode)}
+              className={`text-[10px] font-medium px-2 py-0.5 rounded-full transition-colors ${
+                sourceMode === mode
+                  ? 'bg-primary/10 text-primary'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-accent'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
       {onImageOutputChange && (
         <button
           type="button"
@@ -268,6 +271,11 @@ export interface PaletteKeyContext {
   send: () => void;
 }
 
+function clampPaletteIndex(idx: number, length: number): number {
+  if (length <= 0) return 0;
+  return Math.max(0, Math.min(idx, length - 1));
+}
+
 function handlePaletteNavigation(
   e: React.KeyboardEvent<HTMLTextAreaElement>,
   ctx: PaletteKeyContext
@@ -275,12 +283,12 @@ function handlePaletteNavigation(
   const len = ctx.matches.length;
   if (e.key === 'ArrowDown') {
     e.preventDefault();
-    ctx.setPaletteIdx(i => (i + 1) % len);
+    ctx.setPaletteIdx(i => (clampPaletteIndex(i, len) + 1) % len);
     return true;
   }
   if (e.key === 'ArrowUp') {
     e.preventDefault();
-    ctx.setPaletteIdx(i => (i - 1 + len) % len);
+    ctx.setPaletteIdx(i => (clampPaletteIndex(i, len) - 1 + len) % len);
     return true;
   }
   if (e.key === 'Escape') {
@@ -315,7 +323,7 @@ export function handlePaletteKey(
   const isEnter = e.key === 'Enter';
   if (!isTab && !isEnter) return false;
 
-  const sel = ctx.matches[ctx.paletteIdx];
+  const sel = ctx.matches[clampPaletteIndex(ctx.paletteIdx, ctx.matches.length)];
   if (!sel || (isTab && ctx.input === sel.cmd)) return false;
 
   e.preventDefault();
@@ -333,7 +341,6 @@ function handleEnterKey(
   if (e.metaKey || e.ctrlKey) {
     e.preventDefault();
     send();
-    requestAnimationFrame(() => { el.style.height = 'auto'; });
     return;
   }
   if (e.shiftKey) {
@@ -343,10 +350,10 @@ function handleEnterKey(
   e.preventDefault();
   if (applyListContinuation(el, input, setInput)) return;
   send();
-  requestAnimationFrame(() => { el.style.height = 'auto'; });
 }
 
 interface ChatInputPillProps {
+  textareaRef: React.RefObject<HTMLTextAreaElement>;
   input: string;
   placeholder: string;
   paletteMatches: SlashCommand[];
@@ -367,11 +374,12 @@ interface ChatInputPillProps {
 
 const ChatInputPill: React.FC<ChatInputPillProps> = (p) => {
   const paletteOpen = p.paletteMatches.length > 0;
+  const activeIdx = clampPaletteIndex(p.paletteIdx, p.paletteMatches.length);
   return (
     <div className="relative flex items-end w-full rounded-xl border border-input bg-card shadow-card focus-within:border-primary/70 focus-within:ring-2 focus-within:ring-primary/15 transition-all">
       <SlashPalette
         matches={p.paletteMatches}
-        paletteIdx={p.paletteIdx}
+        paletteIdx={activeIdx}
         onHover={p.onHoverPalette}
         onSelect={p.onSelectPalette}
       />
@@ -381,11 +389,15 @@ const ChatInputPill: React.FC<ChatInputPillProps> = (p) => {
         onAttachImage={p.onAttachImage}
       />
       <textarea
+        ref={p.textareaRef}
         id="chat-input"
+        role="combobox"
+        aria-haspopup="listbox"
+        aria-autocomplete="list"
         rows={1}
         aria-controls={paletteOpen ? 'cmd-palette' : undefined}
         aria-expanded={paletteOpen}
-        aria-activedescendant={paletteOpen ? `cmd-opt-${p.paletteIdx}` : undefined}
+        aria-activedescendant={paletteOpen ? `cmd-opt-${activeIdx}` : undefined}
         className="flex-1 w-full max-h-40 resize-none bg-transparent px-3 py-2.5 text-sm leading-relaxed placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 font-sans no-scrollbar"
         placeholder={p.placeholder}
         value={p.input}
@@ -409,28 +421,49 @@ const ChatInputPill: React.FC<ChatInputPillProps> = (p) => {
 
 function autoResizeTextarea(el: HTMLTextAreaElement): void {
   el.style.height = 'auto';
-  el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  if (!el.value) return;
+  if (el.scrollHeight > 0) {
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }
 }
 
-/** Bottom chat input bar with model toolbar, source mode controls, slash palette, and textarea. */
-export const ChatComposer: React.FC<ChatComposerProps> = (props) => {
+function useComposerSyncEffects(
+  input: string,
+  textareaRef: React.RefObject<HTMLTextAreaElement>,
+  safePaletteIdx: number,
+  matchCount: number,
+  setPaletteDismissed: (v: boolean) => void,
+): void {
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (el) autoResizeTextarea(el);
+  }, [input, textareaRef]);
+  useEffect(() => { if (!input) setPaletteDismissed(false); }, [input, setPaletteDismissed]);
+  useEffect(() => {
+    if (matchCount > 0) {
+      document.getElementById(`cmd-opt-${safePaletteIdx}`)?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [safePaletteIdx, matchCount]);
+}
+
+function useComposerInputState(
+  props: Pick<ChatComposerProps, 'input' | 'setInput' | 'send' | 'customCommands'>,
+  textareaRef: React.RefObject<HTMLTextAreaElement>,
+) {
   const [paletteIdx, setPaletteIdx] = useState(0);
   const [paletteDismissed, setPaletteDismissed] = useState(false);
-  const { t } = useTranslation();
 
   const slashActive = props.input.startsWith('/') && !props.input.includes(' ') && !paletteDismissed;
   const paletteMatches = slashActive ? paletteEntries(props.input, props.customCommands) : [];
+  const safePaletteIdx = clampPaletteIndex(paletteIdx, paletteMatches.length);
 
-  useEffect(() => { if (!props.input) setPaletteDismissed(false); }, [props.input]);
-  useEffect(() => {
-    if (slashActive) document.getElementById(`cmd-opt-${paletteIdx}`)?.scrollIntoView({ block: 'nearest' });
-  }, [paletteIdx, slashActive]);
+  useComposerSyncEffects(props.input, textareaRef, safePaletteIdx, paletteMatches.length, setPaletteDismissed);
 
   const handleSelectPalette = (c: SlashCommand) => {
     props.setInput(c.cmd + (c.takesArg ? ' ' : ''));
     setPaletteIdx(0);
     setPaletteDismissed(true);
-    document.getElementById('chat-input')?.focus();
+    textareaRef.current?.focus();
   };
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -443,11 +476,22 @@ export const ChatComposer: React.FC<ChatComposerProps> = (props) => {
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (isImeComposing(e)) return;
     const ctx: PaletteKeyContext = {
-      input: props.input, matches: paletteMatches, paletteIdx, setPaletteIdx, setPaletteDismissed, setInput: props.setInput, send: props.send,
+      input: props.input, matches: paletteMatches, paletteIdx: safePaletteIdx, setPaletteIdx, setPaletteDismissed, setInput: props.setInput, send: props.send,
     };
     if (handlePaletteKey(e, ctx)) return;
     if (e.key === 'Enter') handleEnterKey(e, props.input, props.setInput, props.send);
   };
+
+  return {
+    paletteMatches, safePaletteIdx, setPaletteIdx, handleSelectPalette, handleInputChange, handleKeyDown,
+  };
+}
+
+/** Bottom chat input bar with model toolbar, source mode controls, slash palette, and textarea. */
+export const ChatComposer = React.memo<ChatComposerProps>((props) => {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const { t } = useTranslation();
+  const state = useComposerInputState(props, textareaRef);
 
   return (
     <div className="p-3 bg-background border-t border-border shrink-0 flex flex-col gap-2">
@@ -461,13 +505,15 @@ export const ChatComposer: React.FC<ChatComposerProps> = (props) => {
       />
       <PendingImageChip pendingImage={props.pendingImage} onClearImage={props.onClearImage} />
       <ChatInputPill
+        textareaRef={textareaRef}
         input={props.input} placeholder={props.hasDraftPlan ? t('chat.placeholderPlan') : t('chat.placeholder')}
-        paletteMatches={paletteMatches} paletteIdx={paletteIdx} isGenerating={props.isGenerating}
+        paletteMatches={state.paletteMatches} paletteIdx={state.safePaletteIdx} isGenerating={props.isGenerating}
         sendLabel={t('chat.send')} stopLabel={t('chat.stop')}
-        onHoverPalette={setPaletteIdx} onSelectPalette={handleSelectPalette}
-        onChange={handleInputChange} onKeyDown={handleKeyDown} onSend={props.send} onCancel={props.cancelTask}
+        onHoverPalette={state.setPaletteIdx} onSelectPalette={state.handleSelectPalette}
+        onChange={state.handleInputChange} onKeyDown={state.handleKeyDown} onSend={props.send} onCancel={props.cancelTask}
         onUploadMarkdown={props.onUploadMarkdown} onUploadPdf={props.onUploadPdf} onAttachImage={props.onAttachImage}
       />
     </div>
   );
-};
+});
+ChatComposer.displayName = 'ChatComposer';

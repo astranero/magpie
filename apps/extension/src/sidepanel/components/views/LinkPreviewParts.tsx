@@ -4,7 +4,7 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import { X, ExternalLink, Loader2, BookmarkPlus, Check } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Button } from '../../../components/ui/button';
 import { sanitizeMarkdownUrl } from '../../../lib/markdown-safety';
 import { stripInvisibleMathOps } from '../../../lib/unicode-text';
 
@@ -18,29 +18,60 @@ export interface LinkPreviewState {
   capturing?: boolean;
 }
 
+export function resolvePreviewHttpUrl(href: string, baseUrl?: string): string | null {
+  const trimmed = href.trim();
+  if (!trimmed || /^[/\\]{2}/.test(trimmed)) return null;
+  try {
+    const direct = new URL(trimmed);
+    return direct.protocol === 'http:' || direct.protocol === 'https:' ? direct.href : null;
+  } catch {
+    // Relative path — resolve against a valid http(s) preview base URL.
+  }
+  if (!baseUrl) return null;
+  try {
+    const base = new URL(baseUrl);
+    if (base.protocol !== 'http:' && base.protocol !== 'https:') return null;
+    const resolved = new URL(trimmed, base);
+    return resolved.protocol === 'http:' || resolved.protocol === 'https:' ? resolved.href : null;
+  } catch {
+    return null;
+  }
+}
+
 const PreviewMarkdownLink: React.FC<{
   href?: string;
+  baseUrl?: string;
   children?: React.ReactNode;
   onFollow: (url: string) => void;
-  rest: Record<string, unknown>;
-}> = ({ href, children, onFollow, rest }) => {
-  if (href && /^https?:\/\//i.test(href)) {
+  rest: React.AnchorHTMLAttributes<HTMLAnchorElement>;
+}> = ({ href, baseUrl, children, onFollow, rest }) => {
+  if (!href) {
+    return <span>{children}</span>;
+  }
+  if (href.startsWith('#')) {
+    return <a href={href} {...rest}>{children}</a>;
+  }
+  const resolvedUrl = resolvePreviewHttpUrl(href, baseUrl);
+  if (resolvedUrl) {
     return (
       <a
-        href={href}
+        href={resolvedUrl}
         onClick={(e) => {
           if (e.metaKey || e.ctrlKey) return; // modifier-click = real tab
           e.preventDefault();
-          onFollow(href);
+          onFollow(resolvedUrl);
         }}
-        title={`${href}\n\nClick: preview here · Cmd/Ctrl-click: open in browser`}
+        title={`${resolvedUrl}\n\nClick: preview here · Cmd/Ctrl-click: open in browser`}
         {...rest}
       >
         {children}
       </a>
     );
   }
-  return <a href={href} target="_blank" rel="noreferrer" {...rest}>{children}</a>;
+  if (/^mailto:/i.test(href)) {
+    return <a href={href} target="_blank" rel="noopener noreferrer" {...rest}>{children}</a>;
+  }
+  return <span>{children}</span>;
 };
 
 export const LinkPreviewHeader: React.FC<{
@@ -110,11 +141,19 @@ export const LinkPreviewBody: React.FC<{
         rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
         urlTransform={sanitizeMarkdownUrl}
         components={{
-          a: ({ href, children, ...props }) => (
-            <PreviewMarkdownLink href={href} onFollow={onFollow} rest={props}>
-              {children}
-            </PreviewMarkdownLink>
-          ),
+          a: ({ href, children, node: _node, ...props }) => {
+            void _node;
+            return (
+              <PreviewMarkdownLink
+                href={href}
+                baseUrl={preview.url}
+                onFollow={onFollow}
+                rest={props}
+              >
+                {children}
+              </PreviewMarkdownLink>
+            );
+          },
         }}
       >
         {stripInvisibleMathOps(preview.markdown || '')}

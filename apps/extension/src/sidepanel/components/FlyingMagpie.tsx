@@ -27,8 +27,8 @@ export const FlyingMagpie: React.FC<{ size?: number; className?: string }> = ({ 
       {/* Head + short beak. */}
       <circle className="magpie-body" cx="22.5" cy="12" r="3.4" />
       <path className="magpie-body" d="M25.4 10.8 L29 9.6 L25.8 12.6 Z" />
-      {/* Eye — background-coloured dot in the head. */}
-      <circle cx="23.2" cy="11.4" r="0.85" fill="hsl(var(--background))" />
+      {/* Eye — background-coloured dot in the head (dark --ink-panel inside .ink-panel). */}
+      <circle className="magpie-eye" cx="23.2" cy="11.4" r="0.85" />
       {/* Legs, tiny. */}
       <line x1="15" y1="22.4" x2="15" y2="25" className="stroke-current magpie-leg" strokeWidth="0.9" strokeLinecap="round" />
       <line x1="18" y1="22.6" x2="18.4" y2="25" className="stroke-current magpie-leg" strokeWidth="0.9" strokeLinecap="round" />

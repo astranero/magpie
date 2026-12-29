@@ -1,9 +1,15 @@
+// @vitest-environment jsdom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createSessionPersistState,
   createTabSessionChangeListener,
   evaluateSessionTransition,
   persistTabSession,
+  reconcileOnVisible,
+  useSessionSync,
+  type UseSessionSyncArgs,
 } from '../useSessionSync';
 
 const originalChrome = globalThis.chrome;
@@ -233,5 +239,145 @@ describe('persistTabSession serialization, sequence guard, and echo suppression 
     );
     expect(setProject).toHaveBeenCalledTimes(1);
     expect(setChat).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('persistTabSession pre-tabId resolution (FILE-69-FILE-69-4)', () => {
+  it('does not cache lastSessionJson before tabId resolves and persists araActiveSessions once tabId is available', async () => {
+    const store: Record<string, unknown> = { araActiveSessions: {} };
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: {
+        storage: {
+          local: {
+            get: vi.fn(async () => ({ araActiveSessions: { ...(store.araActiveSessions as Record<string, unknown>) } })),
+            set: vi.fn(async (items: Record<string, unknown>) => { Object.assign(store, items); }),
+          },
+        },
+        tabs: {
+          query: vi.fn((_q: unknown, cb: (tabs: Array<{ id: number }>) => void) => cb([{ id: 11 }])),
+        },
+      },
+    });
+
+    const state = createSessionPersistState();
+    const tabRef: { current: number | null } = { current: null };
+
+    // First call before tabId resolves: writes global session only, keeps pendingSession
+    await persistTabSession('P1', 'C1', tabRef, state);
+    expect(store.araLastActiveSession).toEqual({ projectId: 'P1', chatId: 'C1' });
+    expect(store.araActiveSessions).toEqual({});
+    expect(state.lastSessionJson).toBe('');
+    expect(state.pendingSession).toEqual({ projectId: 'P1', chatId: 'C1' });
+
+    // Once tabId resolves, repeating the same session pair MUST write araActiveSessions[11]
+    tabRef.current = 11;
+    await persistTabSession('P1', 'C1', tabRef, state);
+    expect(store.araActiveSessions).toEqual({ '11': { projectId: 'P1', chatId: 'C1' } });
+    expect(state.pendingSession).toBeNull();
+  });
+});
+
+describe('reconcileOnVisible & chat-switch cancellation guards (FILE-69-FILE-69-3)', () => {
+  it('does not wipe mirrorStreamRef or call resumeMirror if a stream starts while loadChatHistory is in flight', async () => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: { runtime: { sendMessage: (_p: unknown, cb?: (r: unknown) => void) => cb?.({ success: false }), lastError: undefined } },
+    });
+
+    let resolveHistory!: () => void;
+    const loadChatHistory = vi.fn(() => new Promise<void>((r) => { resolveHistory = r; }));
+    const resumeMirror = vi.fn();
+    const streamingChatsRef = { current: new Set<string>() };
+    const mirrorStreamRef = { current: {} as Record<string, string> };
+
+    const ctx: UseSessionSyncArgs = {
+      activeProjectId: 'P1',
+      activeChatId: 'C1',
+      setActiveProjectId: vi.fn(),
+      setActiveChatId: vi.fn(),
+      loadProjects: vi.fn(async () => {}),
+      loadDocuments: vi.fn(async () => {}),
+      loadChats: vi.fn(async () => {}),
+      loadChatHistory,
+      resumeMirror,
+      streamingChatsRef,
+      mirrorStreamRef,
+      setResearchLogs: vi.fn(),
+      setResearching: vi.fn(),
+    };
+
+    reconcileOnVisible(() => ctx);
+    expect(loadChatHistory).toHaveBeenCalledWith('C1');
+
+    // A mirror stream starts while GET_CHAT_HISTORY is in flight
+    mirrorStreamRef.current['C1'] = 'assistant-msg-1';
+    resolveHistory();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mirrorStreamRef.current['C1']).toBe('assistant-msg-1');
+    expect(resumeMirror).not.toHaveBeenCalled();
+  });
+
+  it('cancels stale chat-switch loadChatHistory().then(resumeMirror) when activeChatId changes before resolution', async () => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: {
+        storage: {
+          local: {
+            get: vi.fn(async () => ({})),
+            set: vi.fn(async () => {}),
+          },
+          onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+        },
+        tabs: {
+          query: vi.fn((_q: unknown, cb: (tabs: Array<{ id: number }>) => void) => cb([{ id: 5 }])),
+        },
+      },
+    });
+
+    const resolvers: Record<string, () => void> = {};
+    const loadChatHistory = vi.fn((chatId: string) => new Promise<void>((r) => { resolvers[chatId] = r; }));
+    const resumeMirror = vi.fn();
+    const streamingChatsRef = { current: new Set<string>() };
+    const mirrorStreamRef = { current: {} as Record<string, string> };
+
+    function Harness({ activeChatId }: { activeChatId: string }) {
+      useSessionSync({
+        activeProjectId: 'P1',
+        activeChatId,
+        setActiveProjectId: vi.fn(),
+        setActiveChatId: vi.fn(),
+        loadProjects: vi.fn(async () => {}),
+        loadDocuments: vi.fn(async () => {}),
+        loadChats: vi.fn(async () => {}),
+        loadChatHistory,
+        resumeMirror,
+        streamingChatsRef,
+        mirrorStreamRef,
+        setResearchLogs: vi.fn(),
+        setResearching: vi.fn(),
+      });
+      return null;
+    }
+
+    const root = createRoot(document.createElement('div'));
+    await act(async () => { root.render(React.createElement(Harness, { activeChatId: 'C1' })); });
+    await act(async () => { root.render(React.createElement(Harness, { activeChatId: 'C2' })); });
+
+    // C1 resolves late after switching to C2 — must NOT call resumeMirror('C1')
+    await act(async () => { resolvers['C1']?.(); });
+    expect(resumeMirror).not.toHaveBeenCalledWith('C1');
+
+    await act(async () => { resolvers['C2']?.(); });
+    expect(resumeMirror).toHaveBeenCalledWith('C2');
+
+    await act(async () => { root.unmount(); });
   });
 });

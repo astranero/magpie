@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Cloud, CloudDownload, ExternalLink, Library, BookOpen, FileUp, FolderUp, FileText } from 'lucide-react';
 import { Button } from '../../../components/ui/button';
 import { LocalDocument } from '../../types';
-import { contentHasTag } from '../../../lib/frontmatter';
+import { contentHasTag, parseFrontmatterFields, splitFrontmatter } from '../../../lib/frontmatter';
 import { MagpieEmptyIllustration } from '../BrandMark';
 import { safeHttpUrl } from './documentHighlight';
 
@@ -16,7 +17,12 @@ export function filterLoreDocuments(list: LocalDocument[], rawQuery: string): Lo
   if (!titleFilter) return list;
   if (titleFilter.startsWith('tag:')) {
     const tagToMatch = titleFilter.slice(4).trim();
-    return list.filter(d => (d.content || '').toLowerCase().includes(tagToMatch));
+    if (!tagToMatch) return list;
+    return list.filter(d => {
+      const { yaml } = splitFrontmatter(d.content || '');
+      if (!yaml) return false;
+      return parseFrontmatterFields(yaml).tags.some(t => t.toLowerCase().includes(tagToMatch));
+    });
   }
   return list.filter(d => d.title.toLowerCase().includes(titleFilter));
 }
@@ -56,16 +62,18 @@ export const LoreTabToggle: React.FC<{
     <Button
       variant={!showLore ? 'default' : 'secondary'}
       className="flex-1 h-8 text-xs"
+      aria-pressed={!showLore}
       onClick={() => onSelect(false)}
     >
-      <BookOpen className="w-3.5 h-3.5 mr-1.5" /> {workspaceLabel}
+      <BookOpen className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" /> {workspaceLabel}
     </Button>
     <Button
       variant={showLore ? 'default' : 'secondary'}
       className="flex-1 h-8 text-xs"
+      aria-pressed={showLore}
       onClick={() => onSelect(true)}
     >
-      <Library className="w-3.5 h-3.5 mr-1.5" /> {globalLabel}
+      <Library className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" /> {globalLabel}
     </Button>
   </div>
 );
@@ -133,13 +141,14 @@ const LoreEmptyBody: React.FC<{
   showLore: boolean;
   onClearSearch: () => void;
 }> = ({ searchQuery, showLore, onClearSearch }) => {
+  const { t } = useTranslation();
   const trimmed = searchQuery.trim();
   if (trimmed) {
     return (
       <div className="space-y-2">
         <div className="font-display text-lg text-foreground">No matching sources</div>
         <p className="text-xs text-muted-foreground leading-relaxed max-w-[240px]">
-          Nothing in {showLore ? 'Global Lore' : 'this workspace'} matched <span className="font-mono text-foreground">"{trimmed}"</span>.
+          Nothing in {showLore ? t('lore.globalLore') : t('lore.workspace')} matched <span className="font-mono text-foreground">"{trimmed}"</span>.
         </p>
         <Button variant="outline" size="sm" onClick={onClearSearch} className="mt-1 text-xs">
           Clear search
@@ -150,20 +159,20 @@ const LoreEmptyBody: React.FC<{
   if (showLore) {
     return (
       <div className="space-y-1.5">
-        <div className="font-display text-lg text-foreground">Your Lore is empty</div>
+        <div className="font-display text-lg text-foreground">{t('lore.noDocuments')}</div>
         <p className="text-xs text-muted-foreground leading-relaxed max-w-[240px]">
           Everything you capture — pages, PDFs, transcripts — lands here, ready to search and cite.
-          Start with <strong>Capture</strong>, or import files above.
+          Start with <strong>{t('lore.capture')}</strong>, or import files above.
         </p>
       </div>
     );
   }
   return (
     <div className="space-y-1.5">
-      <div className="font-display text-lg text-foreground">Nothing collected here yet</div>
+      <div className="font-display text-lg text-foreground">{t('lore.noDocuments')}</div>
       <p className="text-xs text-muted-foreground leading-relaxed max-w-[240px]">
-        <strong>Capture</strong> the page you're reading, or pull existing cards in from
-        Global Lore — in chat, <code className="text-primary">/recall &lt;topic&gt;</code> does it for you.
+        <strong>{t('lore.capture')}</strong> the page you're reading, or pull existing cards in from{' '}
+        {t('lore.globalLore')} — in chat, <code className="text-primary">/recall &lt;topic&gt;</code> does it for you.
       </p>
     </div>
   );

@@ -23,6 +23,7 @@ export interface MessageRowProps {
   resolveCitations: (text: string) => Promise<ResolvedCitation[]>;
   onStartPlan?: (msgId: string, plan: ResearchPlan) => void;
   onCancelPlan?: (msgId: string) => void;
+  onDismissPlan?: (msgId: string) => void;
   onUnqueue?: (msgId: string) => void;
   onOpenSettings?: () => void;
   onRetryLast?: () => void;
@@ -57,7 +58,7 @@ const MessageSenderHeader: React.FC<{
   if (message.role === 'system') {
     return (
       <div className="flex items-center gap-1.5 px-1 text-[11px] font-semibold text-muted-foreground">
-        {message.streaming && <Loader2 size={10} className="text-muted-foreground/60 animate-spin" />}
+        {message.streaming && <Loader2 size={10} className="text-muted-foreground/60 animate-spin motion-reduce:animate-none" />}
         <span>{systemLabel}</span>
       </div>
     );
@@ -81,14 +82,14 @@ const QueuedBadge: React.FC<{ msgId: string; onUnqueue?: (msgId: string) => void
   msgId,
   onUnqueue,
 }) => (
-  <span className="mb-1 inline-flex items-center gap-1 rounded-full bg-highlight/15 text-amber-700 dark:text-highlight pl-2 pr-1 py-0.5 text-[10px] font-medium">
+  <span className="mb-1 inline-flex items-center gap-1 rounded-full bg-highlight/15 text-amber-800 dark:text-highlight pl-2 pr-1 py-0.5 text-[10px] font-medium">
     <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse motion-reduce:animate-none" aria-hidden="true" />
     Queued — runs after research
     {onUnqueue && (
       <button
         type="button"
         onClick={() => onUnqueue(msgId)}
-        className="ml-0.5 rounded-full p-0.5 hover:bg-amber-700/15 dark:hover:bg-highlight/20"
+        className="ml-0.5 rounded-full p-0.5 hover:bg-amber-800/15 dark:hover:bg-highlight/20"
         aria-label="Remove from queue and return to input"
         title="Take it back — returns the text to the input"
       >
@@ -214,7 +215,7 @@ const UserMessageFooter: React.FC<{ props: MessageRowProps }> = ({ props }) => {
     );
   }
   return (
-    <div className="flex items-center gap-2 px-1 mt-0.5 opacity-0 hover:opacity-100 focus-within:opacity-100 transition-opacity">
+    <div className="flex items-center gap-2 px-1 mt-0.5 opacity-0 group-hover:opacity-100 hover:opacity-100 focus-within:opacity-100 transition-opacity">
       <button
         type="button"
         onClick={() => props.onStartEdit(message.id)}
@@ -284,7 +285,7 @@ const AssistantFooter: React.FC<{
 };
 
 /** Single message row (plan card or user/assistant/system turn). */
-export const MessageRow: React.FC<MessageRowProps> = (props) => {
+export const MessageRow = React.memo<MessageRowProps>((props) => {
   const { message } = props;
 
   if (message.plan) {
@@ -292,7 +293,13 @@ export const MessageRow: React.FC<MessageRowProps> = (props) => {
       <div className="flex justify-start">
         <div className="w-full max-w-[95%]">
           <ErrorBoundary compact label="plan card">
-            <PlanCard msgId={message.id} plan={message.plan} onStart={props.onStartPlan} onCancel={props.onCancelPlan} />
+            <PlanCard
+              msgId={message.id}
+              plan={message.plan}
+              onStart={props.onStartPlan}
+              onCancel={props.onCancelPlan}
+              onDismiss={props.onDismissPlan}
+            />
           </ErrorBoundary>
         </div>
       </div>
@@ -301,7 +308,7 @@ export const MessageRow: React.FC<MessageRowProps> = (props) => {
 
   const align = message.role === 'user' ? 'items-end' : 'items-start';
   return (
-    <div className={`flex flex-col w-full ${align} gap-1`}>
+    <div className={`flex flex-col w-full ${align} gap-1 group`}>
       <MessageSenderHeader
         message={message}
         customModel={props.customModel}
@@ -329,4 +336,5 @@ export const MessageRow: React.FC<MessageRowProps> = (props) => {
       <AssistantFooter message={message} busy={props.busy} onRegenerate={props.onRegenerate} />
     </div>
   );
-};
+});
+MessageRow.displayName = 'MessageRow';

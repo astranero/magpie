@@ -1,66 +1,24 @@
-import React, { useEffect, useState } from 'react';
+import React, { useId } from 'react';
+import { useTranslation } from 'react-i18next';
+import '../../../i18n';
 import { Button } from '../../../components/ui/button';
 import { ModelSelect, type ModelEntry } from '../ModelSelect';
-import { COPILOT_PENDING_KEY, type CopilotPendingAuth } from '../../../lib/copilot-auth';
-import { extractErrorMessage } from './storage-helpers';
+import {
+  sanitizeVerificationUrl,
+  sendCopilotMessage,
+  reducePendingAuth,
+  requestDeviceFlowCode,
+  useCopilotAuth,
+  useCopilotModelsRefresh,
+  type CopilotAuthState,
+} from './CopilotSSOSection-auth';
 
-type CopilotAuthStatus = 'idle' | 'polling' | 'done' | 'error';
-
-interface CopilotMessageResponse {
-  configured?: boolean;
-  user_code?: string;
-  verification_uri?: string;
-  success?: boolean;
-  error?: string;
-}
-
-interface CopilotAuthState {
-  status: CopilotAuthStatus;
-  configured: boolean;
-  userCode: string;
-  verifyUrl: string;
-  error: string;
-}
-
-const INITIAL_AUTH_STATE: CopilotAuthState = {
-  status: 'idle',
-  configured: false,
-  userCode: '',
-  verifyUrl: '',
-  error: '',
+export {
+  sanitizeVerificationUrl,
+  sendCopilotMessage,
+  reducePendingAuth,
+  requestDeviceFlowCode,
 };
-
-const DEFAULT_VERIFY_URL = 'https://github.com/login/device';
-
-export function sanitizeVerificationUrl(raw?: string): string {
-  const trimmed = (raw || '').trim();
-  if (!trimmed) return DEFAULT_VERIFY_URL;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.toString();
-    }
-  } catch {
-    /* invalid URL — fall back to default */
-  }
-  return DEFAULT_VERIFY_URL;
-}
-
-export function sendCopilotMessage(
-  action: string,
-  data?: Record<string, unknown>,
-): Promise<CopilotMessageResponse | undefined> {
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage({ action, ...data }, (response) => {
-      const lastError = chrome.runtime.lastError;
-      if (lastError) {
-        resolve({ success: false, error: lastError.message || 'Extension message failed' });
-        return;
-      }
-      resolve(response as CopilotMessageResponse | undefined);
-    });
-  });
-}
 
 function extractHostname(url: string): string {
   try {
@@ -68,121 +26,6 @@ function extractHostname(url: string): string {
   } catch {
     return url;
   }
-}
-
-export function reducePendingAuth(
-  prev: CopilotAuthState,
-  pending: CopilotPendingAuth | null,
-): CopilotAuthState {
-  if (!pending) {
-    return prev.status === 'polling' ? { ...INITIAL_AUTH_STATE, configured: prev.configured } : prev;
-  }
-  const base = { ...prev, userCode: pending.userCode, verifyUrl: pending.verificationUri };
-  if (pending.status === 'done') return { ...base, status: 'done', configured: true };
-  if (pending.status === 'error') {
-    return { ...base, status: 'error', error: pending.error || 'Sign-in failed' };
-  }
-  return { ...base, status: 'polling' };
-}
-
-function subscribeCopilotPending(onPending: (p: CopilotPendingAuth | null) => void): () => void {
-  const onChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
-    if (area !== 'local' || !changes[COPILOT_PENDING_KEY]) return;
-    onPending((changes[COPILOT_PENDING_KEY].newValue as CopilotPendingAuth | undefined) || null);
-  };
-  chrome.storage.onChanged.addListener(onChanged);
-  return () => chrome.storage.onChanged.removeListener(onChanged);
-}
-
-export async function requestDeviceFlowCode(): Promise<{ userCode: string; verifyUrl: string }> {
-  const codes = await sendCopilotMessage('COPILOT_START_DEVICE_FLOW');
-  if (codes?.success === false || !codes?.user_code) {
-    throw new Error(codes?.error || 'No device code returned');
-  }
-  return { userCode: codes.user_code, verifyUrl: codes.verification_uri || '' };
-}
-
-async function copyTextWithReset(text: string, setCopied: (v: boolean) => void): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  } catch {
-    /* clipboard unavailable — user can still select the code */
-  }
-}
-
-function useCopilotAuth() {
-  const [auth, setAuth] = useState<CopilotAuthState>(INITIAL_AUTH_STATE);
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    const applyPending = (p: CopilotPendingAuth | null) =>
-      setAuth((prev) => reducePendingAuth(prev, p));
-    sendCopilotMessage('COPILOT_STATUS').then((r) => {
-      if (r?.configured) setAuth((prev) => ({ ...prev, configured: true }));
-    });
-    chrome.storage.local
-      .get(COPILOT_PENDING_KEY)
-      .then((s) => {
-        const pending = (s[COPILOT_PENDING_KEY] as CopilotPendingAuth | undefined) || null;
-        if (pending) applyPending(pending);
-      });
-    return subscribeCopilotPending(applyPending);
-  }, []);
-
-  const startSignIn = async () => {
-    setAuth((prev) => ({ ...prev, status: 'polling', error: '' }));
-    setCopied(false);
-    try {
-      const next = await requestDeviceFlowCode();
-      setAuth((prev) => ({ ...prev, ...next }));
-    } catch (e: unknown) {
-      setAuth((prev) => ({ ...prev, error: extractErrorMessage(e, 'Sign-in failed'), status: 'error' }));
-    }
-  };
-
-  const copyCode = () => copyTextWithReset(auth.userCode, setCopied);
-  // Open the verification page WITHOUT stealing focus, so the side panel stays
-  // put and the user can copy the code first, then switch when ready.
-  const openVerification = () => {
-    chrome.tabs.create({ url: sanitizeVerificationUrl(auth.verifyUrl), active: false });
-  };
-  const signOut = async () => {
-    await sendCopilotMessage('COPILOT_SIGN_OUT');
-    setAuth(INITIAL_AUTH_STATE);
-  };
-  const cancelSignIn = () => {
-    void sendCopilotMessage('COPILOT_CANCEL_DEVICE_FLOW').catch(() => {});
-    void Promise.resolve(chrome.storage.local.remove(COPILOT_PENDING_KEY)).catch(() => {});
-    setAuth((prev) => ({ ...INITIAL_AUTH_STATE, configured: prev.configured }));
-  };
-
-  return { auth, copied, startSignIn, copyCode, openVerification, signOut, cancelSignIn };
-}
-
-function useCopilotModelsRefresh() {
-  const [modelsRefreshing, setModelsRefreshing] = useState(false);
-  const [modelsError, setModelsError] = useState('');
-
-  const refreshModels = async () => {
-    setModelsRefreshing(true);
-    setModelsError('');
-    try {
-      const res = await sendCopilotMessage('COPILOT_FETCH_MODELS');
-      // The background handler persists the new list to chrome.storage.local
-      // (customModels/copilotModels); App.tsx's storage.onChanged listener
-      // picks that up and flows it back down as the `customModels` prop —
-      // no local state duplication needed here.
-      if (!res?.success) setModelsError(res?.error || 'Failed to fetch models');
-    } catch (e: unknown) {
-      setModelsError(extractErrorMessage(e, 'Failed to fetch models'));
-    } finally {
-      setModelsRefreshing(false);
-    }
-  };
-
-  return { modelsRefreshing, modelsError, refreshModels };
 }
 
 /**
@@ -203,11 +46,15 @@ function EnterpriseGitHubField({
   hint: React.ReactNode;
   compact?: boolean;
 }) {
+  const inputId = useId();
   const sizeClass = compact ? 'px-2 py-1 text-[11px]' : 'px-2.5 py-1.5 text-xs';
   return (
     <div>
-      <label className="text-[10px] font-medium text-muted-foreground">Enterprise GitHub URL</label>
+      <label htmlFor={inputId} className="text-[10px] font-medium text-muted-foreground">
+        Enterprise GitHub URL
+      </label>
       <input
+        id={inputId}
         type="url"
         placeholder={placeholder}
         value={value}
@@ -279,17 +126,7 @@ function CopilotModelPicker({
   );
 }
 
-function CopilotConnectedView({
-  enterpriseGitHubUrl,
-  onEnterpriseUrlChange,
-  customModel,
-  copilotModels,
-  modelsRefreshing,
-  modelsError,
-  onRefreshModels,
-  onSelectModel,
-  onSignOut,
-}: {
+interface CopilotConnectedViewProps {
   enterpriseGitHubUrl: string;
   onEnterpriseUrlChange: (v: string) => void;
   customModel: string;
@@ -299,12 +136,18 @@ function CopilotConnectedView({
   onRefreshModels: () => void;
   onSelectModel: (model: string) => void;
   onSignOut: () => void;
-}) {
+}
+
+function CopilotConnectedView({
+  enterpriseGitHubUrl, onEnterpriseUrlChange, customModel, copilotModels,
+  modelsRefreshing, modelsError, onRefreshModels, onSelectModel, onSignOut,
+}: CopilotConnectedViewProps) {
+  const { t } = useTranslation();
   return (
     <div className="space-y-2">
       <div className="flex items-center gap-2">
         <span className="w-2 h-2 rounded-full bg-green-500" />
-        <span className="text-xs font-medium text-foreground">Connected to GitHub Copilot</span>
+        <span className="text-xs font-medium text-foreground">{t('settings.copilotConnected')}</span>
         {enterpriseGitHubUrl && (
           <span className="text-[10px] text-muted-foreground">
             ({extractHostname(enterpriseGitHubUrl)})
@@ -324,7 +167,7 @@ function CopilotConnectedView({
       />
 
       <Button variant="secondary" size="sm" className="rounded-lg text-xs" onClick={onSignOut}>
-        Sign out
+        {t('settings.copilotSignOut')}
       </Button>
       {/* Enterprise URL config — always visible, even when signed in */}
       <div className="pt-2 border-t border-border">
@@ -384,7 +227,7 @@ function CopilotDeviceFlowCard({
         Opens in a background tab so this panel stays open. The code also appears in any other tab's
         panel.
       </p>
-      <p className="text-[10px] text-muted-foreground animate-pulse">Waiting for authorization…</p>
+      <p className="text-[10px] text-muted-foreground animate-pulse motion-reduce:animate-none">Waiting for authorization…</p>
       <Button variant="ghost" size="sm" className="rounded-lg text-xs w-full mt-1" onClick={onCancel}>
         Cancel
       </Button>
@@ -392,7 +235,7 @@ function CopilotDeviceFlowCard({
   );
 }
 
-function CopilotSignedOutBody({
+export function CopilotSignedOutBody({
   auth,
   copied,
   onStartSignIn,
@@ -407,14 +250,22 @@ function CopilotSignedOutBody({
   onOpenVerification: () => void;
   onCancel: () => void;
 }) {
+  const { t } = useTranslation();
   if (auth.status === 'idle' || auth.status === 'error') {
     return (
       <>
         <Button variant="default" size="sm" className="rounded-lg text-xs w-full" onClick={onStartSignIn}>
-          Sign in with GitHub
+          {t('settings.copilotSignIn')}
         </Button>
         {auth.error && <p className="text-[10px] text-destructive">{auth.error}</p>}
       </>
+    );
+  }
+  if (auth.status === 'starting' || (auth.status === 'polling' && !auth.userCode)) {
+    return (
+      <Button variant="default" size="sm" className="rounded-lg text-xs w-full" disabled>
+        Starting sign-in…
+      </Button>
     );
   }
   if (auth.status === 'polling') {
@@ -430,7 +281,7 @@ function CopilotSignedOutBody({
     );
   }
   return (
-    <p className="text-xs text-green-600 font-medium">
+    <p className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">
       Connected successfully. Reload the panel to start chatting.
     </p>
   );

@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   LinkPreviewBody,
   LinkPreviewFooter,
@@ -24,7 +24,12 @@ interface LinkPreviewProps {
  */
 export const LinkPreview: React.FC<LinkPreviewProps> = ({ preview, onClose, onCapture, onFollow }) => {
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   useModalDialogFocus(closeBtnRef, onClose);
+
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [preview.url]);
 
   return (
     <div
@@ -39,7 +44,7 @@ export const LinkPreview: React.FC<LinkPreviewProps> = ({ preview, onClose, onCa
         closeBtnRef={closeBtnRef}
         onClose={onClose}
       />
-      <div className="flex-1 overflow-y-auto no-scrollbar px-4 py-3">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto no-scrollbar px-4 py-3">
         <LinkPreviewBody preview={preview} onFollow={onFollow} />
       </div>
       {!preview.loading && !preview.error && (

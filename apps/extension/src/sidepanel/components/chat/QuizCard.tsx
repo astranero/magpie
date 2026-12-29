@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useId, useState } from 'react';
 import { CheckCircle2, Loader2, XCircle } from 'lucide-react';
 import { QuizQuestion } from '../../types';
 
@@ -14,8 +14,8 @@ export interface QuizCardProps {
 
 function verdictTone(v?: string): string {
   if (v === 'correct') return 'text-emerald-700 dark:text-emerald-400';
-  if (v === 'incorrect') return 'text-red-600 dark:text-red-400';
-  return 'text-amber-700 dark:text-amber-300';
+  if (v === 'incorrect') return 'text-red-700 dark:text-red-400';
+  return 'text-amber-800 dark:text-amber-300';
 }
 
 function mcqOptionClass(done: boolean, chosen: boolean, isCorrect: boolean): string {
@@ -44,12 +44,12 @@ export async function gradeQuestion(
 const McqOptionRow: React.FC<{
   opt: string;
   optionIdx: number;
-  questionIdx: number;
+  groupName: string;
   done: boolean;
   chosen: boolean;
   isCorrect: boolean;
   onSelect: () => void;
-}> = ({ opt, optionIdx, questionIdx, done, chosen, isCorrect, onSelect }) => {
+}> = ({ opt, optionIdx, groupName, done, chosen, isCorrect, onSelect }) => {
   const showState = done && (chosen || isCorrect);
   const tone = mcqOptionClass(done, chosen, isCorrect);
 
@@ -60,7 +60,7 @@ const McqOptionRow: React.FC<{
     >
       <input
         type="radio"
-        name={`q${questionIdx}`}
+        name={groupName}
         className="mt-0.5"
         disabled={done}
         checked={chosen}
@@ -68,10 +68,10 @@ const McqOptionRow: React.FC<{
       />
       <span className="text-[13px] text-foreground flex-1">{opt}</span>
       {showState && isCorrect && (
-        <CheckCircle2 size={14} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+        <CheckCircle2 size={14} className="text-emerald-700 dark:text-emerald-400 shrink-0" />
       )}
       {showState && chosen && !isCorrect && (
-        <XCircle size={14} className="text-red-600 dark:text-red-400 shrink-0" />
+        <XCircle size={14} className="text-red-700 dark:text-red-400 shrink-0" />
       )}
     </label>
   );
@@ -79,10 +79,10 @@ const McqOptionRow: React.FC<{
 
 const McqQuestionBody: React.FC<{
   q: QuizQuestion;
-  index: number;
+  groupName: string;
   onSelect: (optIdx: number) => void;
   onSubmit: () => void;
-}> = ({ q, index, onSelect, onSubmit }) => {
+}> = ({ q, groupName, onSelect, onSubmit }) => {
   const done = !!q.uiVerdict;
   return (
     <div className="space-y-1">
@@ -91,7 +91,7 @@ const McqQuestionBody: React.FC<{
           key={oi}
           opt={opt}
           optionIdx={oi}
-          questionIdx={index}
+          groupName={groupName}
           done={done}
           chosen={Number(q.uiAnswer) === oi}
           isCorrect={q.answerIndex === oi}
@@ -133,10 +133,11 @@ const OpenQuestionVerdict: React.FC<{ q: QuizQuestion }> = ({ q }) => {
 
 const OpenQuestionBody: React.FC<{
   q: QuizQuestion;
+  questionIdx: number;
   onChange: (val: string) => void;
   onSubmit: () => void;
   onReveal: () => void;
-}> = ({ q, onChange, onSubmit, onReveal }) => {
+}> = ({ q, questionIdx, onChange, onSubmit, onReveal }) => {
   const done = !!q.uiVerdict;
   return (
     <div className="space-y-1.5">
@@ -145,6 +146,7 @@ const OpenQuestionBody: React.FC<{
         disabled={done || q.uiGrading}
         onChange={e => onChange(e.target.value)}
         placeholder="Type your answer…"
+        aria-label={`Answer for question ${questionIdx + 1}`}
         rows={2}
         className="w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-[13px] focus:outline-none focus:ring-2 focus:ring-primary/20 disabled:opacity-70"
       />
@@ -156,20 +158,21 @@ const OpenQuestionBody: React.FC<{
             disabled={!q.uiAnswer?.trim() || q.uiGrading}
             className="text-[11px] font-medium px-2.5 py-1 rounded-full bg-primary text-primary-foreground disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1"
           >
-            {q.uiGrading && <Loader2 size={11} className="animate-spin" />}
+            {q.uiGrading && <Loader2 size={11} className="animate-spin motion-reduce:animate-none" />}
             {q.uiGrading ? 'Checking…' : 'Check answer'}
           </button>
           <button
             type="button"
             onClick={onReveal}
-            className="text-[11px] font-medium px-2.5 py-1 rounded-full border border-border text-muted-foreground hover:text-foreground hover:bg-accent"
+            disabled={q.uiGrading}
+            className="text-[11px] font-medium px-2.5 py-1 rounded-full border border-border text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-40 disabled:cursor-not-allowed"
           >
             Reveal answer
           </button>
         </div>
       )}
       {!done && q.uiFeedback && (
-        <p role="alert" className="text-[12px] text-amber-700 dark:text-amber-300">
+        <p role="alert" className="text-[12px] text-amber-800 dark:text-amber-300">
           {q.uiFeedback}
         </p>
       )}
@@ -180,6 +183,7 @@ const OpenQuestionBody: React.FC<{
 
 /** Interactive retrieval-practice quiz card under a /teach lesson. */
 export const QuizCard: React.FC<QuizCardProps> = ({ quiz, onGrade }) => {
+  const cardId = useId();
   const [state, setState] = useState<QuizQuestion[]>(() => quiz.map(q => ({ ...q })));
   const patch = (i: number, upd: Partial<QuizQuestion>) =>
     setState(prev => prev.map((q, j) => (j === i ? { ...q, ...upd } : q)));
@@ -196,9 +200,12 @@ export const QuizCard: React.FC<QuizCardProps> = ({ quiz, onGrade }) => {
 
   const submitOpen = async (i: number) => {
     const q = state[i];
-    if (!q.uiAnswer?.trim() || q.uiGrading) return;
+    if (!q.uiAnswer?.trim() || q.uiGrading || q.uiVerdict) return;
     patch(i, { uiGrading: true, uiFeedback: undefined });
-    patch(i, await gradeQuestion(q, onGrade));
+    const result = await gradeQuestion(q, onGrade);
+    setState(prev =>
+      prev.map((item, j) => (j === i && !item.uiVerdict ? { ...item, ...result } : item))
+    );
   };
 
   return (
@@ -212,13 +219,19 @@ export const QuizCard: React.FC<QuizCardProps> = ({ quiz, onGrade }) => {
           <li key={i} className="text-sm">
             <div className="font-medium text-foreground mb-1.5">{i + 1}. {q.prompt}</div>
             {q.type === 'mcq' ? (
-              <McqQuestionBody q={q} index={i} onSelect={oi => patch(i, { uiAnswer: String(oi) })} onSubmit={() => submitMcq(i)} />
+              <McqQuestionBody
+                q={q}
+                groupName={`${cardId}-q${i}`}
+                onSelect={oi => patch(i, { uiAnswer: String(oi) })}
+                onSubmit={() => submitMcq(i)}
+              />
             ) : (
               <OpenQuestionBody
                 q={q}
+                questionIdx={i}
                 onChange={val => patch(i, { uiAnswer: val })}
                 onSubmit={() => submitOpen(i)}
-                onReveal={() => patch(i, { uiVerdict: 'revealed', uiFeedback: undefined })}
+                onReveal={() => patch(i, { uiVerdict: 'revealed', uiFeedback: undefined, uiGrading: false })}
               />
             )}
           </li>

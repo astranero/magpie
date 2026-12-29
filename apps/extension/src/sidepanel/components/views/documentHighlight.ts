@@ -1,16 +1,17 @@
 import { LocalDocument } from '../../types';
+import {
+  CITATION_REGEX,
+  extractAnchorOrder,
+  linkifyAnchorMarkers,
+} from '../../../lib/citations';
 import { splitFrontmatter, parseFrontmatterFields } from '../../../lib/frontmatter';
 import { cleanContent } from '../../../lib/content-cleaner';
 
 // Same inline anchor format the chat renderer uses: [d3ab01.s1.p2] / [d3.s0.p1.0].
-// A research report's body carries these; some are pre-linkified to [[n](url)] by
-// linkifyReportCitations (known sources), but any whose docShortId wasn't in the
-// report's `sources` array stay raw. This regex catches the raw ones so we can turn
-// them into clickable chips that jump to the exact source chunk — resolved straight
-// from the chunk store, so it works even when the source list is incomplete.
-export const CITATION_REGEX = /\[([a-z]\w{1,8}\.s\d+\.p\d+(?:\.\d+)?)\]/g;
-
-const LINKED_CITE_REGEX = /\(#cite:([a-z]\w{1,8}\.s\d+\.p\d+(?:\.\d+)?)\)/gi;
+// Re-export CITATION_REGEX and extractAnchorOrder from lib/citations so DocumentView
+// and MarkdownMessage share identical normalization, code-fence guarding, and
+// single-pass document-order extraction.
+export { CITATION_REGEX, extractAnchorOrder };
 
 export interface ChunkHighlight {
   charStart: number;
@@ -153,26 +154,8 @@ export function locateChunkInBody(fullText: string, chunkText: string): ChunkHig
   );
 }
 
-function collectUniqueMatches(text: string, regex: RegExp, out: string[]): void {
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    if (!out.includes(match[1])) out.push(match[1]);
-  }
-}
-
-/** Number anchors by first appearance across raw [anchor] and pre-linkified (#cite:anchor). */
-export function extractAnchorOrder(citeBody: string): string[] {
-  const order: string[] = [];
-  collectUniqueMatches(citeBody, new RegExp(CITATION_REGEX.source, 'g'), order);
-  collectUniqueMatches(citeBody, new RegExp(LINKED_CITE_REGEX.source, 'gi'), order);
-  return order;
-}
-
 export function linkifyDocumentAnchors(text: string, anchorOrder: string[]): string {
-  return text.replace(CITATION_REGEX, (full, anchor: string) => {
-    const idx = anchorOrder.indexOf(anchor);
-    return idx >= 0 ? `[${idx + 1}](#cite:${anchor})` : full;
-  });
+  return linkifyAnchorMarkers(text, anchorOrder);
 }
 
 export interface ParsedDocumentFrontmatter {
@@ -192,20 +175,57 @@ export function parseDocumentFrontmatter(
   return { fmFields: parsed.fields, fmTags: parsed.tags, body };
 }
 
-function countFences(s: string): number {
-  return (s.match(/```/g) || []).length;
+function findFencePositions(text: string): number[] {
+  const positions: number[] = [];
+  let idx = text.indexOf('```');
+  while (idx !== -1) {
+    positions.push(idx);
+    idx = text.indexOf('```', idx + 3);
+  }
+  return positions;
 }
 
-function snapFenceStart(fullText: string, start: number): number {
-  if (countFences(fullText.slice(0, start)) % 2 !== 1) return start;
-  const fenceStart = fullText.lastIndexOf('```', start);
-  return fenceStart !== -1 && start - fenceStart < 2000 ? fenceStart : start;
+function snapFenceStart(positions: number[], start: number): number {
+  let priorCount = 0;
+  for (let i = 0; i < positions.length; i++) {
+    const f = positions[i];
+    if (start > f && start < f + 3) {
+      return i % 2 === 0 ? f : f + 3;
+    }
+    if (f + 3 <= start) priorCount++;
+    else break;
+  }
+  if (priorCount % 2 !== 1) return start;
+  const openPos = positions[priorCount - 1];
+  return start - openPos < 2000 ? openPos : start;
 }
 
-function snapFenceEnd(fullText: string, end: number): number {
-  if (countFences(fullText.slice(0, end)) % 2 !== 1) return end;
-  const fenceEnd = fullText.indexOf('```', end);
-  return fenceEnd !== -1 && fenceEnd - end < 2000 ? fenceEnd + 3 : end;
+function snapInsideFenceEndToken(
+  positions: number[],
+  fenceIdx: number,
+  end: number,
+  minEnd: number,
+): number {
+  const f = positions[fenceIdx];
+  if (fenceIdx % 2 === 1) return f + 3;
+  const closePos = positions[fenceIdx + 1];
+  if (closePos !== undefined && closePos - end < 2000) return closePos + 3;
+  return f >= minEnd ? f : end;
+}
+
+function snapFenceEnd(positions: number[], end: number, minEnd: number): number {
+  let priorCount = 0;
+  for (let i = 0; i < positions.length; i++) {
+    const f = positions[i];
+    if (end > f && end < f + 3) {
+      return snapInsideFenceEndToken(positions, i, end, minEnd);
+    }
+    if (f + 3 <= end) priorCount++;
+    else break;
+  }
+  if (priorCount % 2 !== 1) return end;
+  const closePos = positions[priorCount];
+  return closePos !== undefined && closePos - end < 2000 ? closePos + 3 : end;
 }
 
 /** Clamp highlight bounds and snap outward if a cut lands inside a fenced code block. */
@@ -216,10 +236,11 @@ export function snapHighlightBounds(
 ): { start: number; end: number } {
   const clampedStart = Math.max(0, Math.min(rawStart, fullText.length));
   const clampedEnd = Math.max(clampedStart, Math.min(rawEnd, fullText.length));
-  return {
-    start: snapFenceStart(fullText, clampedStart),
-    end: snapFenceEnd(fullText, clampedEnd),
-  };
+  const positions = findFencePositions(fullText);
+  if (positions.length === 0) return { start: clampedStart, end: clampedEnd };
+  const start = snapFenceStart(positions, clampedStart);
+  const end = Math.max(start, snapFenceEnd(positions, clampedEnd, start));
+  return { start, end };
 }
 
 export function prettyFmValue(key: string, value: string): string {

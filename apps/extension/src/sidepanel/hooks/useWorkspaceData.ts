@@ -13,7 +13,7 @@ interface UseWorkspaceDataArgs {
   t: TFunction;
 }
 
-interface WorkspaceCtx extends UseWorkspaceDataArgs {
+export interface WorkspaceCtx extends UseWorkspaceDataArgs {
   projects: Project[];
   activeProjectId: string;
   confirmDeleteProjectId: string;
@@ -31,6 +31,16 @@ interface WorkspaceCtx extends UseWorkspaceDataArgs {
   setCapturing: React.Dispatch<React.SetStateAction<boolean>>;
   hydratedGlobalDocIdsRef: MutableRefObject<string[]>;
   openDocReqIdRef: MutableRefObject<number>;
+  confirmDeleteTimerRef: MutableRefObject<ReturnType<typeof setTimeout> | null>;
+  loadDocsSeqRef: MutableRefObject<number>;
+  loadChatsSeqRef: MutableRefObject<number>;
+}
+
+function clearConfirmDeleteTimer(timerRef: MutableRefObject<ReturnType<typeof setTimeout> | null>): void {
+  if (timerRef.current !== null) {
+    clearTimeout(timerRef.current);
+    timerRef.current = null;
+  }
 }
 
 const MAGPIE_IMG_REF_RE = /magpie-img:\/\/([^\s)"'>]+)/g;
@@ -99,13 +109,13 @@ export function applyHydratedDocUpdate(
   return found ? next : [...next, full];
 }
 
-async function runLoadProjects(ctx: WorkspaceCtx): Promise<void> {
+export async function runLoadProjects(ctx: WorkspaceCtx): Promise<void> {
   const res = await msg('LIST_PROJECTS');
   if (!res.success || !Array.isArray(res.projects)) return;
   const proj = res.projects as Project[];
   ctx.setProjects(proj);
   if (proj.length > 0) {
-    ctx.setActiveProjectId((prev) => (prev ? prev : proj[0].id));
+    ctx.setActiveProjectId((prev) => (prev && proj.some((p) => p.id === prev) ? prev : proj[0].id));
     return;
   }
   const createRes = await msg('CREATE_PROJECT', { title: 'Default Session' });
@@ -116,10 +126,12 @@ async function runLoadProjects(ctx: WorkspaceCtx): Promise<void> {
   }
 }
 
-async function runLoadChats(ctxRef: MutableRefObject<WorkspaceCtx>, projectId: string): Promise<void> {
+export async function runLoadChats(ctxRef: MutableRefObject<WorkspaceCtx>, projectId: string): Promise<void> {
+  if (!projectId) return;
+  const seq = ++ctxRef.current.loadChatsSeqRef.current;
   const res = await msg('LIST_CHATS', { projectId });
   if (!res.success || !Array.isArray(res.chats)) return;
-  if (ctxRef.current.activeProjectId !== projectId) return;
+  if (ctxRef.current.activeProjectId !== projectId || seq !== ctxRef.current.loadChatsSeqRef.current) return;
   const ch = res.chats as Chat[];
   if (ch.length === 0) { ctxRef.current.setActiveChatId(''); return; }
   ctxRef.current.setActiveChatId((prev) => (prev && ch.some((c) => c.id === prev) ? prev : ch[0].id));
@@ -147,15 +159,26 @@ async function runRenameProject(ctx: WorkspaceCtx, newTitle: string): Promise<vo
   await runLoadProjects(ctx);
 }
 
-async function runDeleteProject(ctx: WorkspaceCtx): Promise<void> {
-  if (!ctx.activeProjectId) return;
-  if (ctx.confirmDeleteProjectId !== ctx.activeProjectId) {
-    ctx.setConfirmDeleteProjectId(ctx.activeProjectId);
-    setTimeout(() => ctx.setConfirmDeleteProjectId(''), 3000);
+export async function runDeleteProject(ctx: WorkspaceCtx): Promise<void> {
+  const targetProjectId = ctx.activeProjectId;
+  if (!targetProjectId) return;
+  if (ctx.confirmDeleteProjectId !== targetProjectId) {
+    clearConfirmDeleteTimer(ctx.confirmDeleteTimerRef);
+    ctx.setConfirmDeleteProjectId(targetProjectId);
+    ctx.confirmDeleteTimerRef.current = setTimeout(() => {
+      ctx.confirmDeleteTimerRef.current = null;
+      ctx.setConfirmDeleteProjectId('');
+    }, 3000);
     return;
   }
+  clearConfirmDeleteTimer(ctx.confirmDeleteTimerRef);
   ctx.setConfirmDeleteProjectId('');
-  await msg('DELETE_PROJECT', { id: ctx.activeProjectId });
+  const res = await msg('DELETE_PROJECT', { id: targetProjectId });
+  if (!res.success) {
+    ctx.showToast('error', (res.error as string) || 'Failed to delete workspace');
+    await runLoadProjects(ctx);
+    return;
+  }
   ctx.setActiveProjectId('');
   ctx.setActiveChatId('');
   ctx.setDocuments([]);
@@ -200,17 +223,25 @@ export function mergeGlobalDocumentsPreservingHydrated(
   });
 }
 
-async function runLoadDocuments(ctx: WorkspaceCtx, projectId: string): Promise<void> {
+export async function runLoadDocuments(
+  ctxRef: MutableRefObject<WorkspaceCtx>,
+  projectId: string
+): Promise<void> {
+  if (!projectId) return;
+  const seq = ++ctxRef.current.loadDocsSeqRef.current;
   const res = await msg('LIST_DOCUMENTS', { projectId });
+  if (ctxRef.current.activeProjectId !== projectId || seq !== ctxRef.current.loadDocsSeqRef.current) return;
   if (res.success && Array.isArray(res.documents)) {
     const docs = res.documents as LocalDocument[];
-    ctx.setDocuments(docs);
-    ctx.setDocCount(docs.length);
+    ctxRef.current.setDocuments(docs);
+    ctxRef.current.setDocCount(docs.length);
   }
   const globalRes = await msg('LIST_DOCUMENTS');
+  if (ctxRef.current.activeProjectId !== projectId || seq !== ctxRef.current.loadDocsSeqRef.current) return;
   if (globalRes.success && Array.isArray(globalRes.documents)) {
     const incoming = globalRes.documents as LocalDocument[];
     const incomingIds = new Set(incoming.map((d) => d.id));
+    const ctx = ctxRef.current;
     ctx.hydratedGlobalDocIdsRef.current = ctx.hydratedGlobalDocIdsRef.current.filter((id) => incomingIds.has(id));
     ctx.setGlobalDocuments((prev) =>
       mergeGlobalDocumentsPreservingHydrated(prev, incoming, ctx.hydratedGlobalDocIdsRef.current)
@@ -218,10 +249,15 @@ async function runLoadDocuments(ctx: WorkspaceCtx, projectId: string): Promise<v
   }
 }
 
-async function runMutateDocumentLink(ctx: WorkspaceCtx, action: 'LINK_DOCUMENT' | 'UNLINK_DOCUMENT', docId: string): Promise<void> {
-  if (!ctx.activeProjectId) return;
-  await msg(action, { projectId: ctx.activeProjectId, docId });
-  void runLoadDocuments(ctx, ctx.activeProjectId);
+async function runMutateDocumentLink(
+  ctxRef: MutableRefObject<WorkspaceCtx>,
+  action: 'LINK_DOCUMENT' | 'UNLINK_DOCUMENT',
+  docId: string
+): Promise<void> {
+  const projectId = ctxRef.current.activeProjectId;
+  if (!projectId) return;
+  await msg(action, { projectId, docId });
+  void runLoadDocuments(ctxRef, projectId);
 }
 
 async function runOpenDocById(ctx: WorkspaceCtx, docId: string, anchorId?: string | null, returnView?: 'lore' | 'chat'): Promise<void> {
@@ -244,33 +280,43 @@ async function runOpenDocById(ctx: WorkspaceCtx, docId: string, anchorId?: strin
   ctx.setView('document');
 }
 
-async function runCapturePage(ctx: WorkspaceCtx): Promise<void> {
+async function runCapturePage(ctxRef: MutableRefObject<WorkspaceCtx>): Promise<void> {
+  const ctx = ctxRef.current;
   if (!ctx.tabInfo) { ctx.showToast('error', 'Navigate to a web page first'); return; }
   ctx.setCapturing(true);
   const res = await msg('CAPTURE_PAGE', {});
-  ctx.setCapturing(false);
+  ctxRef.current.setCapturing(false);
   if (res.success) {
     const where = res.linkedTo ? 'workspace' : 'library';
-    ctx.showToast('success', `✓ Captured to ${where}: "${((res.title as string) || '').slice(0, 40)}…" (${res.chunkCount} chunks)`);
-    if (ctx.activeProjectId) void runLoadDocuments(ctx, ctx.activeProjectId);
+    ctxRef.current.showToast('success', `✓ Captured to ${where}: "${((res.title as string) || '').slice(0, 40)}…" (${res.chunkCount} chunks)`);
+    if (ctxRef.current.activeProjectId) void runLoadDocuments(ctxRef, ctxRef.current.activeProjectId);
   } else {
-    ctx.showToast('error', (res.error as string) || 'Capture failed');
+    ctxRef.current.showToast('error', (res.error as string) || 'Capture failed');
   }
 }
 
-async function runDeleteDoc(ctx: WorkspaceCtx, id: string): Promise<void> {
-  const removed = ctx.documents.find((d) => d.id === id);
-  ctx.setDocuments((prev) => prev.filter((d) => d.id !== id));
-  ctx.setDocCount((prev) => Math.max(0, prev - 1));
-  await msg('DELETE_DOCUMENT', { docId: id });
-  if (removed) ctx.showToast('success', ctx.t('toast.deletedPermanently', { title: removed.title.slice(0, 30) }));
-  void runLoadDocuments(ctx, ctx.activeProjectId);
+export async function runDeleteDoc(ctxRef: MutableRefObject<WorkspaceCtx>, id: string): Promise<void> {
+  const projectId = ctxRef.current.activeProjectId;
+  const removed = ctxRef.current.documents.find((d) => d.id === id);
+  const res = await msg('DELETE_DOCUMENT', { docId: id });
+  if (!res.success) {
+    ctxRef.current.showToast('error', (res.error as string) || 'Failed to delete document');
+    if (projectId) void runLoadDocuments(ctxRef, projectId);
+    return;
+  }
+  ctxRef.current.setDocuments((prev) => prev.filter((d) => d.id !== id));
+  ctxRef.current.setDocCount((prev) => Math.max(0, prev - 1));
+  if (removed) {
+    ctxRef.current.showToast('success', ctxRef.current.t('toast.deletedPermanently', { title: removed.title.slice(0, 30) }));
+  }
+  if (projectId) void runLoadDocuments(ctxRef, projectId);
 }
 
-async function runToggleDoc(ctx: WorkspaceCtx, id: string, enabled: boolean): Promise<void> {
-  ctx.setDocuments((prev) => prev.map((d) => (d.id === id ? { ...d, enabled } : d)));
+async function runToggleDoc(ctxRef: MutableRefObject<WorkspaceCtx>, id: string, enabled: boolean): Promise<void> {
+  const projectId = ctxRef.current.activeProjectId;
+  ctxRef.current.setDocuments((prev) => prev.map((d) => (d.id === id ? { ...d, enabled } : d)));
   await msg('UPDATE_DOCUMENT_SELECTION', { docId: id, enabled });
-  void runLoadDocuments(ctx, ctx.activeProjectId);
+  if (projectId) void runLoadDocuments(ctxRef, projectId);
 }
 
 async function runDownloadDoc(ctx: WorkspaceCtx, doc: LocalDocument): Promise<void> {
@@ -279,12 +325,13 @@ async function runDownloadDoc(ctx: WorkspaceCtx, doc: LocalDocument): Promise<vo
   triggerMarkdownDownload(doc.title, content);
 }
 
-async function runCleanupOrphans(ctx: WorkspaceCtx): Promise<void> {
+async function runCleanupOrphans(ctxRef: MutableRefObject<WorkspaceCtx>): Promise<void> {
   const res = await msg('CLEANUP_ORPHANS');
+  const ctx = ctxRef.current;
   if (!res.success) { ctx.showToast('error', (res.error as string) || 'Cleanup failed'); return; }
   const n = res.deleted as number;
   ctx.showToast('success', n > 0 ? `Removed ${n} unlinked document${n === 1 ? '' : 's'} from library` : 'No unlinked documents found');
-  if (ctx.activeProjectId) void runLoadDocuments(ctx, ctx.activeProjectId);
+  if (ctx.activeProjectId) void runLoadDocuments(ctxRef, ctx.activeProjectId);
 }
 
 function useWorkspaceCallbacks(ctxRef: MutableRefObject<WorkspaceCtx>) {
@@ -295,15 +342,15 @@ function useWorkspaceCallbacks(ctxRef: MutableRefObject<WorkspaceCtx>) {
   const deleteProject = useCallback(() => runDeleteProject(ctxRef.current), [ctxRef]);
   const maybeAutoNameProject = useCallback((c: string) => runAutoNameProject(ctxRef.current, c), [ctxRef]);
   const saveWorkspaceRules = useCallback((r: string) => runSaveWorkspaceRules(ctxRef.current, r), [ctxRef]);
-  const loadDocuments = useCallback((pid: string) => runLoadDocuments(ctxRef.current, pid), [ctxRef]);
+  const loadDocuments = useCallback((pid: string) => runLoadDocuments(ctxRef, pid), [ctxRef]);
   const openDocById = useCallback((id: string, anchor?: string | null, rv?: 'lore' | 'chat') => runOpenDocById(ctxRef.current, id, anchor, rv), [ctxRef]);
-  const linkDocument = useCallback((id: string) => runMutateDocumentLink(ctxRef.current, 'LINK_DOCUMENT', id), [ctxRef]);
-  const unlinkDocument = useCallback((id: string) => runMutateDocumentLink(ctxRef.current, 'UNLINK_DOCUMENT', id), [ctxRef]);
-  const capture = useCallback(() => runCapturePage(ctxRef.current), [ctxRef]);
-  const deleteDoc = useCallback((id: string) => runDeleteDoc(ctxRef.current, id), [ctxRef]);
-  const toggleDoc = useCallback((id: string, enabled: boolean) => runToggleDoc(ctxRef.current, id, enabled), [ctxRef]);
+  const linkDocument = useCallback((id: string) => runMutateDocumentLink(ctxRef, 'LINK_DOCUMENT', id), [ctxRef]);
+  const unlinkDocument = useCallback((id: string) => runMutateDocumentLink(ctxRef, 'UNLINK_DOCUMENT', id), [ctxRef]);
+  const capture = useCallback(() => runCapturePage(ctxRef), [ctxRef]);
+  const deleteDoc = useCallback((id: string) => runDeleteDoc(ctxRef, id), [ctxRef]);
+  const toggleDoc = useCallback((id: string, enabled: boolean) => runToggleDoc(ctxRef, id, enabled), [ctxRef]);
   const downloadDoc = useCallback((doc: LocalDocument) => runDownloadDoc(ctxRef.current, doc), [ctxRef]);
-  const cleanupOrphans = useCallback(() => runCleanupOrphans(ctxRef.current), [ctxRef]);
+  const cleanupOrphans = useCallback(() => runCleanupOrphans(ctxRef), [ctxRef]);
 
   return {
     loadProjects, loadChats, createNewProject, handleProjectRenameSubmit, deleteProject,
@@ -327,25 +374,33 @@ export function useWorkspaceData(args: UseWorkspaceDataArgs) {
   const [capturing, setCapturing] = useState(false);
   const hydratedGlobalDocIdsRef = useRef<string[]>([]);
   const openDocReqIdRef = useRef(0);
+  const confirmDeleteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadDocsSeqRef = useRef(0);
+  const loadChatsSeqRef = useRef(0);
 
   const ctxRef = useRef<WorkspaceCtx>({
     ...args, projects, activeProjectId, confirmDeleteProjectId, documents,
     setProjects, setActiveProjectId, setActiveChatId, setEditingProjectId,
     setConfirmDeleteProjectId, setDocuments, setGlobalDocuments, setDocCount,
-    setActiveDocumentId, setHighlightAnchorId, setCapturing, hydratedGlobalDocIdsRef, openDocReqIdRef,
+    setActiveDocumentId, setHighlightAnchorId, setCapturing, hydratedGlobalDocIdsRef,
+    openDocReqIdRef, confirmDeleteTimerRef, loadDocsSeqRef, loadChatsSeqRef,
   });
   ctxRef.current = {
     ...args, projects, activeProjectId, confirmDeleteProjectId, documents,
     setProjects, setActiveProjectId, setActiveChatId, setEditingProjectId,
     setConfirmDeleteProjectId, setDocuments, setGlobalDocuments, setDocCount,
-    setActiveDocumentId, setHighlightAnchorId, setCapturing, hydratedGlobalDocIdsRef, openDocReqIdRef,
+    setActiveDocumentId, setHighlightAnchorId, setCapturing, hydratedGlobalDocIdsRef,
+    openDocReqIdRef, confirmDeleteTimerRef, loadDocsSeqRef, loadChatsSeqRef,
   };
 
   const actions = useWorkspaceCallbacks(ctxRef);
   const { loadProjects, loadDocuments, loadChats } = actions;
 
+  useEffect(() => () => clearConfirmDeleteTimer(confirmDeleteTimerRef), []);
   useEffect(() => { void loadProjects(); }, [loadProjects]);
   useEffect(() => {
+    clearConfirmDeleteTimer(confirmDeleteTimerRef);
+    setConfirmDeleteProjectId('');
     if (!activeProjectId) return;
     set('ara-active-project-id', activeProjectId).catch(console.error);
     void loadDocuments(activeProjectId);

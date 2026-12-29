@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useReducer, useRef } from 'react';
 import {
   ArrowLeft,
   RotateCcw,
@@ -42,50 +42,118 @@ export function rotateQueue(prev: number[], dir: 1 | -1): number[] {
     : [prev[prev.length - 1], ...prev.slice(0, -1)];
 }
 
+interface DeckState {
+  queue: number[];
+  known: Set<number>;
+  flipped: boolean;
+  showHint: boolean;
+}
+
+type DeckAction =
+  | { type: 'reset'; length: number; shuffle: boolean }
+  | { type: 'advance'; gotIt: boolean }
+  | { type: 'step'; dir: 1 | -1 }
+  | { type: 'flip' }
+  | { type: 'setFlag'; key: 'flipped' | 'showHint'; value: React.SetStateAction<boolean> };
+
+function createDeckState(length: number, shuffle = false): DeckState {
+  return {
+    queue: buildCardOrder(length, shuffle),
+    known: new Set(),
+    flipped: false,
+    showHint: false,
+  };
+}
+
+function advanceDeckState(state: DeckState, gotIt: boolean): DeckState {
+  if (state.queue.length === 0) {
+    return { ...state, flipped: false, showHint: false };
+  }
+  const [head, ...rest] = state.queue;
+  if (gotIt) {
+    const known = new Set(state.known);
+    known.add(head);
+    return { queue: rest, known, flipped: false, showHint: false };
+  }
+  return { ...state, queue: [...rest, head], flipped: false, showHint: false };
+}
+
+function resolveToggle(current: boolean, value: React.SetStateAction<boolean>): boolean {
+  return typeof value === 'function' ? value(current) : value;
+}
+
+function deckReducer(state: DeckState, action: DeckAction): DeckState {
+  switch (action.type) {
+    case 'reset':
+      return createDeckState(action.length, action.shuffle);
+    case 'advance':
+      return advanceDeckState(state, action.gotIt);
+    case 'step':
+      return { ...state, queue: rotateQueue(state.queue, action.dir), flipped: false, showHint: false };
+    case 'flip':
+      return { ...state, flipped: !state.flipped };
+    case 'setFlag':
+      return { ...state, [action.key]: resolveToggle(state[action.key], action.value) };
+  }
+}
+
 export function useDeckState(cards: Flashcard[]) {
-  const [queue, setQueue] = useState<number[]>(() => cards.map((_, i) => i));
-  const [flipped, setFlipped] = useState(false);
-  const [showHint, setShowHint] = useState(false);
-  const [known, setKnown] = useState<Set<number>>(new Set());
+  const [state, dispatch] = useReducer(deckReducer, cards.length, (len) =>
+    createDeckState(len, false),
+  );
+  const prevCardsRef = useRef(cards);
+
+  useEffect(() => {
+    if (prevCardsRef.current === cards) return;
+    prevCardsRef.current = cards;
+    dispatch({ type: 'reset', length: cards.length, shuffle: false });
+  }, [cards]);
 
   const reset = useCallback((shuffle = false) => {
-    setQueue(buildCardOrder(cards.length, shuffle));
-    setKnown(new Set());
-    setFlipped(false);
-    setShowHint(false);
+    dispatch({ type: 'reset', length: cards.length, shuffle });
   }, [cards.length]);
 
   const advance = useCallback((gotIt: boolean) => {
-    setQueue(prev => {
-      if (prev.length === 0) return prev;
-      const [head, ...rest] = prev;
-      if (gotIt) {
-        setKnown(k => new Set(k).add(head));
-        return rest;
-      }
-      return [...rest, head]; // recycle to the back
-    });
-    setFlipped(false);
-    setShowHint(false);
+    dispatch({ type: 'advance', gotIt });
   }, []);
 
   const step = useCallback((dir: 1 | -1) => {
-    setQueue(prev => rotateQueue(prev, dir));
-    setFlipped(false);
-    setShowHint(false);
+    dispatch({ type: 'step', dir });
   }, []);
 
-  const flip = useCallback(() => setFlipped(f => !f), []);
-  return { queue, flipped, showHint, known, setFlipped, setShowHint, reset, advance, step, flip };
+  const flip = useCallback(() => {
+    dispatch({ type: 'flip' });
+  }, []);
+
+  const setFlipped = useCallback((value: React.SetStateAction<boolean>) => {
+    dispatch({ type: 'setFlag', key: 'flipped', value });
+  }, []);
+
+  const setShowHint = useCallback((value: React.SetStateAction<boolean>) => {
+    dispatch({ type: 'setFlag', key: 'showHint', value });
+  }, []);
+
+  return {
+    queue: state.queue,
+    flipped: state.flipped,
+    showHint: state.showHint,
+    known: state.known,
+    setFlipped,
+    setShowHint,
+    reset,
+    advance,
+    step,
+    flip,
+  };
 }
 
 function isEditableTarget(target: HTMLElement | null): boolean {
   if (!target) return false;
-  return EDITABLE_TAGS.has(target.tagName) || target.isContentEditable;
+  return EDITABLE_TAGS.has(target.tagName) || Boolean(target.isContentEditable);
 }
 
 function isInteractiveControl(target: HTMLElement | null): boolean {
-  if (!target) return false;
+  if (!target || typeof target.getAttribute !== 'function') return false;
   return CONTROL_TAGS.has(target.tagName) || target.getAttribute('role') === 'button';
 }
 
@@ -114,6 +182,7 @@ export function useDeckKeyboard(handlers: DeckKeyHandlers): void {
   const { flipped, onFlip, onAdvance, onStep, onBack } = handlers;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (isEditableTarget(target)) return;
       const action = resolveDeckKeyAction(e.key, isInteractiveControl(target), {

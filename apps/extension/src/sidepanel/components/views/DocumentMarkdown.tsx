@@ -73,7 +73,10 @@ const MarkdownLink: React.FC<{
   onOpenDocument?: (docId: string, anchorId?: string) => void;
   rest: React.AnchorHTMLAttributes<HTMLAnchorElement>;
 }> = ({ href, children, citations, onOpenExternalLink, onOpenDocument, rest }) => {
-  if (typeof href === 'string' && href.startsWith('#cite:')) {
+  if (!href) {
+    return <span>{children}</span>;
+  }
+  if (href.startsWith('#cite:')) {
     const anchor = href.slice(6);
     return (
       <CitationChip
@@ -86,14 +89,17 @@ const MarkdownLink: React.FC<{
       </CitationChip>
     );
   }
-  if (href && /^https?:\/\//i.test(href) && onOpenExternalLink) {
+  if (href.startsWith('#')) {
+    return <a href={href} {...rest}>{children}</a>;
+  }
+  if (/^https?:\/\//i.test(href) && onOpenExternalLink) {
     return (
       <ExternalLinkAnchor href={href} onOpenExternalLink={onOpenExternalLink} rest={rest}>
         {children}
       </ExternalLinkAnchor>
     );
   }
-  return <a href={href} target="_blank" rel="noreferrer" {...rest}>{children}</a>;
+  return <a href={href} target="_blank" rel="noopener noreferrer" {...rest}>{children}</a>;
 };
 
 /** Shared markdown link renderer: `#cite:` anchors become chunk-jump chips;

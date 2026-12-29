@@ -3,11 +3,14 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  activateProviderModelAction,
+  applyFetchedCustomModels,
   applyProviderStorageChanges,
   DEFAULT_CUSTOM_URL,
   refreshByokCatalog,
   refreshCopilotCatalog,
   saveAllSettingsToStorage,
+  SETTINGS_STORAGE_KEYS,
   useSettingsState,
   type ProviderCatalog,
   type StorageMirrorTarget,
@@ -367,5 +370,105 @@ describe('refreshByokCatalog / useSettingsState pre-hydration race (XC-15-03)', 
     await act(async () => {
       root.unmount();
     });
+  });
+});
+
+describe('chatSourceMode & chatImageOutput hydration (FILE-18-FILE-18-01)', () => {
+  it('requests chatSourceMode and chatImageOutput in SETTINGS_STORAGE_KEYS and hydrates them on mount', async () => {
+    expect(SETTINGS_STORAGE_KEYS).toContain('chatSourceMode');
+    expect(SETTINGS_STORAGE_KEYS).toContain('chatImageOutput');
+
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    let requestedKeys: string[] = [];
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: {
+        storage: {
+          local: {
+            get: vi.fn((keys: string[], cb?: (r: Record<string, unknown>) => void) => {
+              if (cb) {
+                requestedKeys = keys;
+                cb({ chatSourceMode: 'sources', chatImageOutput: true });
+                return undefined;
+              }
+              return Promise.resolve({ customSkills: [] });
+            }),
+            set: vi.fn(),
+          },
+          onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+        },
+      },
+    });
+
+    let hook!: ReturnType<typeof useSettingsState>;
+    function Harness() {
+      hook = useSettingsState(vi.fn());
+      return null;
+    }
+
+    const root = createRoot(document.createElement('div'));
+    await act(async () => { root.render(React.createElement(Harness)); });
+
+    expect(requestedKeys).toContain('chatSourceMode');
+    expect(requestedKeys).toContain('chatImageOutput');
+    expect(hook.sourceMode).toBe('sources');
+    expect(hook.imageOutput).toBe(true);
+
+    await act(async () => { root.unmount(); });
+  });
+});
+
+describe('activateProviderModelAction Copilot sentinel guard (FILE-18-FILE-18-04)', () => {
+  it('strips __copilot_sso__ sentinel and Copilot API base when activating BYOK with empty byokKey', () => {
+    const storageSet = vi.fn();
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: { storage: { local: { set: storageSet } } },
+    });
+
+    const cat = makeProviderCatalog({
+      activeProvider: 'copilot',
+      customUrl: 'https://api.githubcopilot.com/v1',
+      customKey: '__copilot_sso__',
+      customModels: ['gpt-4o'],
+      copilotModels: ['gpt-4o'],
+      copilotApiBase: 'https://api.githubcopilot.com/v1',
+      byokUrl: '',
+      byokKey: '',
+      byokModels: [],
+    });
+
+    activateProviderModelAction(cat, 'byok', 'anthropic/claude-3.5-sonnet', true);
+
+    expect(cat.setActiveProvider).toHaveBeenCalledWith('byok');
+    expect(cat.setCustomKey).toHaveBeenCalledWith('');
+    expect(cat.setCustomUrl).toHaveBeenCalledWith(DEFAULT_CUSTOM_URL);
+    expect(storageSet).toHaveBeenCalledWith({
+      activeProvider: 'byok',
+      customUrl: DEFAULT_CUSTOM_URL,
+      customKey: '',
+      customModel: 'anthropic/claude-3.5-sonnet',
+      customModels: [],
+    });
+  });
+});
+
+describe('applyFetchedCustomModels default persistence (FILE-18-FILE-18-05)', () => {
+  it('persists customModel: models[0] to chrome.storage.local when no saved model exists', () => {
+    const storageSet = vi.fn();
+    const storageGet = vi.fn((_keys: string[], cb: (r: Record<string, unknown>) => void) => cb({}));
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      writable: true,
+      value: { storage: { local: { set: storageSet, get: storageGet } } },
+    });
+
+    const cat = makeProviderCatalog({ customKey: 'sk-test', customModel: '' });
+    applyFetchedCustomModels(['model-alpha', 'model-beta'], cat);
+
+    expect(cat.setCustomModel).toHaveBeenCalledWith('model-alpha');
+    expect(storageSet).toHaveBeenCalledWith({ customModel: 'model-alpha' });
   });
 });

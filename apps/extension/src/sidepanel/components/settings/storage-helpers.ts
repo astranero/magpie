@@ -1,17 +1,37 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 export function saveChromeSetting(patch: Record<string, unknown>): void {
-  if (typeof chrome !== 'undefined' && chrome.storage) {
-    chrome.storage.local.set(patch);
-  }
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) return;
+  Promise.resolve(chrome.storage.local.set(patch)).catch((err) => {
+    console.warn('[magpie] Failed to save setting:', err);
+  });
 }
 
 export function readChromeSettings(
   keys: string[],
   onResult: (data: Record<string, unknown>) => void,
 ): void {
-  if (typeof chrome === 'undefined' || !chrome.storage) return;
-  chrome.storage.local.get(keys).then(onResult);
+  if (typeof chrome === 'undefined' || !chrome.storage?.local) return;
+  Promise.resolve(chrome.storage.local.get(keys))
+    .then((data) => {
+      if (data) onResult(data);
+    })
+    .catch((err) => {
+      console.warn('[magpie] Failed to read settings:', err);
+    });
+}
+
+function mergeHydratedState<T extends object>(
+  prev: T,
+  parsed: T,
+  dirtyKeys: ReadonlySet<keyof T>,
+): T {
+  if (dirtyKeys.size === 0) return parsed;
+  const merged = { ...parsed };
+  for (const key of dirtyKeys) {
+    merged[key] = prev[key];
+  }
+  return merged;
 }
 
 export function useChromeStorageState<T extends object>(
@@ -20,15 +40,30 @@ export function useChromeStorageState<T extends object>(
   parseStorage: (prev: T, raw: Record<string, unknown>) => T,
 ) {
   const [state, setState] = useState<T>(initialState);
+  const parseStorageRef = useRef(parseStorage);
+  parseStorageRef.current = parseStorage;
+  const dirtyKeysRef = useRef<Set<keyof T>>(new Set());
+  const keysSignature = JSON.stringify(storageKeys);
 
   useEffect(() => {
-    readChromeSettings(storageKeys, (raw) => setState((prev) => parseStorage(prev, raw)));
-  }, [storageKeys, parseStorage]);
+    let cancelled = false;
+    const keys = JSON.parse(keysSignature) as string[];
+    readChromeSettings(keys, (raw) => {
+      if (cancelled) return;
+      setState((prev) =>
+        mergeHydratedState(prev, parseStorageRef.current(prev, raw), dirtyKeysRef.current),
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [keysSignature]);
 
-  const updateField = <K extends keyof T>(key: K, value: T[K], persistKey?: string) => {
+  const updateField = useCallback(<K extends keyof T>(key: K, value: T[K], persistKey?: string) => {
+    dirtyKeysRef.current.add(key);
     setState((prev) => ({ ...prev, [key]: value }));
     if (persistKey) saveChromeSetting({ [persistKey]: value });
-  };
+  }, []);
 
   return { state, updateField };
 }

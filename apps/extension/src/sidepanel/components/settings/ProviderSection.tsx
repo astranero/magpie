@@ -1,6 +1,7 @@
-import React from 'react';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import React, { useId } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Button } from '../../../components/ui/button';
+import { Input } from '../../../components/ui/input';
 import { Section } from '../Section';
 import { ModelSelect, type ModelEntry } from '../ModelSelect';
 import { useAvailableClis } from './cli-check';
@@ -8,9 +9,14 @@ import {
   CompanionTokenField,
   DetectedCliOptions,
   buildCliModelEntries,
-  resolveCliDisplayValue,
   resolveCliTemplate,
 } from './LocalCliSection';
+import {
+  COPILOT_SSO_SENTINEL,
+  isCopilotSsoKey,
+  resolveMainModelState,
+  useIsolatedByokCredentials,
+} from './ProviderSection-helpers';
 import type { SettingsViewProps } from './types';
 
 export type ProviderSectionProps = Pick<
@@ -56,7 +62,7 @@ function describeActiveBackend(
     return { label: `Local CLI (${cliName})`, ok: true, showModel: false };
   }
   const host = parseHost(customUrl);
-  if (customKey === '__copilot_sso__') {
+  if (customKey === COPILOT_SSO_SENTINEL) {
     return { label: `GitHub Copilot — ${host || 'api.githubcopilot.com'}`, ok: true, showModel: false };
   }
   return {
@@ -118,8 +124,10 @@ const MainModelField: React.FC<{
   customModels: string[];
   availableClis: string[];
   customModel: string;
+  customKey: string;
   routeChatThroughCli: string;
   cliCommandTemplate: string;
+  fetchError: string | null;
   fetchCustomModels: () => void;
   onSelectCliTemplate: (template: string) => void;
   onSelectByokModel: (model: string) => void;
@@ -128,19 +136,26 @@ const MainModelField: React.FC<{
   customModels,
   availableClis,
   customModel,
+  customKey,
   routeChatThroughCli,
   cliCommandTemplate,
+  fetchError,
   fetchCustomModels,
   onSelectCliTemplate,
   onSelectByokModel,
 }) => {
-  const providerList = byokModels.length ? byokModels : customModels;
+  const { providerList, value } = resolveMainModelState({
+    byokModels,
+    customModels,
+    customModel,
+    customKey,
+    routeChatThroughCli,
+    cliCommandTemplate,
+  });
   const entries: ModelEntry[] = [
     ...providerList.map((m) => ({ model: m, group: 'Provider models', meta: 'model' })),
     ...buildCliModelEntries(availableClis),
   ];
-  const value =
-    routeChatThroughCli !== 'disabled' ? resolveCliDisplayValue(cliCommandTemplate) : customModel;
 
   const handleSelect = (e: ModelEntry) => {
     const meta = String(e.meta || '');
@@ -176,6 +191,11 @@ const MainModelField: React.FC<{
           Fetch
         </Button>
       </div>
+      {fetchError && (
+        <p role="alert" className="text-[10px] text-destructive font-mono leading-normal">
+          {fetchError}
+        </p>
+      )}
     </div>
   );
 };
@@ -259,48 +279,64 @@ const ProviderCredentialsFields: React.FC<{
   customKey: string;
   setCustomKey: (val: string) => void;
   saveSettings: () => void;
-}> = ({ customUrl, setCustomUrl, customKey, setCustomKey, saveSettings }) => (
-  <>
-    <div className="space-y-1.5">
-      <label className="text-xs font-medium">Base URL</label>
-      <Input
-        type="text"
-        placeholder="https://openrouter.ai/api/v1"
-        value={customUrl}
-        onChange={(e) => setCustomUrl(e.target.value)}
-        onBlur={saveSettings}
-        className="rounded-lg text-xs"
-      />
-    </div>
-    <div className="space-y-1.5">
-      <label className="text-xs font-medium">API Key</label>
-      <Input
-        type="password"
-        placeholder="sk-..."
-        value={customKey}
-        onChange={(e) => setCustomKey(e.target.value)}
-        onBlur={saveSettings}
-        className="rounded-lg text-xs"
-      />
-    </div>
-  </>
-);
+}> = ({ customUrl, setCustomUrl, customKey, setCustomKey, saveSettings }) => {
+  const fieldId = useId();
+  const baseUrlId = `${fieldId}-base-url`;
+  const apiKeyId = `${fieldId}-api-key`;
+
+  return (
+    <>
+      <div className="space-y-1.5">
+        <label htmlFor={baseUrlId} className="text-xs font-medium">
+          Base URL
+        </label>
+        <Input
+          id={baseUrlId}
+          type="text"
+          placeholder="https://openrouter.ai/api/v1"
+          value={customUrl}
+          onChange={(e) => setCustomUrl(e.target.value)}
+          onBlur={saveSettings}
+          className="rounded-lg text-xs"
+        />
+      </div>
+      <div className="space-y-1.5">
+        <label htmlFor={apiKeyId} className="text-xs font-medium">
+          API Key
+        </label>
+        <Input
+          id={apiKeyId}
+          type="password"
+          placeholder="sk-..."
+          value={customKey}
+          onChange={(e) => setCustomKey(e.target.value)}
+          onBlur={saveSettings}
+          className="rounded-lg text-xs"
+        />
+      </div>
+    </>
+  );
+};
 
 const ProviderModelsBlock: React.FC<{
   props: ProviderSectionProps;
   availableClis: string[];
+  fetchError: string | null;
+  onFetchModels: () => void;
   onSelectCliTemplate: (template: string) => void;
   onSelectByokModel: (model: string) => void;
-}> = ({ props, availableClis, onSelectCliTemplate, onSelectByokModel }) => (
+}> = ({ props, availableClis, fetchError, onFetchModels, onSelectCliTemplate, onSelectByokModel }) => (
   <>
     <MainModelField
       byokModels={props.byokModels}
       customModels={props.customModels}
       availableClis={availableClis}
       customModel={props.customModel}
+      customKey={props.customKey}
       routeChatThroughCli={props.routeChatThroughCli}
       cliCommandTemplate={props.cliCommandTemplate}
-      fetchCustomModels={props.fetchCustomModels}
+      fetchError={fetchError}
+      fetchCustomModels={onFetchModels}
       onSelectCliTemplate={onSelectCliTemplate}
       onSelectByokModel={onSelectByokModel}
     />
@@ -311,8 +347,8 @@ const ProviderModelsBlock: React.FC<{
       copilotModels={props.copilotModels}
       customModels={props.customModels}
     />
-    {/* Companion shared secret — prevents arbitrary web pages from calling localhost shell-exec */}
-    <CompanionTokenField visible={availableClis.length > 0} />
+    {/* Companion shared secret — always visible so users can paste the token printed by companion-mcp.js even before detect_clis authenticates */}
+    <CompanionTokenField visible />
     <VisionModelField
       visionModel={props.visionModel}
       setVisionModel={props.setVisionModel}
@@ -325,7 +361,10 @@ const ProviderModelsBlock: React.FC<{
 );
 
 export const ProviderSection: React.FC<ProviderSectionProps> = (props) => {
+  const { t } = useTranslation();
   const availableClis = useAvailableClis(props.localMcpCompanionUrl);
+  const copilotActive = isCopilotSsoKey(props.customKey);
+  const byok = useIsolatedByokCredentials(copilotActive);
 
   const selectCliTemplate = (template: string) => {
     props.setRouteChatThroughCli('enabled');
@@ -338,11 +377,29 @@ export const ProviderSection: React.FC<ProviderSectionProps> = (props) => {
     props.activateProviderModel('byok', model);
   };
 
+  const handleByokUrlChange = (val: string) => {
+    byok.setByokFetchError(null);
+    byok.setByokUrl(val);
+  };
+
+  const handleByokKeyChange = (val: string) => {
+    byok.setByokFetchError(null);
+    byok.setByokKey(val);
+  };
+
+  const handleFetchModels = () => {
+    if (copilotActive) {
+      void byok.fetchByokModels();
+      return;
+    }
+    props.fetchCustomModels();
+  };
+
   return (
     <Section
       id="provider"
-      title="AI Provider Configuration"
-      subtitle="Configure your AI backend (or use Copilot below)."
+      title={t('settings.provider')}
+      subtitle={t('settings.providerSub')}
     >
       <ActiveBackendBanner
         customUrl={props.customUrl}
@@ -358,15 +415,17 @@ export const ProviderSection: React.FC<ProviderSectionProps> = (props) => {
         onSelectCliTemplate={selectCliTemplate}
       />
       <ProviderCredentialsFields
-        customUrl={props.customUrl}
-        setCustomUrl={props.setCustomUrl}
-        customKey={props.customKey}
-        setCustomKey={props.setCustomKey}
-        saveSettings={props.saveSettings}
+        customUrl={copilotActive ? byok.byokUrl : props.customUrl}
+        setCustomUrl={copilotActive ? handleByokUrlChange : props.setCustomUrl}
+        customKey={copilotActive ? byok.byokKey : props.customKey}
+        setCustomKey={copilotActive ? handleByokKeyChange : props.setCustomKey}
+        saveSettings={copilotActive ? byok.saveByokCredentials : props.saveSettings}
       />
       <ProviderModelsBlock
         props={props}
         availableClis={availableClis}
+        fetchError={copilotActive ? byok.byokFetchError : null}
+        onFetchModels={handleFetchModels}
         onSelectCliTemplate={selectCliTemplate}
         onSelectByokModel={selectByokModel}
       />

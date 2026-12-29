@@ -48,6 +48,7 @@ const DocCardHeader: React.FC<{
     )}
     <div className="flex-1 min-w-0">
       <button
+        type="button"
         className="group/btn text-left hover:text-primary transition-colors w-full min-w-0"
         onClick={() => onDocumentClick(doc.id)}
         title="Read Document"
@@ -70,6 +71,7 @@ const DocLinkAction: React.FC<{
   if (showLore && !isLinked) {
     return (
       <button
+        type="button"
         className="h-5 px-1.5 text-[9px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground border border-primary/20 rounded transition-colors flex items-center gap-0.5"
         onClick={onLink}
         title="Add to Workspace"
@@ -80,6 +82,7 @@ const DocLinkAction: React.FC<{
   }
   return (
     <button
+      type="button"
       className="h-5 px-1.5 text-[9px] font-semibold text-muted-foreground hover:bg-muted hover:text-foreground border border-border rounded transition-colors flex items-center gap-0.5"
       onClick={onUnlink}
       title="Remove from Workspace"
@@ -139,16 +142,20 @@ const DocActionRow: React.FC<{
     <div className={`flex items-center gap-1 transition-opacity duration-200 shrink-0 ${visibility}`}>
       <DocLinkAction showLore={showLore} isLinked={isLinked} onLink={onLink} onUnlink={onUnlink} />
       <button
+        type="button"
         className="h-5 w-5 flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted rounded transition-colors"
         onClick={onRead}
         title="Read full document text"
+        aria-label={`Read ${doc.title}`}
       >
         <BookOpen size={10} />
       </button>
       <button
+        type="button"
         className="h-5 w-5 flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted rounded transition-colors"
         onClick={onDownload}
         title="Export as Markdown"
+        aria-label={`Export ${doc.title} as Markdown`}
       >
         <Download size={10} />
       </button>
@@ -158,6 +165,7 @@ const DocActionRow: React.FC<{
           className="h-5 w-5 flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted rounded transition-colors"
           onClick={() => window.open(safeUrl, '_blank', 'noopener,noreferrer')}
           title="Open original source"
+          aria-label={`Open original source for ${doc.title}`}
         >
           <ExternalLink size={10} />
         </button>

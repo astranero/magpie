@@ -200,7 +200,7 @@
     --popover: 190 46% 98%;
     --popover-foreground: 205 30% 17%;
 
-    --primary: 203 58% 39%;          /* the sky itself */
+    --primary: 203 64% 31%;          /* deep sky — >= 5.2:1 on sky & meadow gradients */
     --primary-foreground: 190 50% 98%;
 
     --secondary: 190 34% 90%;
@@ -212,12 +212,12 @@
     --accent: 150 30% 89%;           /* grass catching light */
     --accent-foreground: 205 30% 17%;
 
-    --destructive: 358 58% 48%;
+    --destructive: 358 62% 41%;      /* >= 4.99:1 on sky & meadow gradients */
     --destructive-foreground: 190 50% 98%;
 
     --border: 197 26% 82%;
     --input: 197 26% 82%;
-    --ring: 203 58% 39%;
+    --ring: 203 64% 31%;
 
     --radius: 0.75rem;               /* softest of the four */
 
@@ -234,12 +234,12 @@
 
     --sidebar: 196 52% 96%;
     --sidebar-foreground: 205 30% 22%;
-    --sidebar-primary: 203 58% 39%;
+    --sidebar-primary: 203 64% 31%;
     --sidebar-primary-foreground: 190 50% 98%;
     --sidebar-accent: 190 34% 91%;
     --sidebar-accent-foreground: 205 30% 17%;
     --sidebar-border: 197 26% 82%;
-    --sidebar-ring: 203 58% 39%;
+    --sidebar-ring: 203 64% 31%;
   }
   /* Sky, cloud bank, and a hint of hill at the bottom. Gradients only:
      no asset, no request, and nothing that repaints while scrolling. */
@@ -272,10 +272,12 @@
      off the main thread — no stutter under a saturated stream or sync. */
   .magpie-body { fill: hsl(var(--foreground) / 0.82); }
   .magpie-wing { fill: hsl(var(--foreground) / 0.68); }
+  .magpie-eye  { fill: hsl(var(--background)); }
   .magpie-leg  { color: hsl(var(--foreground) / 0.7); }
   /* On the dark research field log, ink the bird light instead. */
   .ink-panel .magpie-body { fill: hsl(var(--ink-panel-fg) / 0.9); }
   .ink-panel .magpie-wing { fill: hsl(var(--ink-panel-fg) / 0.72); }
+  .ink-panel .magpie-eye  { fill: hsl(var(--ink-panel)); }
   .ink-panel .magpie-leg  { color: hsl(var(--ink-panel-fg) / 0.7); }
 
   @keyframes magpie-flap {
@@ -293,8 +295,15 @@
   }
   .magpie-thinker svg { animation: magpie-bob 0.84s ease-in-out infinite; }
 
-  /* Asked not to animate: fold the wing to a resting angle, stop the bob. */
+  /* Asked not to animate: neutralize animations, transitions, and smooth scrolling globally,
+     and fold the magpie wing to a resting angle. */
   @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
     .magpie-flap { animation: none; transform: rotate(-14deg); }
     .magpie-thinker svg { animation: none; }
   }

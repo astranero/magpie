@@ -9,17 +9,23 @@ import type { RUNTIME_ACTION } from '../../lib/messages';
 let _uidSeq = 0;
 export const uid = (): string => `m${Date.now().toString(36)}${(_uidSeq++).toString(36)}`;
 
+function stripEdgeDotsAndSpaces(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && (s[start] === '.' || s[start] === ' ')) start++;
+  while (end > start && (s[end - 1] === '.' || s[end - 1] === ' ')) end--;
+  return s.slice(start, end);
+}
+
 // Keep one path segment (folder or filename stem) safe across OSes.
-export const sanitizeSegment = (name: string): string =>
-  (name || '')
+export const sanitizeSegment = (name: string): string => {
+  const cleaned = (name || '')
     .normalize('NFC')
     .replace(/(?:[\u200E\u200F\u200B\u200C\uFEFF]|\u200D)/gu, '')
     .replace(/[^\w\s\-().,'!&+#@[\]{}]/g, '')
-    .replace(/\s+/g, ' ')
-    .replace(/^\.+/, '')
-    .replace(/\.+$/, '')
-    .trim()
-    .slice(0, 100);
+    .replace(/\s+/g, ' ');
+  return stripEdgeDotsAndSpaces(stripEdgeDotsAndSpaces(cleaned).slice(0, 100));
+};
 
 export const DEFAULT_TITLE_RE = /^(default session|session \d|new workspace|untitled)/i;
 
@@ -57,7 +63,11 @@ export interface SidepanelProtocolConfig {
 
 export function msg(action: string, data?: Record<string, unknown>): Promise<Record<string, unknown>> {
   return new Promise((resolve) => {
-    if (typeof chrome !== 'undefined' && chrome.runtime) {
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+      resolve({ success: false, error: 'Chrome API not available' });
+      return;
+    }
+    try {
       chrome.runtime.sendMessage({ action, ...data }, (res) => {
         if (chrome.runtime.lastError) {
           resolve({ success: false, error: chrome.runtime.lastError.message || 'Service Worker connection error' });
@@ -65,8 +75,8 @@ export function msg(action: string, data?: Record<string, unknown>): Promise<Rec
           resolve(res || { success: false, error: 'No response' });
         }
       });
-    } else {
-      resolve({ success: false, error: 'Chrome API not available' });
+    } catch (err) {
+      resolve({ success: false, error: err instanceof Error ? err.message : String(err) });
     }
   });
 }
@@ -96,15 +106,17 @@ export function sameStrings(a: string[], b: string[]): boolean {
 const MAX_IMAGE_EDGE = 1024;
 
 function scaleDecodedImage(img: HTMLImageElement, fallbackDataUrl: string): string {
+  if (img.width <= 0 || img.height <= 0) return fallbackDataUrl;
   const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(img.width, img.height));
   if (scale >= 1) return fallbackDataUrl;
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(img.width * scale);
-  canvas.height = Math.round(img.height * scale);
+  canvas.width = Math.max(1, Math.round(img.width * scale));
+  canvas.height = Math.max(1, Math.round(img.height * scale));
   const ctx = canvas.getContext('2d');
   if (!ctx) return fallbackDataUrl;
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL('image/jpeg', 0.8);
+  const out = canvas.toDataURL('image/jpeg', 0.8);
+  return out && out !== 'data:,' ? out : fallbackDataUrl;
 }
 
 /**

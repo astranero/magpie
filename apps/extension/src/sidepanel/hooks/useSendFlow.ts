@@ -58,6 +58,7 @@ const BARE_USAGE: Record<string, string> = {
   research: '/research <topic>',
   deepresearch: '/deepresearch <topic>',
   academic: '/academic <topic>',
+  data: '/data <question>',
 };
 
 const CONFIRM_PLAN_RE = /^(start|go|run|yes|confirm|start research|looks good|lgtm)[.!]?$/i;
@@ -65,11 +66,17 @@ const CONFIRM_PLAN_RE = /^(start|go|run|yes|confirm|start research|looks good|lg
 const ANALYZE_SYSTEM_PROMPT =
   'You are a research librarian analyzing a document collection. Using the provided sources, produce: ## Collection Overview (how many distinct sources/topics are represented), ## Topic Clusters (group the material into themes), ## Key Findings Per Cluster, ## Gaps & Unanswered Questions (what is missing or thin). Cite sources.';
 
+function clearComposerInput(ctx: UseSendFlowArgs, preserveDraft: boolean): void {
+  if (preserveDraft) return;
+  ctx.inputRef.current = '';
+  ctx.setInput('');
+}
+
 function appendMessages(ctx: UseSendFlowArgs, chatId: string, items: ChatMessage[]): void {
   ctx.setMessages((prev) => ({ ...prev, [chatId]: [...(prev[chatId] || []), ...items] }));
 }
 
-async function tryHandleDraftPlan(text: string, ctx: UseSendFlowArgs): Promise<boolean> {
+async function tryHandleDraftPlan(text: string, ctx: UseSendFlowArgs, preserveDraft: boolean): Promise<boolean> {
   const draftPlanMsg = ctx.findDraftPlan(ctx.activeChatId);
   if (!draftPlanMsg?.plan || text.startsWith('/')) return false;
   const plan = draftPlanMsg.plan;
@@ -77,7 +84,7 @@ async function tryHandleDraftPlan(text: string, ctx: UseSendFlowArgs): Promise<b
     ctx.showToast('error', 'Plan is still updating — one moment');
     return true;
   }
-  ctx.setInput('');
+  clearComposerInput(ctx, preserveDraft);
   if (CONFIRM_PLAN_RE.test(text)) {
     await ctx.executeDeepResearch(draftPlanMsg.id, plan);
   } else {
@@ -86,9 +93,9 @@ async function tryHandleDraftPlan(text: string, ctx: UseSendFlowArgs): Promise<b
   return true;
 }
 
-async function handleRecallCommand(topic: string, rawText: string, ctx: UseSendFlowArgs): Promise<void> {
+async function handleRecallCommand(topic: string, rawText: string, ctx: UseSendFlowArgs, preserveDraft: boolean): Promise<void> {
   if (!topic) { ctx.showToast('error', 'Please provide a topic after /recall'); return; }
-  ctx.setInput('');
+  clearComposerInput(ctx, preserveDraft);
   const pendingId = uid();
   appendMessages(ctx, ctx.activeChatId, [
     { id: uid(), role: 'user', text: rawText },
@@ -109,15 +116,15 @@ async function handleRecallCommand(topic: string, rawText: string, ctx: UseSendF
   if (linked.length > 0) void ctx.loadDocuments(ctx.activeProjectId);
 }
 
-function handleFollowCommand(rawUrl: string, ctx: UseSendFlowArgs): void {
+function handleFollowCommand(rawUrl: string, ctx: UseSendFlowArgs, preserveDraft: boolean): void {
   if (!rawUrl) { ctx.showToast('error', 'Please provide a URL after /follow'); return; }
   const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-  ctx.setInput('');
+  clearComposerInput(ctx, preserveDraft);
   void ctx.openLinkPreview(url);
 }
 
-async function handleFlashcardCommand(topic: string, rawText: string, ctx: UseSendFlowArgs): Promise<void> {
-  ctx.setInput('');
+async function handleFlashcardCommand(topic: string, rawText: string, ctx: UseSendFlowArgs, preserveDraft: boolean): Promise<void> {
+  clearComposerInput(ctx, preserveDraft);
   const chatId = ctx.activeChatId;
   appendMessages(ctx, chatId, [{ id: uid(), role: 'user', text: rawText }]);
   void persistChatMessage(chatId, { role: 'user', text: rawText }, new Date().toISOString());
@@ -187,8 +194,8 @@ function formatTeachResponse(res: Record<string, unknown>): {
   return { body: `Couldn't build the lesson: ${res.error || 'unknown error'}` };
 }
 
-async function handleTeachCommand(topic: string, rawText: string, ctx: UseSendFlowArgs): Promise<void> {
-  ctx.setInput('');
+async function handleTeachCommand(topic: string, rawText: string, ctx: UseSendFlowArgs, preserveDraft: boolean): Promise<void> {
+  clearComposerInput(ctx, preserveDraft);
   const chatId = ctx.activeChatId;
   appendMessages(ctx, chatId, [{ id: uid(), role: 'user', text: rawText }]);
   void persistChatMessage(chatId, { role: 'user', text: rawText }, new Date().toISOString());
@@ -202,8 +209,8 @@ async function handleTeachCommand(topic: string, rawText: string, ctx: UseSendFl
   if (res.success !== false && res.title) void ctx.loadDocuments(ctx.activeProjectId);
 }
 
-async function handleCreateSkillCommand(instruction: string, rawText: string, ctx: UseSendFlowArgs): Promise<void> {
-  ctx.setInput('');
+async function handleCreateSkillCommand(instruction: string, rawText: string, ctx: UseSendFlowArgs, preserveDraft: boolean): Promise<void> {
+  clearComposerInput(ctx, preserveDraft);
   const chatId = ctx.activeChatId;
   appendMessages(ctx, chatId, [{ id: uid(), role: 'user', text: rawText }]);
   ctx.setGenerating((prev) => ({ ...prev, [chatId]: true }));
@@ -222,10 +229,11 @@ async function runResearchSlash(
   cmdLabel: string,
   mode: 'quick' | 'deep',
   sourceMode: 'auto' | 'academic',
-  ctx: UseSendFlowArgs
+  ctx: UseSendFlowArgs,
+  preserveDraft: boolean
 ): Promise<void> {
   if (!topic) { ctx.showToast('error', `Please provide a topic after ${cmdLabel}`); return; }
-  ctx.setInput('');
+  clearComposerInput(ctx, preserveDraft);
   await ctx.startDeepResearchCommand(topic, mode, sourceMode);
 }
 
@@ -239,8 +247,12 @@ function parseSlashParts(text: string): { cmd: string; arg: string } | null {
   return { cmd, arg };
 }
 
-async function dispatchBuiltinSlash(text: string, ctx: UseSendFlowArgs): Promise<SlashDispatchResult> {
-  const bareArg = text.match(/^\/(page|recall|follow|research|deepresearch|academic)\s*$/i);
+async function dispatchBuiltinSlash(
+  text: string,
+  ctx: UseSendFlowArgs,
+  preserveDraft: boolean
+): Promise<SlashDispatchResult> {
+  const bareArg = text.match(/^\/(page|recall|follow|research|deepresearch|academic|data)\s*$/i);
   if (bareArg) {
     ctx.showToast('error', ctx.t('commands.usageHint', { usage: BARE_USAGE[bareArg[1].toLowerCase()] }));
     return 'handled';
@@ -255,21 +267,21 @@ async function dispatchBuiltinSlash(text: string, ctx: UseSendFlowArgs): Promise
   }
 
   const handlers: Record<string, () => Promise<void> | void> = {
-    '/recall': () => handleRecallCommand(arg, text, ctx),
-    '/clear': () => { ctx.setInput(''); void ctx.clearChat(); },
-    '/follow': () => handleFollowCommand(arg, ctx),
-    '/deepresearch': () => runResearchSlash(arg, '/deepresearch', 'deep', 'auto', ctx),
-    '/academic': () => runResearchSlash(arg, '/academic', 'deep', 'academic', ctx),
-    '/research': () => runResearchSlash(arg, '/research', 'quick', 'auto', ctx),
-    '/flashcard': () => handleFlashcardCommand(arg, text, ctx),
-    '/teach': () => handleTeachCommand(arg, text, ctx),
-    '/create-skill': () => handleCreateSkillCommand(arg, text, ctx),
+    '/recall': () => handleRecallCommand(arg, text, ctx, preserveDraft),
+    '/clear': () => { clearComposerInput(ctx, preserveDraft); void ctx.clearChat(); },
+    '/follow': () => handleFollowCommand(arg, ctx, preserveDraft),
+    '/deepresearch': () => runResearchSlash(arg, '/deepresearch', 'deep', 'auto', ctx, preserveDraft),
+    '/academic': () => runResearchSlash(arg, '/academic', 'deep', 'academic', ctx, preserveDraft),
+    '/research': () => runResearchSlash(arg, '/research', 'quick', 'auto', ctx, preserveDraft),
+    '/flashcard': () => handleFlashcardCommand(arg, text, ctx, preserveDraft),
+    '/teach': () => handleTeachCommand(arg, text, ctx, preserveDraft),
+    '/create-skill': () => handleCreateSkillCommand(arg, text, ctx, preserveDraft),
     '/analyze': () => {
-      ctx.setInput('');
+      clearComposerInput(ctx, preserveDraft);
       ctx.sendCommandOverStream(arg || 'Analyze the source documents in this workspace.', '📊 Workspace Analysis', ANALYZE_SYSTEM_PROMPT);
     },
     '/help': () => {
-      ctx.setInput('');
+      clearComposerInput(ctx, preserveDraft);
       appendMessages(ctx, ctx.activeChatId, [{ id: uid(), role: 'system', text: buildHelpText(ctx.customCommands) }]);
     },
   };
@@ -278,7 +290,7 @@ async function dispatchBuiltinSlash(text: string, ctx: UseSendFlowArgs): Promise
   return 'handled';
 }
 
-function tryHandlePromptCommand(text: string, ctx: UseSendFlowArgs): boolean {
+function tryHandlePromptCommand(text: string, ctx: UseSendFlowArgs, preserveDraft: boolean): boolean {
   const matched = findPromptCommand(text, ctx.customCommands);
   if (!matched) return false;
   if (!matched.query) {
@@ -287,22 +299,30 @@ function tryHandlePromptCommand(text: string, ctx: UseSendFlowArgs): boolean {
       ctx.showToast('error', `Please provide a query after ${matched.command.cmd}`);
       return true;
     }
-    ctx.setInput('');
+    clearComposerInput(ctx, preserveDraft);
     ctx.sendCommandOverStream('the above conversation', matched.command.label!, matched.command.systemPrompt!);
     return true;
   }
-  ctx.setInput('');
+  clearComposerInput(ctx, preserveDraft);
   ctx.sendCommandOverStream(matched.query, matched.command.label!, matched.command.systemPrompt!);
   return true;
 }
 
-async function dispatchChatTurn(messageText: string, forcePageContext: boolean, ctx: UseSendFlowArgs): Promise<void> {
+async function dispatchChatTurn(
+  messageText: string,
+  forcePageContext: boolean,
+  ctx: UseSendFlowArgs,
+  preserveDraft: boolean
+): Promise<void> {
   const currentChatId = ctx.activeChatId;
   const currentProjectId = ctx.activeProjectId;
-  ctx.setInput('');
-  const imageDataUrl = ctx.pendingImageRef.current || undefined;
+  clearComposerInput(ctx, preserveDraft);
+  const imageDataUrl = preserveDraft ? undefined : (ctx.pendingImageRef.current || undefined);
   const allowImageOutput = ctx.imageOutputRef.current;
-  if (imageDataUrl) ctx.setPendingImage(null);
+  if (imageDataUrl) {
+    ctx.pendingImageRef.current = null;
+    ctx.setPendingImage(null);
+  }
 
   if (ctx.researching[currentProjectId]) {
     const queuedId = uid();
@@ -325,33 +345,45 @@ async function dispatchChatTurn(messageText: string, forcePageContext: boolean, 
   });
 }
 
-export function useSendFlow(args: UseSendFlowArgs) {
-  const argsRef = useRef(args);
-  argsRef.current = args;
+export async function runSendMessage(
+  ctx: UseSendFlowArgs,
+  inFlightChats: Set<string>,
+  overrideText?: string
+): Promise<void> {
+  const preserveDraft = typeof overrideText === 'string';
+  const text = (preserveDraft ? overrideText : ctx.inputRef.current).trim();
+  const chatId = ctx.activeChatId;
+  if (!text || ctx.generating[chatId] || inFlightChats.has(chatId)) return;
 
-  const send = useCallback(async () => {
-    const ctx = argsRef.current;
-    const text = ctx.inputRef.current.trim();
-    if (!text || ctx.generating[ctx.activeChatId]) return;
-    if (await tryHandleDraftPlan(text, ctx)) return;
+  inFlightChats.add(chatId);
+  try {
+    if (await tryHandleDraftPlan(text, ctx, preserveDraft)) return;
 
-    const builtin = await dispatchBuiltinSlash(text, ctx);
+    const builtin = await dispatchBuiltinSlash(text, ctx, preserveDraft);
     if (builtin === 'handled') return;
 
     const forcePageContext = builtin !== 'not-handled';
     const messageText = forcePageContext ? builtin.pageQuery : text;
-    if (!forcePageContext && tryHandlePromptCommand(text, ctx)) return;
+    if (!forcePageContext && tryHandlePromptCommand(text, ctx, preserveDraft)) return;
 
-    await dispatchChatTurn(messageText, forcePageContext, ctx);
+    await dispatchChatTurn(messageText, forcePageContext, ctx, preserveDraft);
+  } finally {
+    inFlightChats.delete(chatId);
+  }
+}
+
+export function useSendFlow(args: UseSendFlowArgs) {
+  const argsRef = useRef(args);
+  argsRef.current = args;
+  const inFlightChatsRef = useRef<Set<string>>(new Set());
+
+  const send = useCallback(async () => {
+    await runSendMessage(argsRef.current, inFlightChatsRef.current);
   }, []);
 
   const runCommand = useCallback((cmd: string) => {
-    const ctx = argsRef.current;
-    if (ctx.generating[ctx.activeChatId]) return;
-    ctx.inputRef.current = cmd;
-    ctx.setInput(cmd);
-    void send();
-  }, [send]);
+    void runSendMessage(argsRef.current, inFlightChatsRef.current, cmd);
+  }, []);
 
   return { send, runCommand };
 }

@@ -1,5 +1,5 @@
 import React, { RefObject } from 'react';
-import { Button } from '@/components/ui/button';
+import { Button } from '../../../components/ui/button';
 import { Search, X, Check, FolderDown } from 'lucide-react';
 
 export interface DriveFile {
@@ -80,9 +80,14 @@ export const DriveImportFilterBar: React.FC<{
 }) => (
   <div className="px-4 py-2 border-b border-border space-y-2">
     <div className="relative">
-      <Search size={13} className="absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
+      <Search
+        size={13}
+        aria-hidden="true"
+        className="absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground"
+      />
       <input
         ref={searchRef}
+        aria-label="Filter Drive files by name"
         value={query}
         onChange={e => onQueryChange(e.target.value)}
         placeholder="Filter by name…"

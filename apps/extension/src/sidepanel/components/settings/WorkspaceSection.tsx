@@ -31,6 +31,7 @@ export const WorkspaceRulesSection: React.FC<{
       defaultOpen={false}
     >
       <textarea
+        aria-label="Workspace instructions"
         value={rulesDraft}
         onChange={(e) => setRulesDraft(e.target.value)}
         onBlur={handleBlur}

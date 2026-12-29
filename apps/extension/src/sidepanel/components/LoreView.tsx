@@ -77,7 +77,7 @@ export const LoreView: React.FC<LoreViewProps> = (props) => {
         onDeleteClick={handleDeleteClick}
         onClearSearch={() => setSearchQuery('')}
       />
-      {props.authed && documents.length > 0 && (
+      {props.authed && (
         <LoreDriveFooter syncing={props.syncing} importing={props.importing} syncStatus={props.syncStatus} syncToDrive={props.syncToDrive} importFromDrive={props.importFromDrive} />
       )}
     </div>

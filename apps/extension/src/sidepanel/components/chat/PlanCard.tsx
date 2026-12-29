@@ -1,7 +1,7 @@
 import React from 'react';
 import { BookOpen, Microscope, Search, Sparkles } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { Button } from '../../../components/ui/button';
 import { ResearchPlan } from '../../types';
 
 export interface PlanCardProps {
@@ -9,15 +9,16 @@ export interface PlanCardProps {
   plan: ResearchPlan;
   onStart?: (msgId: string, plan: ResearchPlan) => void;
   onCancel?: (msgId: string) => void;
+  onDismiss?: (msgId: string) => void;
 }
 
 const STATUS_BADGE: Record<ResearchPlan['status'], { className: string; label: string }> = {
   started: { className: 'bg-primary/10 text-primary', label: 'Running' },
   cancelled: { className: 'bg-muted text-muted-foreground', label: 'Cancelled' },
-  failed: { className: 'bg-red-500/15 text-red-600 dark:text-red-400', label: 'Failed' },
+  failed: { className: 'bg-red-500/15 text-red-700 dark:text-red-400', label: 'Failed' },
   loading: { className: 'bg-primary/10 text-primary animate-pulse motion-reduce:animate-none', label: 'Planning…' },
   refining: { className: 'bg-primary/10 text-primary animate-pulse motion-reduce:animate-none', label: 'Revising…' },
-  draft: { className: 'bg-highlight/15 text-amber-700 dark:text-highlight', label: 'Draft' },
+  draft: { className: 'bg-highlight/15 text-amber-800 dark:text-highlight', label: 'Draft' },
 };
 
 function getPlanModeMeta(plan: ResearchPlan): { Icon: LucideIcon; modeName: string; actionName: string } {
@@ -70,27 +71,31 @@ const PlanStoppedActions: React.FC<{
   plan: ResearchPlan;
   actionName: string;
   onStart?: (msgId: string, plan: ResearchPlan) => void;
-  onCancel?: (msgId: string) => void;
-}> = ({ msgId, plan, actionName, onStart, onCancel }) => {
+  onDismiss?: (msgId: string) => void;
+}> = ({ msgId, plan, actionName, onStart, onDismiss }) => {
   if (plan.status !== 'failed' && plan.status !== 'cancelled') return null;
-  const reason = plan.status === 'cancelled'
+  const isCancelled = plan.status === 'cancelled';
+  const reason = isCancelled
     ? 'This run was stopped before it produced a report.'
     : `Research failed${plan.error ? `: ${plan.error}` : ''}. Nothing was saved — retry to run the same plan again.`;
+  const reasonTone = isCancelled ? 'text-muted-foreground' : 'text-red-700 dark:text-red-400';
 
   return (
     <div className="border-t border-border/60 pt-2.5 space-y-2">
-      <div className="text-[11px] text-red-600 dark:text-red-400 leading-snug break-words">{reason}</div>
+      <div className={`text-[11px] leading-snug break-words ${reasonTone}`}>{reason}</div>
       <div className="flex gap-2">
         <Button className="flex-1 h-8 text-xs font-semibold rounded-lg" onClick={() => onStart?.(msgId, plan)}>
           Retry {actionName}
         </Button>
-        <Button
-          variant="ghost"
-          className="h-8 text-xs font-medium rounded-lg text-muted-foreground hover:text-foreground"
-          onClick={() => onCancel?.(msgId)}
-        >
-          Dismiss
-        </Button>
+        {onDismiss && (
+          <Button
+            variant="ghost"
+            className="h-8 text-xs font-medium rounded-lg text-muted-foreground hover:text-foreground"
+            onClick={() => onDismiss(msgId)}
+          >
+            Dismiss
+          </Button>
+        )}
       </div>
     </div>
   );
@@ -133,7 +138,7 @@ const PlanPendingActions: React.FC<{
 };
 
 /** Interactive in-chat research plan card. */
-export const PlanCard: React.FC<PlanCardProps> = ({ msgId, plan, onStart, onCancel }) => {
+export const PlanCard: React.FC<PlanCardProps> = ({ msgId, plan, onStart, onCancel, onDismiss }) => {
   const { Icon, modeName, actionName } = getPlanModeMeta(plan);
   const badge = STATUS_BADGE[plan.status];
   const cardBorder = plan.status === 'cancelled' ? 'border-border opacity-55' : 'border-border';
@@ -164,7 +169,7 @@ export const PlanCard: React.FC<PlanCardProps> = ({ msgId, plan, onStart, onCanc
             </div>
             <PlanPipelineStrip stages={plan.stages} estMinutes={plan.estMinutes} />
             <PlanDirectivesList directives={plan.subQuestions ?? []} />
-            <PlanStoppedActions msgId={msgId} plan={plan} actionName={actionName} onStart={onStart} onCancel={onCancel} />
+            <PlanStoppedActions msgId={msgId} plan={plan} actionName={actionName} onStart={onStart} onDismiss={onDismiss} />
             <PlanPendingActions msgId={msgId} plan={plan} actionName={actionName} onStart={onStart} onCancel={onCancel} />
           </>
         )}

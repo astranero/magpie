@@ -1,4 +1,4 @@
-import React, { RefObject, useEffect, useState } from 'react';
+import React, { RefObject, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ExternalLink, FileText, Check, Tag } from 'lucide-react';
 import { Button } from '../../../components/ui/button';
 import { LocalDocument, ResolvedCitation } from '../../types';
@@ -17,6 +17,68 @@ interface ChunkResponse {
   chunk?: { text?: string };
 }
 
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+  );
+}
+
+function resolveChunkHighlight(
+  res: ChunkResponse | undefined,
+  content: string | undefined,
+): ChunkHighlight | null {
+  if (chrome.runtime?.lastError || !res?.success || !res.chunk) return null;
+  const fullText = stripFrontmatter(content || '');
+  return locateChunkInBody(fullText, res.chunk.text || '');
+}
+
+function requestChunkHighlight(
+  anchorId: string,
+  content: string | undefined,
+  onResolved: (value: ChunkHighlight | null) => void,
+): () => void {
+  let alive = true;
+  chrome.runtime.sendMessage(
+    { action: 'GET_CHUNK_BY_ANCHOR', anchorId },
+    (res: ChunkResponse) => {
+      if (alive) onResolved(resolveChunkHighlight(res, content));
+    },
+  );
+  return () => {
+    alive = false;
+  };
+}
+
+function clearCitationMap(prev: Map<string, ResolvedCitation>): Map<string, ResolvedCitation> {
+  return prev.size === 0 ? prev : new Map();
+}
+
+function scheduleDocumentCitations(
+  citeBody: string,
+  anchorOrder: string[],
+  resolveCitations: (text: string) => Promise<ResolvedCitation[]>,
+  onUpdate: (next: Map<string, ResolvedCitation>) => void,
+): () => void {
+  let alive = true;
+  const timer = setTimeout(() => {
+    // parseResponseCitations only scans raw [anchor] markers; anchors that
+    // arrive inside #cite links are appended as raw markers so they resolve.
+    const resolveText = citeBody + '\n' + anchorOrder.map(a => `[${a}]`).join(' ');
+    resolveCitations(resolveText)
+      .then(list => {
+        if (alive) onUpdate(new Map(list.map(c => [c.anchorId, c])));
+      })
+      .catch(() => {
+        if (alive) onUpdate(new Map());
+      });
+  }, 150);
+  return () => {
+    alive = false;
+    clearTimeout(timer);
+  };
+}
+
 /** Fetches the highlighted chunk for `highlightAnchorId` and scrolls it into view. */
 export function useChunkHighlight(
   highlightAnchorId: string | null | undefined,
@@ -30,28 +92,14 @@ export function useChunkHighlight(
       setHighlight(null);
       return;
     }
-    let alive = true;
-    chrome.runtime.sendMessage(
-      { action: 'GET_CHUNK_BY_ANCHOR', anchorId: highlightAnchorId },
-      (res: ChunkResponse) => {
-        if (!alive || chrome.runtime?.lastError) return;
-        if (!res?.success || !res.chunk) {
-          setHighlight(null);
-          return;
-        }
-        const fullText = stripFrontmatter(document?.content || '');
-        setHighlight(locateChunkInBody(fullText, res.chunk.text || ''));
-      },
-    );
-    return () => {
-      alive = false;
-    };
+    return requestChunkHighlight(highlightAnchorId, document?.content, setHighlight);
   }, [highlightAnchorId, document]);
 
   useEffect(() => {
     if (!highlight || !highlightRef.current) return;
     const timer = setTimeout(() => {
-      highlightRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth';
+      highlightRef.current?.scrollIntoView({ behavior, block: 'center' });
     }, 100);
     return () => clearTimeout(timer);
   }, [highlight, highlightRef]);
@@ -68,25 +116,9 @@ export function useDocumentCitations(
   const [citations, setCitations] = useState<Map<string, ResolvedCitation>>(new Map());
 
   useEffect(() => {
-    if (!resolveCitations || anchorOrder.length === 0) {
-      setCitations(new Map());
-      return;
-    }
-    let alive = true;
-    const timer = setTimeout(() => {
-      // parseResponseCitations only scans raw [anchor] markers; anchors that
-      // arrive inside #cite links are appended as raw markers so they resolve.
-      const resolveText = citeBody + '\n' + anchorOrder.map(a => `[${a}]`).join(' ');
-      resolveCitations(resolveText)
-        .then(list => {
-          if (alive) setCitations(new Map(list.map(c => [c.anchorId, c])));
-        })
-        .catch(() => {});
-    }, 150);
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
+    setCitations(clearCitationMap);
+    if (!resolveCitations || anchorOrder.length === 0) return;
+    return scheduleDocumentCitations(citeBody, anchorOrder, resolveCitations, setCitations);
   }, [citeBody, anchorOrder, resolveCitations]);
 
   return citations;
@@ -120,7 +152,7 @@ export const DocumentMetadataCard: React.FC<{
   // `created` duplicates `captured`'s date; skip it in the card
   const cardFields = fmFields.filter(([k]) => k !== 'title' && k !== 'created');
   return (
-    <div className="mb-6 rounded-xl border border-border bg-card/60 backdrop-blur-sm shadow-sm p-4 animate-in fade-in slide-in-from-top-1 duration-200">
+    <div className="mb-6 rounded-xl border border-border bg-card/60 backdrop-blur-sm shadow-sm p-4 animate-in fade-in slide-in-from-top-1 duration-200 motion-reduce:animate-none">
       <div className="flex items-center justify-between border-b border-border/60 pb-2 mb-3">
         <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
           <FileText size={14} className="text-muted-foreground" />
@@ -155,7 +187,7 @@ export const DocumentMetadataCard: React.FC<{
                   key={t}
                   type="button"
                   onClick={() => onTagClick?.(t)}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-primary/20 bg-primary/5 hover:bg-primary/10 text-primary text-[10px] font-semibold transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer shadow-sm"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-primary/20 bg-primary/5 hover:bg-primary/10 text-primary text-[10px] font-semibold transition-all duration-200 hover:scale-105 active:scale-95 motion-reduce:transition-none motion-reduce:transform-none cursor-pointer shadow-sm"
                   title={`Filter by tag "${t}"`}
                 >
                   <Tag size={9} />
@@ -172,13 +204,35 @@ export const DocumentMetadataCard: React.FC<{
 
 const CiteButton: React.FC<{ document: LocalDocument }> = ({ document }) => {
   const [citeCopied, setCiteCopied] = useState(false);
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (resetTimerRef.current !== null) {
+        clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(formatBibtex(document)).then(
-      () => setCiteCopied(true),
+    const writeText = typeof navigator !== 'undefined' ? navigator.clipboard?.writeText : undefined;
+    if (typeof writeText !== 'function') return;
+    Promise.resolve(writeText.call(navigator.clipboard, formatBibtex(document))).then(
+      () => {
+        if (!mountedRef.current) return;
+        setCiteCopied(true);
+        if (resetTimerRef.current !== null) clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = setTimeout(() => {
+          resetTimerRef.current = null;
+          setCiteCopied(false);
+        }, 2000);
+      },
       () => {},
     );
-    setTimeout(() => setCiteCopied(false), 2000);
   };
 
   return (

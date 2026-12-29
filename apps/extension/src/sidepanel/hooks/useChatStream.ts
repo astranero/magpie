@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
+import { translateChatStatus } from '../../i18n';
 import type { ChatStreamPortMessage, GroundingSource } from '../../lib/messages';
 import type { ChatViewProps } from '../components/ChatView';
 import type { ChatMessage } from '../types';
@@ -9,11 +10,19 @@ import {
   attachStreamImages,
   clearPendingBufferFor,
   clearPendingSourcesFor,
+  clearThinkingIfSet,
   finalizeBufferedMessage,
   findPersistedMessageId,
+  findPriorQuestion,
+  mergeLoadedChatHistory,
+  normalizeHistoryMessages,
+  parseRerunUserMessage,
   pushBufferedDelta,
   reconcileUserMessageIds,
   replaceBufferedMessage,
+  safeDisconnectPort,
+  truncateChatMessages,
+  truncateErrorMessage,
   updateAssistantField,
   type BufferedDelta,
   type DeltaBufferState,
@@ -105,14 +114,6 @@ function useStreamDeltaBuffer(setMessages: SetMessagesFn): StreamBufferControls 
   };
 }
 
-function clearThinkingIfSet(setThinkingStatus: SetStringMapFn, chatId: string): void {
-  setThinkingStatus((prev) => (prev[chatId] ? { ...prev, [chatId]: '' } : prev));
-}
-
-function safeDisconnectPort(port: chrome.runtime.Port): void {
-  try { port.disconnect(); } catch { /* already disconnected */ }
-}
-
 function handlePortDone(m: Extract<ChatStreamPortMessage, { type: 'DONE' }>, ctx: StreamPortContext): void {
   const imgs = Array.isArray(m.images) ? m.images : [];
   ctx.finalizeStreamingMessage(ctx.chatId, ctx.assistantId);
@@ -142,7 +143,7 @@ type PortHandlerMap = {
 };
 
 const PORT_MESSAGE_HANDLERS: PortHandlerMap = {
-  STATUS: (m, ctx) => ctx.setThinkingStatus((prev) => ({ ...prev, [ctx.chatId]: m.text || '' })),
+  STATUS: (m, ctx) => ctx.setThinkingStatus((prev) => ({ ...prev, [ctx.chatId]: translateChatStatus(m.text) })),
   RESET: (_m, ctx) => ctx.resetStreamingMessage(ctx.chatId, ctx.assistantId),
   REPLACE: (m, ctx) => {
     clearThinkingIfSet(ctx.setThinkingStatus, ctx.chatId);
@@ -163,30 +164,6 @@ function dispatchPortMessage(m: ChatStreamPortMessage | undefined, ctx: StreamPo
   if (!m?.type) return;
   const handler = PORT_MESSAGE_HANDLERS[m.type] as ((msg: ChatStreamPortMessage, c: StreamPortContext) => void) | undefined;
   handler?.(m, ctx);
-}
-
-function normalizeHistoryMessages(raw: unknown[]): ChatMessage[] {
-  if (raw.length === 0) return [];
-  return (raw as ChatMessage[]).map((m) =>
-    m.role === 'system' && typeof m.text === 'string' && m.text.startsWith('⚠️ ') && !m.error
-      ? { ...m, error: m.text.slice(2).trim() }
-      : m
-  );
-}
-
-function extractPendingPlans(existing: ChatMessage[]): ChatMessage[] {
-  return existing.filter(
-    (m) => m.plan && (m.plan.status === 'draft' || m.plan.status === 'refining' || m.plan.status === 'loading' || m.plan.status === 'failed')
-  );
-}
-
-function findPriorQuestion(list: ChatMessage[], assistantId: string): ChatMessage | null {
-  const idx = list.findIndex((m) => m.id === assistantId);
-  if (idx === -1) return null;
-  for (let q = idx - 1; q >= 0; q--) {
-    if (list[q].role === 'user') return list[q];
-  }
-  return null;
 }
 
 async function reconcilePersistedUserIds(
@@ -210,9 +187,11 @@ async function truncatePersistedFrom(
   fromId: string
 ): Promise<Record<string, unknown>> {
   const direct = await msg('TRUNCATE_CHAT_FROM', { chatId, messageId: fromId });
-  if (direct?.found !== false) return direct;
+  if (!direct?.success || direct.found !== false) return direct;
   const histRes = await msg('GET_CHAT_HISTORY', { chatId });
-  if (!histRes?.success || !Array.isArray(histRes.messages)) return direct;
+  if (!histRes?.success || !Array.isArray(histRes.messages)) {
+    return { success: false, error: histRes?.error || 'Could not load chat history' };
+  }
   const persistedId = findPersistedMessageId(localList, fromId, histRes.messages as ChatMessage[]);
   if (!persistedId || persistedId === fromId) return direct;
   return msg('TRUNCATE_CHAT_FROM', { chatId, messageId: persistedId });
@@ -260,6 +239,29 @@ function resetStreamUiState(args: StartPortStreamArgs): void {
   setFollowUps((prev) => (prev[chatId]?.length ? { ...prev, [chatId]: [] } : prev));
 }
 
+function handlePortStartFailure(
+  args: StartPortStreamArgs,
+  err: unknown,
+  port: chrome.runtime.Port | undefined,
+  finish: (() => void) | undefined,
+  resolve: () => void
+): void {
+  const errMsg = err instanceof Error ? err.message : String(err || 'Stream connection error');
+  args.setMessages((prev) => ({
+    ...prev,
+    [args.chatId]: [...(prev[args.chatId] || []), { id: uid(), role: 'system' as const, text: errMsg, error: errMsg }],
+  }));
+  if (finish) {
+    finish();
+    if (port) safeDisconnectPort(port);
+    return;
+  }
+  args.streamingChatsRef.current.delete(args.chatId);
+  args.setGenerating((prev) => (prev[args.chatId] ? { ...prev, [args.chatId]: false } : prev));
+  clearThinkingIfSet(args.setThinkingStatus, args.chatId);
+  resolve();
+}
+
 function startPortStream(args: StartPortStreamArgs): Promise<void> {
   return new Promise<void>((resolve) => {
     const { chatId, streamPortName, startPayload, activePortsRef, streamingChatsRef, buffer } = args;
@@ -280,22 +282,28 @@ function startPortStream(args: StartPortStreamArgs): Promise<void> {
       return;
     }
 
-    const port = chrome.runtime.connect({ name: streamPortName });
-    const finish = createPortFinishHandler(args, assistantId, port, resolve);
-    activePortsRef.current.set(chatId, { port, finish });
+    let port: chrome.runtime.Port | undefined;
+    let finish: (() => void) | undefined;
+    try {
+      port = chrome.runtime.connect({ name: streamPortName });
+      finish = createPortFinishHandler(args, assistantId, port, resolve);
+      activePortsRef.current.set(chatId, { port, finish });
 
-    const ctx: StreamPortContext = {
-      chatId, assistantId, port, finish,
-      reconcileHistory: (cid) => reconcilePersistedUserIds(args.setMessages, streamingChatsRef, cid),
-      setMessages: args.setMessages, setThinkingStatus: args.setThinkingStatus,
-      setFollowUps: args.setFollowUps, setReasoning: args.setReasoning,
-      pushDelta: buffer.pushDelta, resetStreamingMessage: buffer.resetStreamingMessage,
-      replaceStreamingMessage: buffer.replaceStreamingMessage, finalizeStreamingMessage: buffer.finalizeStreamingMessage,
-      applySources: buffer.applySources, attachImages: buffer.attachImages,
-    };
-    port.onMessage.addListener((m: ChatStreamPortMessage) => dispatchPortMessage(m, ctx));
-    port.onDisconnect.addListener(finish);
-    port.postMessage(startPayload);
+      const ctx: StreamPortContext = {
+        chatId, assistantId, port, finish,
+        reconcileHistory: (cid) => reconcilePersistedUserIds(args.setMessages, streamingChatsRef, cid),
+        setMessages: args.setMessages, setThinkingStatus: args.setThinkingStatus,
+        setFollowUps: args.setFollowUps, setReasoning: args.setReasoning,
+        pushDelta: buffer.pushDelta, resetStreamingMessage: buffer.resetStreamingMessage,
+        replaceStreamingMessage: buffer.replaceStreamingMessage, finalizeStreamingMessage: buffer.finalizeStreamingMessage,
+        applySources: buffer.applySources, attachImages: buffer.attachImages,
+      };
+      port.onMessage.addListener((m: ChatStreamPortMessage) => dispatchPortMessage(m, ctx));
+      port.onDisconnect.addListener(finish);
+      port.postMessage(startPayload);
+    } catch (err) {
+      handlePortStartFailure(args, err, port, finish, resolve);
+    }
   });
 }
 
@@ -314,20 +322,13 @@ interface ChatActionCtx extends UseChatStreamArgs {
   buffer: StreamBufferControls;
 }
 
-function truncateChatMessages(setMessages: SetMessagesFn, chatId: string, fromId: string): void {
-  setMessages((prev) => {
-    const list = prev[chatId] || [];
-    const idx = list.findIndex((m) => m.id === fromId);
-    return idx === -1 ? prev : { ...prev, [chatId]: list.slice(0, idx) };
-  });
-}
-
 async function runLoadChatHistory(setMessages: SetMessagesFn, chatId: string): Promise<void> {
   const res = await msg('GET_CHAT_HISTORY', { chatId });
   if (!res.success || !Array.isArray(res.messages)) return;
+  const loaded = normalizeHistoryMessages(res.messages as unknown[]);
   setMessages((prev) => ({
     ...prev,
-    [chatId]: [...normalizeHistoryMessages(res.messages as unknown[]), ...extractPendingPlans(prev[chatId] || [])],
+    [chatId]: mergeLoadedChatHistory(loaded, prev[chatId] || []),
   }));
 }
 
@@ -434,18 +435,27 @@ async function runCancelTask(ctx: ChatActionCtx): Promise<void> {
   }
 }
 
-async function runRerunFrom(ctx: ChatActionCtx, fromId: string, questionText: string): Promise<void> {
+async function runRerunFrom(
+  ctx: ChatActionCtx,
+  fromId: string,
+  questionText: string,
+  opts?: { forcePageContext?: boolean; imageDataUrl?: string }
+): Promise<void> {
   if (!ctx.activeChatId || !ctx.activeProjectId || ctx.generating[ctx.activeChatId]) return;
   const chatId = ctx.activeChatId;
   const localList = ctx.messages[chatId] || [];
   const res = await truncatePersistedFrom(chatId, localList, fromId);
-  if (res?.found === false) {
-    ctx.showToast('error', 'That message is no longer in the saved history — reopen the chat and try again.');
+  if (!res?.success || res.found === false) {
+    ctx.showToast('error', truncateErrorMessage(res));
     return;
   }
   truncateChatMessages(ctx.setMessages, chatId, fromId);
   await executeChatStream(ctx, {
-    chatId, projectId: ctx.activeProjectId, messageText: questionText, forcePageContext: false,
+    chatId,
+    projectId: ctx.activeProjectId,
+    messageText: questionText,
+    forcePageContext: Boolean(opts?.forcePageContext),
+    ...(opts?.imageDataUrl ? { imageDataUrl: opts.imageDataUrl } : {}),
   });
 }
 
@@ -456,10 +466,15 @@ async function runCancelAndEdit(ctx: ChatActionCtx, msgId: string): Promise<void
   const target = localList.find((m) => m.id === msgId);
   if (!target) return;
   await runCancelTask(ctx);
-  await truncatePersistedFrom(chatId, localList, msgId);
+  const res = await truncatePersistedFrom(chatId, localList, msgId);
+  if (!res?.success) {
+    ctx.showToast('error', truncateErrorMessage(res));
+    return;
+  }
   truncateChatMessages(ctx.setMessages, chatId, msgId);
-  ctx.setInput(target.text.replace(/^\[📄 Current Page\]\s*/, ''));
-  if (target.images?.[0]) ctx.setPendingImage(target.images[0]);
+  const parsed = parseRerunUserMessage(target);
+  ctx.setInput(parsed.questionText);
+  if (parsed.imageDataUrl) ctx.setPendingImage(parsed.imageDataUrl);
 }
 
 async function runClearChat(ctx: ChatActionCtx): Promise<void> {
@@ -484,7 +499,11 @@ function runUnqueueMessage(ctx: ChatActionCtx, msgId: string): void {
 async function runRetryLast(ctx: ChatActionCtx): Promise<void> {
   const list = ctx.messages[ctx.activeChatId] || [];
   for (let i = list.length - 1; i >= 0; i--) {
-    if (list[i].role === 'user') { await runRerunFrom(ctx, list[i].id, list[i].text); return; }
+    if (list[i].role === 'user') {
+      const { questionText, forcePageContext, imageDataUrl } = parseRerunUserMessage(list[i]);
+      await runRerunFrom(ctx, list[i].id, questionText, { forcePageContext, imageDataUrl });
+      return;
+    }
   }
   ctx.showToast('error', 'Nothing to retry yet.');
 }
@@ -492,7 +511,8 @@ async function runRetryLast(ctx: ChatActionCtx): Promise<void> {
 async function runRegenerateAnswer(ctx: ChatActionCtx, assistantId: string): Promise<void> {
   const q = findPriorQuestion(ctx.messages[ctx.activeChatId] || [], assistantId);
   if (!q) { ctx.showToast('error', 'No question found to regenerate from.'); return; }
-  await runRerunFrom(ctx, q.id, q.text);
+  const { questionText, forcePageContext, imageDataUrl } = parseRerunUserMessage(q);
+  await runRerunFrom(ctx, q.id, questionText, { forcePageContext, imageDataUrl });
 }
 
 function useChatCallbacks(ctxRef: MutableRefObject<ChatActionCtx>) {

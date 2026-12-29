@@ -3,6 +3,7 @@ import React, { useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import i18n from '../../../i18n';
 import type { ChatStreamPortMessage, GroundingSource } from '../../../lib/messages';
 import type { ChatMessage } from '../../types';
 import { useChatStream } from '../useChatStream';
@@ -561,5 +562,237 @@ describe('useChatStream regression tests', () => {
     const reconciled = reconcileUserMessageIds(withQueued, persistedWithSecond);
     expect(reconciled?.[0].id).toBe('db-1');
     expect(reconciled?.[1].id).toBe('m-q');
+  });
+
+  it('FILE-06-005: cleans up generating/streamingChatsRef and resolves when connect() or postMessage() throws synchronously', async () => {
+    const { Harness, apiRef } = createHarness(showToast);
+    act(() => { root.render(React.createElement(Harness, { initialChatId: 'chat-1' })); });
+
+    const runtime = (globalThis as unknown as { chrome: { runtime: { connect: Mock } } }).chrome.runtime;
+
+    // Case 1: chrome.runtime.connect() throws synchronously
+    runtime.connect.mockImplementationOnce(() => {
+      throw new Error('Extension context invalidated');
+    });
+    await act(async () => {
+      await apiRef.current!.stream.runChatStream('chat-1', 'proj-1', 'Hello', false);
+    });
+    expect(apiRef.current!.stream.generating['chat-1']).toBe(false);
+    expect(apiRef.current!.stream.streamingChatsRef.current.has('chat-1')).toBe(false);
+    const msgsAfterConnectErr = apiRef.current!.messages['chat-1'];
+    expect(msgsAfterConnectErr[msgsAfterConnectErr.length - 1]).toMatchObject({
+      role: 'system',
+      error: 'Extension context invalidated',
+    });
+
+    // Case 2: port.postMessage() throws synchronously
+    runtime.connect.mockImplementationOnce(({ name }: { name: string }) => {
+      const p = createFakePort(name);
+      p.postMessage = () => {
+        throw new Error('Attempting to use a disconnected port object');
+      };
+      ports.push(p);
+      return p;
+    });
+    await act(async () => {
+      await apiRef.current!.stream.runChatStream('chat-1', 'proj-1', 'Hello again', false);
+    });
+    expect(apiRef.current!.stream.generating['chat-1']).toBe(false);
+    expect(apiRef.current!.stream.streamingChatsRef.current.has('chat-1')).toBe(false);
+    expect(ports[ports.length - 1].disconnect).toHaveBeenCalledTimes(1);
+    const msgsAfterPostErr = apiRef.current!.messages['chat-1'];
+    expect(msgsAfterPostErr[msgsAfterPostErr.length - 1]).toMatchObject({
+      role: 'system',
+      error: 'Attempting to use a disconnected port object',
+    });
+  });
+
+  it('FILE-06-008: aborts runRerunFrom and runCancelAndEdit without mutating state when TRUNCATE_CHAT_FROM fails', async () => {
+    runtimeResponder = (req) => {
+      if (req.action === 'TRUNCATE_CHAT_FROM') {
+        return { success: false, error: 'IndexedDB transaction aborted' };
+      }
+      return { success: true };
+    };
+
+    const { Harness, apiRef } = createHarness(showToast);
+    act(() => { root.render(React.createElement(Harness, { initialChatId: 'chat-1' })); });
+
+    const initial: ChatMessage[] = [
+      { id: 'u-1', role: 'user', text: 'Original question' },
+      { id: 'a-1', role: 'assistant', text: 'Original answer' },
+    ];
+    act(() => { apiRef.current!.setMessages({ 'chat-1': initial }); });
+
+    // editAndRerun -> runRerunFrom must NOT truncate local messages or open a port
+    await act(async () => {
+      await apiRef.current!.stream.editAndRerun('u-1', 'Edited question');
+    });
+    expect(apiRef.current!.messages['chat-1']).toEqual(initial);
+    expect(ports).toHaveLength(0);
+    expect(showToast).toHaveBeenCalledWith('error', 'IndexedDB transaction aborted');
+
+    showToast.mockClear();
+
+    // cancelAndEdit must NOT truncate local messages or overwrite input on worker failure
+    await act(async () => {
+      await apiRef.current!.stream.cancelAndEdit('u-1');
+    });
+    expect(apiRef.current!.messages['chat-1']).toEqual(initial);
+    expect(apiRef.current!.stream.input).toBe('');
+    expect(showToast).toHaveBeenCalledWith('error', 'IndexedDB transaction aborted');
+  });
+
+  it('FILE-06-007: retryLast and regenerateAnswer strip [Current Page] prefix, restore forcePageContext, and forward images', async () => {
+    runtimeResponder = (req) => {
+      if (req.action === 'TRUNCATE_CHAT_FROM') return { success: true, found: true, removed: 2 };
+      return { success: true };
+    };
+
+    const { Harness, apiRef } = createHarness(showToast);
+    act(() => { root.render(React.createElement(Harness, { initialChatId: 'chat-1' })); });
+
+    const imgUrl = 'data:image/jpeg;base64,IMGDATA';
+    act(() => {
+      apiRef.current!.setMessages({
+        'chat-1': [
+          { id: 'u-1', role: 'user', text: '[📄 Current Page] Summarize this chart', images: [imgUrl] },
+          { id: 'a-1', role: 'assistant', text: 'Initial answer' },
+        ],
+      });
+    });
+
+    // 1. regenerateAnswer
+    let regenPromise: Promise<void> | undefined;
+    act(() => { regenPromise = apiRef.current!.stream.regenerateAnswer('a-1'); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    expect(ports).toHaveLength(1);
+    expect(ports[0].posted[0]).toMatchObject({
+      type: 'START',
+      prompt: 'Summarize this chart',
+      includePageContext: true,
+      imageDataUrl: imgUrl,
+    });
+    expect(apiRef.current!.messages['chat-1'][0].text).toBe('[📄 Current Page] Summarize this chart');
+    expect(apiRef.current!.messages['chat-1'][0].images).toEqual([imgUrl]);
+
+    act(() => {
+      ports[0].emit({ type: 'DELTA', text: 'Regenerated answer' });
+      ports[0].emit({ type: 'DONE', fullText: 'Regenerated answer' });
+    });
+    await act(async () => { await regenPromise; });
+
+    // 2. retryLast
+    let retryPromise: Promise<void> | undefined;
+    act(() => { retryPromise = apiRef.current!.stream.retryLast(); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    expect(ports).toHaveLength(2);
+    expect(ports[1].posted[0]).toMatchObject({
+      type: 'START',
+      prompt: 'Summarize this chart',
+      includePageContext: true,
+      imageDataUrl: imgUrl,
+    });
+    expect(apiRef.current!.messages['chat-1'][0].text).toBe('[📄 Current Page] Summarize this chart');
+    expect(apiRef.current!.messages['chat-1'][0].images).toEqual([imgUrl]);
+
+    act(() => { ports[1].emit({ type: 'DONE', fullText: 'Retried answer' }); });
+    await act(async () => { await retryPromise; });
+  });
+
+  it('FILE-06-006: loadChatHistory preserves in-flight streaming and queued messages alongside pending plans without duplication', async () => {
+    runtimeResponder = (req) => {
+      if (req.action === 'GET_CHAT_HISTORY') {
+        return {
+          success: true,
+          messages: [
+            { id: 'db-1', role: 'user', text: 'Persisted Q' },
+            { id: 'db-2', role: 'assistant', text: 'Persisted A' },
+            { id: 'db-3', role: 'user', text: 'In-flight Q' },
+          ],
+        };
+      }
+      return { success: true };
+    };
+
+    const { Harness, apiRef } = createHarness(showToast);
+    act(() => { root.render(React.createElement(Harness, { initialChatId: 'chat-1' })); });
+
+    const streamingMsg: ChatMessage = { id: 'a-live', role: 'assistant', text: 'Partial live reply', streaming: true };
+    const queuedMsg: ChatMessage = { id: 'q-next', role: 'user', text: 'Queued follow-up', queued: true };
+    const dupPersisted: ChatMessage = { id: 'db-2', role: 'assistant', text: 'Stale copy', streaming: true };
+    const planMsg: ChatMessage = {
+      id: 'plan-1',
+      role: 'assistant',
+      text: 'Draft plan',
+      plan: { topic: 'T', effectiveTopic: 'T', subQuestions: [], mode: 'quick', status: 'draft' },
+    };
+
+    act(() => {
+      apiRef.current!.setMessages({
+        'chat-1': [dupPersisted, streamingMsg, queuedMsg, planMsg],
+      });
+    });
+
+    await act(async () => {
+      await apiRef.current!.stream.loadChatHistory('chat-1');
+    });
+
+    const ids = apiRef.current!.messages['chat-1'].map((m) => m.id);
+    expect(ids).toEqual(['db-1', 'db-2', 'db-3', 'a-live', 'q-next', 'plan-1']);
+    expect(apiRef.current!.messages['chat-1'].find((m) => m.id === 'db-2')?.text).toBe('Persisted A');
+  });
+
+  it('XC-15-06 verification: cancels pending requestAnimationFrame on unmount', () => {
+    const { Harness, apiRef } = createHarness(showToast);
+    act(() => { root.render(React.createElement(Harness, { initialChatId: 'chat-1' })); });
+
+    act(() => {
+      apiRef.current!.stream.pushDelta('chat-1', 'a-unmount', 'Buffered text');
+    });
+    expect(rafQueue.size).toBe(1);
+
+    act(() => { root.unmount(); });
+    expect(globalThis.cancelAnimationFrame).toHaveBeenCalledTimes(1);
+    expect(rafQueue.size).toBe(0);
+
+    // Re-create root so afterEach unmount stays clean
+    root = createRoot(container);
+  });
+
+  it('XC-12-04: translates chat.* STATUS keys via active i18n locale and passes through dynamic text', async () => {
+    const { Harness, apiRef } = createHarness(showToast);
+    act(() => { root.render(React.createElement(Harness)); });
+
+    let streamPromise: Promise<void> | undefined;
+    act(() => {
+      streamPromise = apiRef.current!.stream.runChatStream('chat-1', 'proj-1', 'Test status i18n', false);
+    });
+
+    try {
+      await i18n.changeLanguage('en');
+      act(() => { ports[0].emit({ type: 'STATUS', text: 'chat.searchingSources' }); });
+      expect(apiRef.current!.stream.thinkingStatus['chat-1']).toBe('Searching your sources…');
+
+      act(() => { ports[0].emit({ type: 'STATUS', text: 'chat.readingPage' }); });
+      expect(apiRef.current!.stream.thinkingStatus['chat-1']).toBe('Reading the page…');
+
+      await i18n.changeLanguage('fi');
+      act(() => { ports[0].emit({ type: 'STATUS', text: 'chat.searchingWeb' }); });
+      expect(apiRef.current!.stream.thinkingStatus['chat-1']).toBe('Haetaan verkosta…');
+
+      act(() => { ports[0].emit({ type: 'STATUS', text: 'chat.writingAnswer' }); });
+      expect(apiRef.current!.stream.thinkingStatus['chat-1']).toBe('Kirjoitetaan vastausta…');
+
+      act(() => { ports[0].emit({ type: 'STATUS', text: 'Checking example.com…' }); });
+      expect(apiRef.current!.stream.thinkingStatus['chat-1']).toBe('Checking example.com…');
+
+      act(() => { ports[0].emit({ type: 'DONE', fullText: 'Done' }); });
+      await act(async () => { await streamPromise; });
+    } finally {
+      await i18n.changeLanguage('en');
+    }
   });
 });
