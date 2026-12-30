@@ -38,7 +38,7 @@ export const Outro: React.FC = () => {
           Everything stays on your device.
         </div>
         <div style={{ ...cta, fontFamily: FONT_MONO, fontSize: 24, color: COLORS.blue, marginTop: 14, background: '#fff', padding: '10px 22px', borderRadius: 12 }}>
-          github.com/astranero/magpie
+          github.com/astranero/vesper
         </div>
       </AbsoluteFill>
     </Backdrop>

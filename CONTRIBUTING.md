@@ -1,4 +1,4 @@
-# Contributing to Magpie
+# Contributing to Vesper
 
 Thanks for your interest. This project is a side project built out of necessity — the tooling in this space either didn't exist or was locked behind paywalls. Open source only works if people give back.
 
@@ -12,7 +12,7 @@ Thanks for your interest. This project is a side project built out of necessity 
 
 ## Bug Reports
 
-File an issue at https://github.com/astranero/magpie/issues with:
+File an issue at https://github.com/astranero/vesper/issues with:
 - What you were trying to do
 - What happened instead
 - Steps to reproduce

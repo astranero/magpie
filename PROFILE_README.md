@@ -71,9 +71,9 @@ so the next person doesn't need to ask me.
 
 ### Side Projects
 
-**[Magpie](https://github.com/astranero/magpie)** — Chrome extension for saving
-web pages & PDFs to a personal library with semantic search and local citations.
-Built because everything else wants your data or your money.
+**[Vesper](https://github.com/astranero/vesper)** — Cross-browser extension
+for saving web pages & PDFs to a personal library with semantic search and local
+citations. Built because everything else wants your data or your money.
 
 **Personal site** — React + FastAPI, Plausible analytics, technical writing on
 infrastructure & AI. *(In progress.)*
