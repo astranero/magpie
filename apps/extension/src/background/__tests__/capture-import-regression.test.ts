@@ -16,6 +16,7 @@ const resolveLinkTargetMock = vi.fn();
 const dataUrlToBlobMock = vi.fn();
 const pdfUrlToBodyMock = vi.fn();
 const pdfOpfsToBodyMock = vi.fn();
+const pdfBase64ToBodyMock = vi.fn();
 const ensureOffscreenMock = vi.fn();
 const notifyImportProgressMock = vi.fn();
 const notifySidepanelSyncMock = vi.fn();
@@ -38,7 +39,7 @@ vi.mock('../../lib/vector-store', () => ({
 vi.mock('../../lib/pdf-parser', () => ({
   pdfUrlToBody: (...a: unknown[]) => pdfUrlToBodyMock(...a),
   pdfOpfsToBody: (...a: unknown[]) => pdfOpfsToBodyMock(...a),
-  pdfBase64ToBody: vi.fn(),
+  pdfBase64ToBody: (...a: unknown[]) => pdfBase64ToBodyMock(...a),
   ensureOffscreen: (...a: unknown[]) => ensureOffscreenMock(...a),
 }));
 
@@ -343,6 +344,33 @@ describe('capture-import regressions', () => {
       type: 'pdf-complete',
       imported: 0,
       total: 2,
+    }));
+    vi.unstubAllGlobals();
+  });
+
+  it('parses base64-staged local PDFs via pdfBase64ToBody without touching OPFS (Safari fallback)', async () => {
+    const removeEntry = vi.fn(async () => undefined);
+    vi.stubGlobal('navigator', {
+      storage: { getDirectory: vi.fn(async () => ({ removeEntry })) },
+    });
+    ensureOffscreenMock.mockResolvedValue(undefined);
+    pdfBase64ToBodyMock.mockResolvedValue('# Safari Parsed PDF\n\nBody text from base64.');
+
+    const res = await handleImportLocalPdf({
+      projectId: 'proj-1',
+      files: [
+        { name: 'safari-doc.pdf', base64: btoa('%PDF-1.7 body'), size: 24_000 },
+      ],
+    });
+    await flushMicrotasks();
+
+    expect(res).toEqual({ accepted: true, total: 1 });
+    expect(pdfBase64ToBodyMock).toHaveBeenCalledTimes(1);
+    expect(removeEntry).not.toHaveBeenCalled();
+    expect(notifyImportProgressMock).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'pdf-complete',
+      imported: 1,
+      total: 1,
     }));
     vi.unstubAllGlobals();
   });

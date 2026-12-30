@@ -93,6 +93,7 @@ function toggleFirefoxSidebar(
 }
 
 async function openFallbackWindow(): Promise<boolean> {
+  if (typeof chrome === 'undefined') return false;
   const url = chrome.runtime?.getURL?.('sidepanel.html');
   if (!url) return false;
   if (chrome.windows?.create) {
@@ -110,24 +111,92 @@ async function openFallbackWindow(): Promise<boolean> {
   return false;
 }
 
-async function toggleInPageDrawerOrWindow(
+type PanelActionMode = 'open' | 'toggle';
+
+async function dispatchInPageDrawerOrWindow(
+  mode: PanelActionMode,
   tabId: number | undefined,
+  isKnownOpen: boolean,
   onStateChange: (open: boolean) => void
 ): Promise<boolean> {
-  if (typeof tabId === 'number' && chrome.tabs?.sendMessage) {
+  if (typeof tabId === 'number' && typeof chrome !== 'undefined' && chrome.tabs?.sendMessage) {
+    const action = mode === 'open' ? 'OPEN_INPAGE_DRAWER' : 'TOGGLE_INPAGE_DRAWER';
     try {
-      const res = await chrome.tabs.sendMessage(tabId, { action: 'TOGGLE_INPAGE_DRAWER' }) as
+      const res = await chrome.tabs.sendMessage(tabId, { action }) as
         | { open?: boolean }
         | undefined;
       if (res && typeof res.open === 'boolean') {
         onStateChange(res.open);
-        return true;
+        return mode === 'open' ? res.open : true;
       }
     } catch {
-      /* Restricted page (about:blank, Start Page, store) — open standalone popup */
+      /* Restricted page (about:blank, Start Page, store) — fall through to standalone popup */
     }
   }
+  if (mode === 'open' && isKnownOpen) return true;
   return openFallbackWindow();
+}
+
+function openFirefoxSidebar(
+  isKnownOpen: boolean,
+  onStateChange: (open: boolean) => void
+): Promise<boolean> {
+  const sidebar = getSidebarAction();
+  if (!sidebar) return Promise.resolve(false);
+  try {
+    if (typeof sidebar.open === 'function') {
+      return Promise.resolve(sidebar.open()).then(
+        () => {
+          onStateChange(true);
+          return true;
+        },
+        () => false
+      );
+    }
+    if (!isKnownOpen && typeof sidebar.toggle === 'function') {
+      return Promise.resolve(sidebar.toggle()).then(
+        () => {
+          onStateChange(true);
+          return true;
+        },
+        () => false
+      );
+    }
+  } catch {
+    return Promise.resolve(false);
+  }
+  return Promise.resolve(isKnownOpen);
+}
+
+function dispatchBrowserPanelAction(
+  mode: PanelActionMode,
+  tabId: number | undefined,
+  isOpen: boolean,
+  onStateChange: (open: boolean) => void
+): Promise<boolean> {
+  if (typeof chrome !== 'undefined' && typeof chrome.sidePanel?.open === 'function' && typeof tabId === 'number') {
+    return toggleChromiumSidePanel(tabId, mode === 'toggle' ? isOpen : false, onStateChange);
+  }
+  if (getSidebarAction()) {
+    return mode === 'toggle'
+      ? toggleFirefoxSidebar(isOpen, onStateChange)
+      : openFirefoxSidebar(isOpen, onStateChange);
+  }
+  return dispatchInPageDrawerOrWindow(mode, tabId, isOpen, onStateChange);
+}
+
+/**
+ * Idempotently ensure the Vesper panel is open (safe even if open-state tracking is stale):
+ * - Chromium: synchronously invokes `setOptions` + `sidePanel.open` (preserves user gesture)
+ * - Firefox: invokes `sidebarAction.open()` (never toggles an already-open sidebar closed)
+ * - Safari: sends `OPEN_INPAGE_DRAWER` (idempotent) or opens a fallback window
+ */
+export function openBrowserPanel(
+  tabId: number | undefined,
+  onStateChange: (open: boolean) => void,
+  isKnownOpen = false
+): Promise<boolean> {
+  return dispatchBrowserPanelAction('open', tabId, isKnownOpen, onStateChange);
 }
 
 /**
@@ -141,13 +210,7 @@ export function openOrToggleBrowserPanel(
   isOpen: boolean,
   onStateChange: (open: boolean) => void
 ): Promise<boolean> {
-  if (typeof chrome !== 'undefined' && typeof chrome.sidePanel?.open === 'function' && typeof tabId === 'number') {
-    return toggleChromiumSidePanel(tabId, isOpen, onStateChange);
-  }
-  if (getSidebarAction()) {
-    return toggleFirefoxSidebar(isOpen, onStateChange);
-  }
-  return toggleInPageDrawerOrWindow(tabId, onStateChange);
+  return dispatchBrowserPanelAction('toggle', tabId, isOpen, onStateChange);
 }
 
 /**

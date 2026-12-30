@@ -1,6 +1,6 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
-import type { ChatMessage } from '../types';
+import type { ChatMessage, View } from '../types';
 import type { SidepanelProtocolConfig } from './sidepanelUtils';
 import { useChatStream } from './useChatStream';
 import { useDriveSync } from './useDriveSync';
@@ -10,6 +10,7 @@ import { useRuntimeBridge } from './useRuntimeBridge';
 import { useSendFlow } from './useSendFlow';
 import { useSessionSync } from './useSessionSync';
 import { useSettingsState } from './useSettingsState';
+import { useSidepanelHotkeys } from './useSidepanelHotkeys';
 import { useWorkspaceData } from './useWorkspaceData';
 import { useWorkspaceIO } from './useWorkspaceIO';
 
@@ -62,10 +63,14 @@ function useCoreSidepanelDomains(t: TFunction, streamPortName: string) {
   return { panel, settings, workspace, preview, drive, io, research, chat, messages, setMessages, updateMessage, importing };
 }
 
-export function useSidepanelController(t: TFunction, protocol: SidepanelProtocolConfig) {
-  const core = useCoreSidepanelDomains(t, protocol.streamPortName);
-  const { panel, settings, workspace, preview, drive, io, research, chat, messages, setMessages, updateMessage, importing } = core;
+type CoreDomains = ReturnType<typeof useCoreSidepanelDomains>;
 
+function useSidepanelBridgeSync(
+  core: CoreDomains,
+  onPrefillChat: (text: string) => void,
+  runtimeAction: SidepanelProtocolConfig['runtimeAction'],
+) {
+  const { panel, workspace, drive, research, chat, setMessages } = core;
   useRuntimeBridge({
     researching: research.researching, setResearching: research.setResearching,
     setResearchLogs: research.setResearchLogs, researchStartedAtRef: research.researchStartedAtRef,
@@ -75,7 +80,7 @@ export function useSidepanelController(t: TFunction, protocol: SidepanelProtocol
     streamingChatsRef: chat.streamingChatsRef, mirrorStreamRef: chat.mirrorStreamRef,
     appendMirrorDelta: chat.appendMirrorDelta, finalizeStreamingMessage: chat.finalizeStreamingMessage,
     resetStreamingMessage: chat.resetStreamingMessage, replaceStreamingMessage: chat.replaceStreamingMessage,
-    drainQueueRef: chat.drainQueueRef, showToast: panel.showToast, runtimeAction: protocol.runtimeAction,
+    drainQueueRef: chat.drainQueueRef, showToast: panel.showToast, onPrefillChat, runtimeAction,
   });
 
   useSessionSync({
@@ -87,6 +92,60 @@ export function useSidepanelController(t: TFunction, protocol: SidepanelProtocol
     mirrorStreamRef: chat.mirrorStreamRef, setResearchLogs: research.setResearchLogs,
     setResearching: research.setResearching,
   });
+}
+
+function useChatFocusControls(
+  setView: (v: View) => void,
+  setInput: React.Dispatch<React.SetStateAction<string>>,
+) {
+  const nextFocusNonceRef = useRef(0);
+  const [chatFocusNonce, setChatFocusNonce] = useState(0);
+
+  const requestChatFocus = useCallback(() => {
+    nextFocusNonceRef.current += 1;
+    setChatFocusNonce(nextFocusNonceRef.current);
+  }, []);
+
+  const prefillChat = useCallback((text: string) => {
+    setView('chat');
+    setInput(text);
+    nextFocusNonceRef.current += 1;
+    setChatFocusNonce(nextFocusNonceRef.current);
+  }, [setView, setInput]);
+
+  const ackChatFocus = useCallback((handledNonce: number) => {
+    setChatFocusNonce((cur) => (cur === handledNonce ? 0 : cur));
+  }, []);
+
+  return { chatFocusNonce, requestChatFocus, prefillChat, ackChatFocus };
+}
+
+export function useSidepanelController(t: TFunction, protocol: SidepanelProtocolConfig) {
+  const core = useCoreSidepanelDomains(t, protocol.streamPortName);
+  const { panel, settings, workspace, preview, drive, io, research, chat, messages, setMessages, updateMessage, importing } = core;
+
+  const { setView, docReturnViewRef } = panel;
+  const { setActiveDocumentId, setHighlightAnchorId } = workspace;
+  const { chatFocusNonce, requestChatFocus, prefillChat, ackChatFocus } = useChatFocusControls(setView, chat.setInput);
+
+  const closeActiveSubview = useCallback(() => {
+    if (panel.view === 'document') {
+      setActiveDocumentId(null);
+      setHighlightAnchorId(null);
+      setView(docReturnViewRef.current);
+      return;
+    }
+    if (panel.view === 'flashcards') setView('chat');
+  }, [panel.view, setActiveDocumentId, setHighlightAnchorId, setView, docReturnViewRef]);
+
+  useSidepanelHotkeys({
+    view: panel.view,
+    setView,
+    onCloseSubview: closeActiveSubview,
+    onFocusChat: requestChatFocus,
+  });
+
+  useSidepanelBridgeSync(core, prefillChat, protocol.runtimeAction);
 
   const sendFlow = useSendFlow({
     activeChatId: workspace.activeChatId, activeProjectId: workspace.activeProjectId,
@@ -103,7 +162,10 @@ export function useSidepanelController(t: TFunction, protocol: SidepanelProtocol
     refineResearchPlan: research.refineResearchPlan, executeDeepResearch: research.executeDeepResearch, t,
   });
 
-  return { panel, settings, workspace, preview, drive, io, research, chat, sendFlow, messages, importing };
+  return {
+    panel, settings, workspace, preview, drive, io, research, chat, sendFlow, messages, importing,
+    chatFocusNonce, prefillChat, ackChatFocus,
+  };
 }
 
 export type SidepanelController = ReturnType<typeof useSidepanelController>;

@@ -37,6 +37,7 @@ export interface ChatTimelineProps {
   onEditAndRerun?: (userMsgId: string, newText: string) => void;
   onCancelAndEdit?: (userMsgId: string) => void;
   onRegenerate?: (assistantMsgId: string) => void;
+  onSaveNote?: (answerText: string, precedingPrompt?: string, model?: string) => Promise<boolean> | void;
   onGradeAnswer?: (q: QuizQuestion, answer: string) => Promise<QuizGradeResult>;
   onOpenDeck?: (title: string, cards: Flashcard[]) => void;
   onRunCommand?: (command: string) => void;
@@ -48,6 +49,13 @@ function findLastNonQueuedUserIdx(messages: ChatMessage[]): number {
     if (messages[i].role === 'user' && !messages[i].queued) return i;
   }
   return -1;
+}
+
+function findPrecedingUserPrompt(messages: ChatMessage[], idx: number): string | undefined {
+  for (let i = idx - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') return messages[i].text;
+  }
+  return undefined;
 }
 
 const TimelineMessages: React.FC<{
@@ -94,6 +102,8 @@ const TimelineMessages: React.FC<{
               onEditAndRerun={props.onEditAndRerun}
               onCancelAndEdit={props.onCancelAndEdit}
               onRegenerate={props.onRegenerate}
+              onSaveNote={props.onSaveNote}
+              precedingPrompt={m.role === 'assistant' ? findPrecedingUserPrompt(props.messages, mi) : undefined}
               onGradeAnswer={props.onGradeAnswer}
               onOpenDeck={props.onOpenDeck}
               onRunCommand={props.onRunCommand}

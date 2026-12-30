@@ -39,6 +39,7 @@ const BY_TYPE: ReadonlyMap<string, ProjectFolder> = new Map([
   ['research-sources', 'research'],
   ['syllabus', 'research'],
   ['flashcards', 'research'],
+  ['note', 'research'],
 ]);
 
 /** Read `type:` out of a document's YAML frontmatter, if it has any. */

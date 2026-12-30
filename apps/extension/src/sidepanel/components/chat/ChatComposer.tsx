@@ -1,23 +1,35 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowUp, Image as ImageIcon, Loader2, Sparkles, Square, XCircle } from 'lucide-react';
-import { Button } from '../../../components/ui/button';
 import { paletteEntries, SlashCommand } from '../../../lib/commands';
+import { extractPastedImage } from '../../../lib/file-picker-fallback';
 import { isImeComposing } from '../../../lib/ime';
 import { continueList } from '../../../lib/list-continue';
 import { ModelSelect } from '../ModelSelect';
 import { AddContextButton } from './AddContextButton';
-import { ClearChatButton, EndpointBadge, PageContextToggle } from './ChatContextBar';
+import {
+  ComposerTopStrip,
+  formatModelName,
+  ImageReplySwitch,
+  ModelRefreshFooter,
+  PendingImageChip,
+  SendStopButton,
+  type SourceMode,
+} from './ChatComposerParts';
 import { SlashPalette } from './SlashPalette';
 
-export type SourceMode = 'auto' | 'sources' | 'web' | 'general';
+export type { SourceMode };
 
 export interface ChatComposerProps {
   input: string;
   setInput: (val: string) => void;
+  isActive?: boolean;
+  focusInputNonce?: number;
+  onFocusInputHandled?: (nonce: number) => void;
   send: () => void;
   cancelTask: () => void;
   clearChat?: () => void;
+  onExportChat?: () => void;
+  onCapturePage?: () => void;
   hasMessages?: boolean;
   llmEndpointLocal?: boolean;
   pageContextTitle?: string | null;
@@ -41,244 +53,6 @@ export interface ChatComposerProps {
   onUploadMarkdown?: () => void;
   onUploadPdf?: () => void;
 }
-
-const MODEL_BRAND_FORMATTERS: Array<[RegExp, (w: string) => string]> = [
-  [/^gpt/i, w => w.toUpperCase()],
-  [/^gemini/i, () => 'Gemini'],
-  [/^claude/i, () => 'Claude'],
-  [/^llama/i, () => 'Llama'],
-  [/^mixtral/i, () => 'Mixtral'],
-  [/^mistral/i, () => 'Mistral'],
-];
-
-function formatModelWord(word: string): string {
-  const hit = MODEL_BRAND_FORMATTERS.find(([re]) => re.test(word));
-  if (hit) return hit[1](word);
-  return word.charAt(0).toUpperCase() + word.slice(1);
-}
-
-function formatModelName(model: string): string {
-  if (!model) return '';
-  const tail = (model.split('/').pop() || model)
-    .replace(/:beta|:free|-instruct|-exp|-preview/gi, '')
-    .replace(/-/g, ' ');
-  return tail.split(' ').map(formatModelWord).join(' ');
-}
-
-const SOURCE_MODES: ReadonlyArray<readonly [SourceMode, string, string]> = [
-  ['auto', 'Auto', 'Let Vesper decide'],
-  ['sources', 'Sources', 'Only my saved sources'],
-  ['web', 'Web', 'Search the web'],
-  ['general', 'General', "The model's own knowledge"],
-];
-
-const ModelRefreshFooter: React.FC<{ onRefresh?: () => Promise<void> }> = ({ onRefresh }) => {
-  const [fetching, setFetching] = useState(false);
-  if (!onRefresh) return null;
-
-  const run = async () => {
-    setFetching(true);
-    try { await onRefresh(); } catch (e) { console.error(e); } finally { setFetching(false); }
-  };
-
-  return (
-    <div className="border-t border-border/60 pt-1.5 mt-0.5 px-1.5 pb-1.5">
-      <button
-        type="button"
-        onClick={run}
-        disabled={fetching}
-        className="w-full h-7 text-xs font-medium text-primary hover:bg-primary/10 border border-primary/20 rounded-md transition-colors flex items-center justify-center gap-1.5"
-      >
-        {fetching ? (
-          <><Loader2 size={11} className="animate-spin motion-reduce:animate-none" /> Fetching…</>
-        ) : (
-          <><Sparkles size={11} /> Refresh Models</>
-        )}
-      </button>
-    </div>
-  );
-};
-
-const SourceModeRadios: React.FC<{
-  sourceMode: SourceMode;
-  onSourceModeChange: (m: SourceMode) => void;
-}> = ({ sourceMode, onSourceModeChange }) => (
-  <div className="flex items-center gap-0.5" role="radiogroup" aria-label="Answer source">
-    {SOURCE_MODES.map(([mode, label, title]) => (
-      <button
-        key={mode}
-        type="button"
-        role="radio"
-        aria-checked={sourceMode === mode}
-        title={title}
-        onClick={() => onSourceModeChange(mode)}
-        className={`text-[10.5px] font-medium px-2 py-0.5 rounded-md transition-colors ${
-          sourceMode === mode
-            ? 'bg-primary/14 text-primary'
-            : 'text-muted-foreground hover:text-foreground hover:bg-accent/70'
-        }`}
-      >
-        {label}
-      </button>
-    ))}
-  </div>
-);
-
-const ComposerContextMeta: React.FC<{
-  llmEndpointLocal?: boolean;
-  pageContextTitle?: string | null;
-  pageContextEnabled?: boolean;
-  onTogglePageContext?: () => void;
-  hasMessages?: boolean;
-  onClearChat?: () => void;
-}> = ({
-  llmEndpointLocal,
-  pageContextTitle,
-  pageContextEnabled,
-  onTogglePageContext,
-  hasMessages,
-  onClearChat,
-}) => (
-  <div className="flex items-center gap-1 min-w-0 shrink-0">
-    {pageContextTitle && onTogglePageContext && (
-      <PageContextToggle
-        title={pageContextTitle}
-        enabled={Boolean(pageContextEnabled)}
-        onToggle={onTogglePageContext}
-      />
-    )}
-    {llmEndpointLocal !== undefined && <EndpointBadge local={llmEndpointLocal} />}
-    {hasMessages && onClearChat && <ClearChatButton onClearChat={onClearChat} />}
-  </div>
-);
-
-const ComposerTopStrip: React.FC<{
-  sourceMode: SourceMode;
-  onSourceModeChange?: (m: SourceMode) => void;
-  llmEndpointLocal?: boolean;
-  pageContextTitle?: string | null;
-  pageContextEnabled?: boolean;
-  onTogglePageContext?: () => void;
-  hasMessages?: boolean;
-  onClearChat?: () => void;
-}> = (p) => {
-  const showMeta =
-    p.llmEndpointLocal !== undefined ||
-    Boolean(p.pageContextTitle && p.onTogglePageContext) ||
-    Boolean(p.hasMessages && p.onClearChat);
-  if (!p.onSourceModeChange && !showMeta) return null;
-
-  return (
-    <div className="flex items-center justify-between gap-1.5 px-2.5 pt-2 pb-1.5 border-b border-border/50">
-      {p.onSourceModeChange ? (
-        <SourceModeRadios sourceMode={p.sourceMode} onSourceModeChange={p.onSourceModeChange} />
-      ) : (
-        <span />
-      )}
-      {showMeta && (
-        <ComposerContextMeta
-          llmEndpointLocal={p.llmEndpointLocal}
-          pageContextTitle={p.pageContextTitle}
-          pageContextEnabled={p.pageContextEnabled}
-          onTogglePageContext={p.onTogglePageContext}
-          hasMessages={p.hasMessages}
-          onClearChat={p.onClearChat}
-        />
-      )}
-    </div>
-  );
-};
-
-const PendingImageChip: React.FC<{ pendingImage?: string | null; onClearImage?: () => void }> = ({
-  pendingImage,
-  onClearImage,
-}) => {
-  if (!pendingImage) return null;
-  return (
-    <div className="px-2.5 pt-2">
-      <div className="inline-flex items-center gap-2 rounded-lg border border-border/80 bg-muted/50 p-1 pr-2">
-        <img src={pendingImage} alt="Attachment preview" className="h-8 w-8 rounded object-cover" />
-        <span className="text-[11px] text-muted-foreground">Image attached</span>
-        <button
-          type="button"
-          onClick={() => onClearImage?.()}
-          aria-label="Remove attachment"
-          className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-        >
-          <XCircle size={12} />
-        </button>
-      </div>
-    </div>
-  );
-};
-
-const SendStopButton: React.FC<{
-  isGenerating: boolean;
-  hasInput: boolean;
-  onSend: () => void;
-  onCancel: () => void;
-  sendLabel: string;
-  stopLabel: string;
-}> = ({ isGenerating, hasInput, onSend, onCancel, sendLabel, stopLabel }) => (
-  <div className="flex shrink-0">
-    {isGenerating ? (
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        className="h-7 w-7 rounded-lg bg-destructive/15 text-destructive hover:text-destructive hover:bg-destructive/25"
-        onClick={onCancel}
-        title={stopLabel}
-        aria-label={stopLabel}
-      >
-        <Square size={11} className="fill-current" />
-      </Button>
-    ) : (
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        className={`h-7 w-7 rounded-lg transition-all ${
-          hasInput
-            ? 'bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm'
-            : 'bg-muted/70 text-muted-foreground/60'
-        }`}
-        onClick={onSend}
-        disabled={!hasInput}
-        title={sendLabel}
-        aria-label={sendLabel}
-      >
-        <ArrowUp size={14} strokeWidth={2.25} />
-      </Button>
-    )}
-  </div>
-);
-
-const ImageReplySwitch: React.FC<{
-  imageOutput?: boolean;
-  onImageOutputChange?: (v: boolean) => void;
-}> = ({ imageOutput, onImageOutputChange }) => {
-  if (!onImageOutputChange) return null;
-  const imgTitle = imageOutput
-    ? 'On: the model may reply with generated images (needs an image-capable model). Click to turn off.'
-    : 'Off: replies are text only. Click to let the model generate images (needs an image-capable model).';
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={!!imageOutput}
-      aria-label="Generate images in the reply"
-      title={imgTitle}
-      onClick={() => onImageOutputChange(!imageOutput)}
-      className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[10.5px] font-medium transition-colors ${
-        imageOutput
-          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-          : 'text-muted-foreground hover:text-foreground hover:bg-accent/70'
-      }`}
-    >
-      <ImageIcon size={12} />
-      <span className="hidden sm:inline">{imageOutput ? 'Image on' : 'Image'}</span>
-    </button>
-  );
-};
 
 function applyListContinuation(
   el: HTMLTextAreaElement,
@@ -398,6 +172,7 @@ function autoResizeTextarea(el: HTMLTextAreaElement): void {
 
 function useComposerSyncEffects(
   input: string,
+  isActive: boolean,
   textareaRef: React.RefObject<HTMLTextAreaElement>,
   safePaletteIdx: number,
   matchCount: number,
@@ -406,7 +181,7 @@ function useComposerSyncEffects(
   useEffect(() => {
     const el = textareaRef.current;
     if (el) autoResizeTextarea(el);
-  }, [input, textareaRef]);
+  }, [input, isActive, textareaRef]);
   useEffect(() => { if (!input) setPaletteDismissed(false); }, [input, setPaletteDismissed]);
   useEffect(() => {
     if (matchCount > 0) {
@@ -416,7 +191,7 @@ function useComposerSyncEffects(
 }
 
 function useComposerInputState(
-  props: Pick<ChatComposerProps, 'input' | 'setInput' | 'send' | 'customCommands'>,
+  props: Pick<ChatComposerProps, 'input' | 'setInput' | 'send' | 'customCommands' | 'isActive'>,
   textareaRef: React.RefObject<HTMLTextAreaElement>,
 ) {
   const [paletteIdx, setPaletteIdx] = useState(0);
@@ -426,7 +201,14 @@ function useComposerInputState(
   const paletteMatches = slashActive ? paletteEntries(props.input, props.customCommands) : [];
   const safePaletteIdx = clampPaletteIndex(paletteIdx, paletteMatches.length);
 
-  useComposerSyncEffects(props.input, textareaRef, safePaletteIdx, paletteMatches.length, setPaletteDismissed);
+  useComposerSyncEffects(
+    props.input,
+    props.isActive !== false,
+    textareaRef,
+    safePaletteIdx,
+    paletteMatches.length,
+    setPaletteDismissed,
+  );
 
   const handleSelectPalette = (c: SlashCommand) => {
     props.setInput(c.cmd + (c.takesArg ? ' ' : ''));
@@ -456,13 +238,51 @@ function useComposerInputState(
   };
 }
 
+function useComposerFocusRequest(
+  textareaRef: React.RefObject<HTMLTextAreaElement>,
+  focusInputNonce: number | undefined,
+  isActive: boolean,
+  onFocusInputHandled?: (nonce: number) => void,
+): void {
+  const handledNonceRef = useRef(0);
+  const onHandledRef = useRef(onFocusInputHandled);
+  onHandledRef.current = onFocusInputHandled;
+
+  useEffect(() => {
+    if (!focusInputNonce || !isActive || handledNonceRef.current === focusInputNonce) return;
+    const el = textareaRef.current;
+    if (!el) return;
+    handledNonceRef.current = focusInputNonce;
+    autoResizeTextarea(el);
+    el.focus();
+    const len = el.value.length;
+    el.setSelectionRange?.(len, len);
+    el.scrollTop = el.scrollHeight;
+    onHandledRef.current?.(focusInputNonce);
+  }, [focusInputNonce, isActive, textareaRef]);
+}
+
 /** Floating Linear / Arc precision composer with top mode strip, clean textarea, and bottom action bar. */
 export const ChatComposer = React.memo<ChatComposerProps>((props) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { t } = useTranslation();
   const state = useComposerInputState(props, textareaRef);
+  useComposerFocusRequest(
+    textareaRef,
+    props.focusInputNonce,
+    props.isActive !== false,
+    props.onFocusInputHandled,
+  );
   const paletteOpen = state.paletteMatches.length > 0;
   const placeholder = props.hasDraftPlan ? t('chat.placeholderPlan') : t('chat.placeholder');
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!props.onAttachImage) return;
+    const img = extractPastedImage(e.clipboardData);
+    if (!img) return;
+    e.preventDefault();
+    props.onAttachImage(img);
+  };
 
   return (
     <div className="px-3 pb-3 pt-1 shrink-0 bg-gradient-to-t from-background via-background/95 to-transparent">
@@ -482,6 +302,7 @@ export const ChatComposer = React.memo<ChatComposerProps>((props) => {
           pageContextEnabled={props.pageContextEnabled}
           onTogglePageContext={props.onTogglePageContext}
           hasMessages={props.hasMessages}
+          onExportChat={props.onExportChat}
           onClearChat={props.clearChat}
         />
 
@@ -501,6 +322,7 @@ export const ChatComposer = React.memo<ChatComposerProps>((props) => {
           placeholder={placeholder}
           value={props.input}
           onChange={state.handleInputChange}
+          onPaste={handlePaste}
           dir="auto"
           onKeyDown={state.handleKeyDown}
           autoComplete="off"
@@ -510,6 +332,8 @@ export const ChatComposer = React.memo<ChatComposerProps>((props) => {
         <div className="flex items-center justify-between gap-1.5 px-2 pb-2 pt-0.5">
           <div className="flex items-center gap-1 min-w-0">
             <AddContextButton
+              pageContextTitle={props.pageContextTitle}
+              onCapturePage={props.onCapturePage}
               onUploadMarkdown={props.onUploadMarkdown}
               onUploadPdf={props.onUploadPdf}
               onAttachImage={props.onAttachImage}

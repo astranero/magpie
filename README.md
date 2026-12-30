@@ -10,7 +10,7 @@
 pages and PDFs, search everything locally, and get grounded answers where every
 claim links straight back to the source passage.*
 
-[![Build](https://img.shields.io/github/actions/workflow/status/astranero/magpie/verify.yml?style=flat-square&label=build&labelColor=14161C&color=5E6AD2)](https://github.com/astranero/magpie/actions/workflows/verify.yml)
+[![Build](https://img.shields.io/github/actions/workflow/status/astranero/vesper/verify.yml?style=flat-square&label=build&labelColor=14161C&color=5E6AD2)](https://github.com/astranero/vesper/actions/workflows/verify.yml)
 [![License](https://img.shields.io/badge/license-non--commercial-4F5BD5?style=flat-square&labelColor=14161C)](LICENSE)
 [![Cross-Browser MV3](https://img.shields.io/badge/browsers-Chrome%20%C2%B7%20Edge%20%C2%B7%20Brave%20%C2%B7%20Arc%20%C2%B7%20Firefox%20%C2%B7%20Safari-7B8AFF?style=flat-square&labelColor=14161C)](ARCHITECTURE.md)
 [![Local first](https://img.shields.io/badge/data-stays%20local-2E9E6E?style=flat-square&labelColor=14161C)](docs/SECURITY.md)
@@ -49,12 +49,12 @@ and settings migrate seamlessly into **Vesper** on first launch.
     <td align="center" width="33%">
       <img src="docs/screenshots/chat-citations.png" alt="Vesper Grounded Chat in Obsidian Dark with Markdown tables, KaTeX math, inline citation chips, and floating composer" width="260" /><br />
       <strong>Grounded Chat &amp; Citations</strong><br />
-      <sub>Tables, KaTeX math, follow-ups, clickable <code>[1]</code> <code>[2]</code> chips, and floating composer</sub>
+      <sub>Tables, KaTeX math, follow-ups, clickable <code>[1]</code> <code>[2]</code> chips, Save note, Export chat, and floating composer</sub>
     </td>
     <td align="center" width="33%">
       <img src="docs/screenshots/document-reader.png" alt="Vesper Document Reader showing highlighted CITED source passage" width="260" /><br />
       <strong>Source Traceability</strong><br />
-      <sub>Click any citation chip to jump directly to the highlighted <code>[CITED]</code> passage</sub>
+      <sub>Click any citation chip to jump to <code>[CITED]</code> text, find in doc (<code>Cmd/Ctrl+F</code>), ask, download, or copy BibTeX</sub>
     </td>
     <td align="center" width="33%">
       <img src="docs/screenshots/research-plan.png" alt="Vesper in-chat Academic Research Plan card with Start and Cancel controls" width="260" /><br />
@@ -66,7 +66,7 @@ and settings migrate seamlessly into **Vesper** on first launch.
     <td align="center" width="33%">
       <img src="docs/screenshots/sources-library.png" alt="Vesper Sources Library showing Workspace and All Sources tabs, search, and compact import controls" width="260" /><br />
       <strong>Sources Library</strong><br />
-      <sub>Workspace &amp; All Sources, instant search, and <code>.md</code> / Folder / PDF import</sub>
+      <sub>Workspace &amp; All Sources, instant search, bulk mute/enable, and cross-browser <code>.md</code> / Folder / PDF import</sub>
     </td>
     <td align="center" width="33%">
       <img src="docs/screenshots/light-mode.png" alt="Vesper starter chat view in Crisp Daylight light mode" width="260" /><br />
@@ -85,14 +85,14 @@ and settings migrate seamlessly into **Vesper** on first launch.
 
 | | |
 | :-- | :-- |
-| **Collect** | Web pages, PDFs, Markdown folders, and YouTube transcripts into one local library |
-| **Find** | Hybrid search — local ONNX semantic embeddings *and* exact Orama BM25 keywords |
-| **Ask** | Answers grounded in what you actually saved, with Auto / Sources / Web / General routing |
+| **Collect** | Web pages, PDFs, Markdown folders, YouTube transcripts, drag-and-drop files, clipboard screenshots (`Cmd/Ctrl+V`), and right-click **"Ask Vesper about selection"** — cross-browser across Chrome, Firefox, and Safari |
+| **Find** | Hybrid search — local ONNX semantic embeddings *and* exact Orama BM25 keywords, plus in-document Find (`Cmd/Ctrl+F`) |
+| **Ask** | Answers grounded in what you actually saved, with Auto / Sources / Web / General routing, bulk source muting, one-click **Save note** to workspace, and **Export chat** to Markdown |
 | **Research** | Multi-stage agents: web, academic (arXiv, Semantic Scholar, OpenAlex, PubMed, CrossRef, HuggingFace), and news, cross-checked |
-| **Trace** | Every citation chip jumps straight back to the highlighted `[CITED]` source paragraph |
-| **Precision UI** | Zero-clutter 42px unified top bar, floating composer, Obsidian Dark + Crisp Light palettes, bundled Geist Variable typography |
+| **Trace** | Every citation chip jumps straight back to the highlighted `[CITED]` source paragraph with BibTeX copy, Markdown export, and one-click "Ask about this source" |
+| **Precision UI** | Zero-clutter 42px unified top bar, floating composer, Obsidian Dark + Crisp Light palettes, bundled Geist Variable typography, and keyboard-first shortcuts (`Cmd/Ctrl+1/2/3`, `Cmd/Ctrl+K`, `Cmd/Ctrl+F`, `Esc`) |
 | **Providers** | Any OpenAI-compatible endpoint (OpenRouter, Ollama, OpenAI), GitHub Copilot SSO, or local CLIs (`claude`, `agy`, `copilot`, `gh`) via the loopback companion (`companion-mcp.js` v1.4) |
-| **Sync & Migration** | Optional two-way Google Drive sync per workspace + automatic lossless migration from legacy Magpie databases and preferences |
+| **Sync & Migration** | Optional two-way Google Drive sync per workspace (Chrome + Firefox/Safari OAuth fallback), cross-browser Markdown export, and automatic lossless migration from legacy Magpie databases and preferences |
 | **i18n** | English and Finnish (`Suomi`) interface with instant live switching |
 
 ## Quick start
@@ -100,8 +100,8 @@ and settings migrate seamlessly into **Vesper** on first launch.
 **You'll need** Node.js 18+ (20 LTS recommended) and npm 9+.
 
 ```bash
-git clone https://github.com/astranero/magpie.git
-cd magpie
+git clone https://github.com/astranero/vesper.git
+cd vesper
 npm install                # npm workspaces monorepo — install from the root
 npm run build:extension    # Chrome, Edge, Brave, Arc, Vivaldi, Opera → apps/extension/dist
 npm run build:firefox      # Firefox, Zen, Floorp, LibreWolf → apps/extension/dist-firefox
@@ -131,7 +131,7 @@ The build is cross-platform (macOS, Linux, Windows PowerShell/cmd).
 
 > [!TIP]
 > **Installing with an AI agent?** Point it at
-> [.opencode/skill/install-magpie/SKILL.md](.opencode/skill/install-magpie/SKILL.md) —
+> [.opencode/skill/install-vesper/SKILL.md](.opencode/skill/install-vesper/SKILL.md) —
 > a step-by-step guide it can follow to clone, build, and load Vesper.
 
 > [!NOTE]
@@ -166,23 +166,29 @@ The build is cross-platform (macOS, Linux, Windows PowerShell/cmd).
 
 ## Architecture
 
-A Chrome MV3 extension in three parts: a service worker that thinks, a side
-panel you talk to, and an offscreen document that does the heavy lifting.
+A cross-browser MV3 extension organized into three logical layers — running as a
+**Service Worker + Offscreen document** on Chromium, or a **unified Background
+Page** on Firefox and Safari — paired with a single React UI hosted inside
+Chromium's **Side Panel**, Firefox's **Sidebar**, or Safari's **Slide-over
+Drawer**.
 
 ```
-Service Worker              Side Panel              Offscreen
-┌──────────────────┐     ┌──────────────────┐    ┌──────────────────┐
-│ Chat streaming   │     │ ChatView         │    │ PDF parser       │
-│ Research agents  │     │ SettingsView     │    │ HTML parser      │
-│ Capture pipeline │────▶│ Sources library  │    │ Embeddings (ONNX)│
-│ Auth (Copilot/   │     │ DocumentView     │    │ Reranker (ONNX)  │
-│   Google Drive)  │     │ Field log        │    │ Inference worker │
-└────────┬─────────┘     └──────────────────┘    └──────────────────┘
-         │                                               │
-         └────────────── IndexedDB ◄─────────────────────┘
-                        VesperDB (auto-migrates MagpieDB)
-                        documents · chunks · chats · history
-                        Orama vector index (in-memory)
+Background Engine        Panel UI                 Compute / Parsing
+(SW on Chromium;         (Side Panel · Sidebar    (Offscreen on Chromium;
+ unified Background Page  · Slide-over Drawer)     in-process in Background
+ on Firefox & Safari)                              Page on Firefox & Safari)
+┌──────────────────┐     ┌──────────────────┐     ┌──────────────────┐
+│ Chat streaming   │     │ ChatView         │     │ PDF parser       │
+│ Research agents  │     │ SettingsView     │     │ HTML parser      │
+│ Capture pipeline │────▶│ Sources library  │     │ Embeddings (ONNX)│
+│ Auth (Copilot/   │     │ DocumentView     │     │ Reranker (ONNX)  │
+│   Google Drive)  │     │ Field log        │     │ Inference worker │
+└────────┬─────────┘     └──────────────────┘     └────────┬─────────┘
+         │                                                 │
+         └─────────────── IndexedDB ◄──────────────────────┘
+                         VesperDB (auto-migrates MagpieDB)
+                         documents · chunks · chats · history
+                         Orama vector index (in-memory)
 ```
 
 Built with TypeScript · React · Vite · ONNX Runtime · IndexedDB ·

@@ -27,4 +27,17 @@ describe('README.md command documentation parity (XC-19-11)', () => {
     expect(readme).toContain('`/create-skill [instruction]`');
     expect(readme).not.toContain('`/create-skill <instruction>`');
   });
+
+  it('describes cross-browser MV3 Architecture accurately instead of Chrome-only copy', () => {
+    const archSection = readme.split('## Architecture')[1]?.split('\n## ')[0] ?? '';
+    expect(archSection).not.toContain('A Chrome MV3 extension');
+    expect(archSection).toMatch(/cross-browser MV3/i);
+    expect(archSection).toContain('Service Worker');
+    expect(archSection).toContain('Offscreen');
+    expect(archSection).toContain('Background Page');
+    expect(archSection).toContain('Side Panel');
+    expect(archSection).toContain('Sidebar');
+    expect(archSection).toContain('Slide-over Drawer');
+    expect(archSection).not.toMatch(/in-page on Firefox/i);
+  });
 });

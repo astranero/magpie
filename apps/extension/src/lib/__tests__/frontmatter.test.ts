@@ -61,6 +61,36 @@ describe('frontmatter', () => {
     expect(fm).toContain('author: "Author A Author B"');
     expect(fm).toContain('source: "https://example.com/a b"');
   });
+
+  it('emits source host tag without www., ignores non-URL sources, handles wordCount 0, extra fields, and Unicode tags', () => {
+    const fmUrl = buildFrontmatter({
+      title: 'ArXiv Paper',
+      type: 'academic',
+      source: 'https://www.arxiv.org/abs/2501.00001',
+      captured: '2026-04-01T12:00:00.000Z',
+      wordCount: 0,
+      tags: ['研究', 'tutkimus', 'academic', '   '],
+      extra: { lesson_number: 2, coverage: 'Section "A"' },
+    });
+
+    expect(fmUrl).toContain('created: 2026-04-01');
+    expect(fmUrl).toContain('word_count: 0');
+    expect(fmUrl).toContain('lesson_number: 2');
+    expect(fmUrl).toContain('coverage: "Section \\"A\\""');
+    expect(fmUrl).toContain('  - source/arxiv-org');
+    expect(fmUrl).toContain('  - 研究');
+    expect(fmUrl).toContain('  - tutkimus');
+    // Deduplicated 'academic' tag appears only once
+    expect(fmUrl.split('\n').filter((l) => l === '  - academic')).toHaveLength(1);
+
+    const fmLabel = buildFrontmatter({
+      title: 'Local Note',
+      type: 'note',
+      source: 'Local folder import',
+    });
+    expect(fmLabel).toContain('source: "Local folder import"');
+    expect(fmLabel).not.toContain('  - source/');
+  });
 });
 
 

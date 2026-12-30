@@ -6,6 +6,7 @@ import { LoreDocumentList } from './views/LoreDocumentCard';
 import {
   filterLoreDocuments,
   isResearchSource,
+  LoreBulkToggleBar,
   LoreDriveFooter,
   LoreImportTools,
   LoreTabToggle,
@@ -20,6 +21,7 @@ interface LoreViewProps {
   /** Live progress line for a running sync/import. */
   syncStatus?: string;
   toggleDoc: (id: string, checked: boolean) => void;
+  toggleAllDocs?: (docIds: string[], enabled: boolean) => void;
   downloadDoc: (doc: LocalDocument) => void;
   deleteDoc: (id: string) => void;
   linkDocument: (id: string) => void;
@@ -43,8 +45,6 @@ export const LoreView: React.FC<LoreViewProps> = (props) => {
   const { confirmDeleteDocId, handleDeleteClick } = useConfirmDelete(props.deleteDoc);
   const { searchHits, searching, searchError } = useLibrarySearch(searchQuery);
 
-  // MEMOIZED — isResearchSource parses each doc's FULL content, so recompute
-  // only when the source list or filter actually changes.
   const docsToShow = useMemo(
     () => filterLoreDocuments(showLore ? globalDocuments : documents, searchQuery),
     [showLore, globalDocuments, documents, searchQuery],
@@ -52,30 +52,35 @@ export const LoreView: React.FC<LoreViewProps> = (props) => {
   const projectDocIds = useMemo(() => new Set(documents.map(d => d.id)), [documents]);
   const curatedDocs = useMemo(() => docsToShow.filter(d => !isResearchSource(d)), [docsToShow]);
   const researchSourceDocs = useMemo(() => docsToShow.filter(isResearchSource), [docsToShow]);
+  const activeCuratedCount = useMemo(() => curatedDocs.filter(d => d.enabled !== false).length, [curatedDocs]);
+
+  const handleToggleAll = (enabled: boolean) => {
+    const ids = curatedDocs.map(d => d.id);
+    if (props.toggleAllDocs) props.toggleAllDocs(ids, enabled);
+    else ids.forEach(id => props.toggleDoc(id, enabled));
+  };
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-transparent">
       <LoreTabToggle showLore={showLore} workspaceLabel={t('lore.workspace')} globalLabel={t('lore.globalLore')} onSelect={setShowLore} />
       <LoreSearchBar searchQuery={searchQuery} setSearchQuery={setSearchQuery} placeholder={t('lore.search')} searching={searching} searchError={searchError} searchHits={searchHits} onDocumentClick={props.onDocumentClick} />
       {!showLore && (
-        <LoreImportTools importing={props.importing} importMarkdownFiles={props.importMarkdownFiles} importMarkdownFolder={props.importMarkdownFolder} importPdfFiles={props.importPdfFiles} />
+        <>
+          <LoreImportTools importing={props.importing} importMarkdownFiles={props.importMarkdownFiles} importMarkdownFolder={props.importMarkdownFolder} importPdfFiles={props.importPdfFiles} />
+          <LoreBulkToggleBar
+            activeCount={activeCuratedCount}
+            totalCount={curatedDocs.length}
+            filtered={Boolean(searchQuery.trim())}
+            onToggleAll={handleToggleAll}
+          />
+        </>
       )}
       <LoreDocumentList
-        isEmpty={docsToShow.length === 0}
-        curatedDocs={curatedDocs}
-        researchSourceDocs={researchSourceDocs}
-        projectDocIds={projectDocIds}
-        showLore={showLore}
-        searchQuery={searchQuery}
-        confirmDeleteDocId={confirmDeleteDocId}
-        timeAgo={props.timeAgo}
-        toggleDoc={props.toggleDoc}
-        downloadDoc={props.downloadDoc}
-        linkDocument={props.linkDocument}
-        unlinkDocument={props.unlinkDocument}
-        onDocumentClick={props.onDocumentClick}
-        onDeleteClick={handleDeleteClick}
-        onClearSearch={() => setSearchQuery('')}
+        isEmpty={docsToShow.length === 0} curatedDocs={curatedDocs} researchSourceDocs={researchSourceDocs}
+        projectDocIds={projectDocIds} showLore={showLore} searchQuery={searchQuery} confirmDeleteDocId={confirmDeleteDocId}
+        timeAgo={props.timeAgo} toggleDoc={props.toggleDoc} downloadDoc={props.downloadDoc}
+        linkDocument={props.linkDocument} unlinkDocument={props.unlinkDocument}
+        onDocumentClick={props.onDocumentClick} onDeleteClick={handleDeleteClick} onClearSearch={() => setSearchQuery('')}
       />
       {props.authed && (
         <LoreDriveFooter syncing={props.syncing} importing={props.importing} syncStatus={props.syncStatus} syncToDrive={props.syncToDrive} importFromDrive={props.importFromDrive} />

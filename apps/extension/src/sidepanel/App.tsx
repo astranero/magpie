@@ -122,6 +122,16 @@ function DocumentPanel({ ctrl }: { ctrl: SidepanelController }) {
             ctrl.workspace.setLoreSearchQuery('tag:' + tag);
             ctrl.panel.setView('lore');
           }}
+          onDownloadDoc={ctrl.workspace.downloadDoc}
+          onAskAboutDocument={(doc) => {
+            const inWorkspace = ctrl.workspace.documents.find((d) => d.id === doc.id);
+            if (inWorkspace && inWorkspace.enabled === false) {
+              void ctrl.workspace.toggleDoc(doc.id, true);
+            }
+            ctrl.workspace.setActiveDocumentId(null);
+            ctrl.workspace.setHighlightAnchorId(null);
+            ctrl.prefillChat(`Regarding "${doc.title.slice(0, 72)}": `);
+          }}
         />
         <SubviewFocusTarget containerRef={hostRef} focusKey={focusKey} />
       </Suspense>
@@ -168,22 +178,19 @@ function SidepanelOverlays({ ctrl }: { ctrl: SidepanelController }) {
   );
 }
 
-function SidepanelViews({
-  ctrl,
-  modelEntries,
-  refreshChatModels,
-  chatViewProps,
-}: {
+interface SidepanelViewsProps {
   ctrl: SidepanelController;
   modelEntries: ReturnType<typeof buildModelEntries>;
   refreshChatModels: () => Promise<void>;
   chatViewProps: Omit<ChatViewProps, 'modelEntries' | 'onRefreshModels'>;
-}) {
+}
+
+function useViewHostRefs(view: View) {
   const loreHostRef = useRef<HTMLDivElement>(null);
   const chatHostRef = useRef<HTMLDivElement>(null);
   const settingsHostRef = useRef<HTMLDivElement>(null);
   const hasVisitedLoreRef = useRef(false);
-  if (ctrl.panel.view === 'lore') hasVisitedLoreRef.current = true;
+  if (view === 'lore') hasVisitedLoreRef.current = true;
 
   const getViewContainer = useCallback((v: View) => {
     if (v === 'lore') return loreHostRef.current;
@@ -191,7 +198,13 @@ function SidepanelViews({
     if (v === 'settings') return settingsHostRef.current;
     return null;
   }, []);
-  useSubviewReturnFocus(ctrl.panel.view, getViewContainer);
+  useSubviewReturnFocus(view, getViewContainer);
+
+  return { loreHostRef, chatHostRef, settingsHostRef, hasVisitedLore: hasVisitedLoreRef.current };
+}
+
+function SidepanelViews({ ctrl, modelEntries, refreshChatModels, chatViewProps }: SidepanelViewsProps) {
+  const { loreHostRef, chatHostRef, settingsHostRef, hasVisitedLore } = useViewHostRefs(ctrl.panel.view);
 
   // Keep LoreView strictly unmounted on startup and during chat/settings/deck
   // so lazy code-splitting works and 60fps chat streams never re-render it.
@@ -199,7 +212,7 @@ function SidepanelViews({
   // so returning via Back restores exact focus and scroll state.
   const showLoreHost =
     ctrl.panel.view === 'lore' ||
-    (hasVisitedLoreRef.current && ctrl.panel.view === 'document' && ctrl.panel.docReturnViewRef.current === 'lore');
+    (hasVisitedLore && ctrl.panel.view === 'document' && ctrl.panel.docReturnViewRef.current === 'lore');
 
   return (
     <div className="flex-1 overflow-hidden flex flex-col relative">

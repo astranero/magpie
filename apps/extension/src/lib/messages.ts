@@ -35,6 +35,7 @@ export const RUNTIME_ACTION = {
   DEEP_RESEARCH_DONE: 'DEEP_RESEARCH_DONE',
   DEEP_RESEARCH_QUEUED: 'DEEP_RESEARCH_QUEUED',
   SYNC_PROGRESS: 'SYNC_PROGRESS',
+  PREFILL_CHAT_INPUT: 'PREFILL_CHAT_INPUT',
 } as const;
 
 export type RuntimeAction = typeof RUNTIME_ACTION[keyof typeof RUNTIME_ACTION];
@@ -50,4 +51,5 @@ export type RuntimeBroadcastMessage =
   | { action: typeof RUNTIME_ACTION.DEEP_RESEARCH_LOG; projectId?: string; status: string }
   | { action: typeof RUNTIME_ACTION.DEEP_RESEARCH_DONE; projectId: string; chatId?: string; error?: string; cancelled?: boolean }
   | { action: typeof RUNTIME_ACTION.DEEP_RESEARCH_QUEUED; projectId: string; position: number }
-  | { action: typeof RUNTIME_ACTION.SYNC_PROGRESS; text: string };
+  | { action: typeof RUNTIME_ACTION.SYNC_PROGRESS; text: string }
+  | { action: typeof RUNTIME_ACTION.PREFILL_CHAT_INPUT; text: string; tabId?: number };

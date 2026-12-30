@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { Upload } from 'lucide-react';
 import { SlashCommand } from '../../lib/commands';
 import { ChatMessage, LocalDocument, QuizQuestion, ResearchPlan, ResolvedCitation } from '../types';
 import { ChatComposer, type ChatComposerProps } from './chat/ChatComposer';
@@ -27,6 +28,14 @@ export interface ChatViewProps {
   onSourceModeChange?: (m: 'auto' | 'sources' | 'web' | 'general') => void;
   /** Ask the same question again, replacing this answer. */
   onRegenerate?: (assistantMsgId: string) => void;
+  /** Save an assistant reply as a searchable Markdown note in the active workspace. */
+  onSaveNote?: (answerText: string, precedingPrompt?: string, model?: string) => Promise<boolean> | void;
+  /** Export the active chat conversation as a clean Markdown transcript. */
+  onExportChat?: (messages: ChatMessage[]) => void;
+  /** Capture the active browser tab straight into the workspace from Chat. */
+  onCapturePage?: () => void;
+  /** Handle PDF, Markdown, or image files dragged and dropped onto the chat canvas. */
+  onDropFiles?: (files: File[]) => void;
   /** Replace an earlier question and re-run from it; later turns are discarded. */
   onEditAndRerun?: (userMsgId: string, newText: string) => void;
   /** Undo a send that's mid-generation: cancel, remove it from chat, and put
@@ -70,6 +79,10 @@ export interface ChatViewProps {
 
   /** Whether this tab is currently visible — used to scroll to bottom on tab switch. */
   isActive?: boolean;
+  /** Monotonic nonce bumped when a caller wants #chat-input focused with caret at end. */
+  focusInputNonce?: number;
+  /** Invoked once #chat-input fulfills focusInputNonce so callers can clear pending focus state. */
+  onFocusInputHandled?: (nonce: number) => void;
 
   /** True when the configured LLM endpoint is localhost (on-device) vs cloud. */
   llmEndpointLocal?: boolean;
@@ -126,6 +139,7 @@ function buildTimelineProps(
     onEditAndRerun: props.onEditAndRerun,
     onCancelAndEdit: props.onCancelAndEdit,
     onRegenerate: props.onRegenerate,
+    onSaveNote: props.onSaveNote,
     onGradeAnswer: props.onGradeAnswer,
     onOpenDeck: props.onOpenDeck,
     onRunCommand: props.onRunCommand,
@@ -133,13 +147,22 @@ function buildTimelineProps(
   };
 }
 
-function buildComposerProps(props: ChatViewProps, activeSourceCount: number): ChatComposerProps {
+function buildComposerProps(
+  props: ChatViewProps,
+  activeSourceCount: number,
+  onExportChat?: () => void
+): ChatComposerProps {
   return {
     input: props.input,
     setInput: props.setInput,
+    isActive: props.isActive,
+    focusInputNonce: props.focusInputNonce,
+    onFocusInputHandled: props.onFocusInputHandled,
     send: props.send,
     cancelTask: props.cancelTask,
     clearChat: props.clearChat,
+    onExportChat,
+    onCapturePage: props.onCapturePage,
     hasMessages: props.messages.length > 0,
     llmEndpointLocal: props.llmEndpointLocal ?? false,
     pageContextTitle: props.pageContextTitle ?? null,
@@ -165,51 +188,131 @@ function buildComposerProps(props: ChatViewProps, activeSourceCount: number): Ch
   };
 }
 
+function eventCarriesFiles(e: React.DragEvent): boolean {
+  return Array.from(e.dataTransfer?.types || []).includes('Files');
+}
+
+function useWindowDragReset(active: boolean, onReset: () => void): void {
+  useEffect(() => {
+    if (!active) return undefined;
+    window.addEventListener('dragend', onReset);
+    window.addEventListener('blur', onReset);
+    return () => {
+      window.removeEventListener('dragend', onReset);
+      window.removeEventListener('blur', onReset);
+    };
+  }, [active, onReset]);
+}
+
+function handleFileDragLeave(
+  e: React.DragEvent,
+  depthRef: React.MutableRefObject<number>,
+  setDragging: (v: boolean) => void,
+): void {
+  if (!eventCarriesFiles(e) && depthRef.current === 0) return;
+  e.preventDefault();
+  const next = e.relatedTarget as Node | null;
+  if (!next || !e.currentTarget.contains(next)) {
+    depthRef.current = 0;
+    setDragging(false);
+    return;
+  }
+  depthRef.current = Math.max(0, depthRef.current - 1);
+  if (depthRef.current === 0) setDragging(false);
+}
+
+function buildFileDropHandlers(
+  onDropFiles: (files: File[]) => void,
+  depthRef: React.MutableRefObject<number>,
+  setDragging: (v: boolean) => void,
+) {
+  return {
+    onDragEnter: (e: React.DragEvent) => {
+      if (!eventCarriesFiles(e)) return;
+      e.preventDefault();
+      depthRef.current += 1;
+      setDragging(true);
+    },
+    onDragOver: (e: React.DragEvent) => {
+      if (!eventCarriesFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    },
+    onDragLeave: (e: React.DragEvent) => handleFileDragLeave(e, depthRef, setDragging),
+    onDrop: (e: React.DragEvent) => {
+      if (!eventCarriesFiles(e)) return;
+      e.preventDefault();
+      depthRef.current = 0;
+      setDragging(false);
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length > 0) onDropFiles(files);
+    },
+  };
+}
+
+function useFileDropHandlers(onDropFiles?: (files: File[]) => void, isActive = true) {
+  const [dragging, setDragging] = useState(false);
+  const depthRef = useRef(0);
+  const reset = React.useCallback(() => { depthRef.current = 0; setDragging(false); }, []);
+
+  useEffect(() => { if (!isActive) reset(); }, [isActive, reset]);
+  useWindowDragReset(dragging, reset);
+
+  if (!onDropFiles) return { dragging: false, handlers: {} };
+  return { dragging, handlers: buildFileDropHandlers(onDropFiles, depthRef, setDragging) };
+}
+
+const ChatDropOverlay: React.FC = () => (
+  <div
+    role="status"
+    aria-live="polite"
+    className="absolute inset-2 z-40 rounded-2xl border-2 border-dashed border-primary/70 bg-background/90 backdrop-blur-md flex flex-col items-center justify-center gap-2 pointer-events-none shadow-floating"
+  >
+    <span className="h-10 w-10 rounded-xl bg-primary/15 text-primary flex items-center justify-center">
+      <Upload size={18} aria-hidden="true" />
+    </span>
+    <div className="text-xs font-semibold text-foreground">Drop to add to Vesper</div>
+    <div className="text-[11px] text-muted-foreground">PDFs, Markdown notes, or images</div>
+  </div>
+);
+
 export const ChatView: React.FC<ChatViewProps> = (props) => {
   const [zoomImage, setZoomImage] = useState<string | null>(null);
-  const { isActive = false, onRefreshModels } = props;
+  const { isActive = false, onRefreshModels, onExportChat } = props;
   const lastRefreshedFnRef = useRef<(() => Promise<void>) | null>(null);
   const sendRef = useRef(props.send);
   sendRef.current = props.send;
+  const messagesRef = useRef(props.messages);
+  messagesRef.current = props.messages;
+  const handleExportChat = React.useCallback(() => onExportChat?.(messagesRef.current), [onExportChat]);
+  const fileDrop = useFileDropHandlers(props.onDropFiles, isActive);
 
-  // Only auto-refresh models while ChatView is visible (never while hidden in
-  // Settings as the user types URL/key characters) and only once per callback
-  // identity (settings hydration / committed provider change).
   useEffect(() => {
-    if (!isActive || !onRefreshModels) return;
-    if (lastRefreshedFnRef.current === onRefreshModels) return;
+    if (!isActive || !onRefreshModels || lastRefreshedFnRef.current === onRefreshModels) return;
     lastRefreshedFnRef.current = onRefreshModels;
     onRefreshModels().catch(() => {});
   }, [isActive, onRefreshModels]);
 
   const handlePickFollowUp = (question: string) => {
     if (!question.trim()) return;
-    if (props.onRunCommand) {
-      props.onRunCommand(question);
-      return;
-    }
+    if (props.onRunCommand) { props.onRunCommand(question); return; }
     props.setInput(question);
     requestAnimationFrame(() => sendRef.current());
   };
 
   const scroll = useChatScroll({
-    messages: props.messages,
-    activeChatId: props.activeChatId,
-    activeProjectId: props.activeProjectId,
-    generating: props.generating,
-    researching: props.researching,
-    isActive,
-    scrollPosRef: props.scrollPosRef,
-    scrollToBottomRef: props.scrollToBottomRef,
+    messages: props.messages, activeChatId: props.activeChatId, activeProjectId: props.activeProjectId,
+    generating: props.generating, researching: props.researching, isActive,
+    scrollPosRef: props.scrollPosRef, scrollToBottomRef: props.scrollToBottomRef,
   });
-
   const activeSourceCount = props.documents.filter(d => d.enabled !== false).length;
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-transparent overflow-hidden relative">
+    <div className="flex-1 flex flex-col h-full bg-transparent overflow-hidden relative" {...fileDrop.handlers}>
+      {fileDrop.dragging && <ChatDropOverlay />}
       <ImageLightbox src={zoomImage} onClose={() => setZoomImage(null)} />
       <ChatTimeline {...buildTimelineProps(props, scroll, setZoomImage, handlePickFollowUp)} />
-      <ChatComposer {...buildComposerProps(props, activeSourceCount)} />
+      <ChatComposer {...buildComposerProps(props, activeSourceCount, onExportChat ? handleExportChat : undefined)} />
     </div>
   );
 };

@@ -6,7 +6,7 @@ import { ErrorBoundary } from '../ErrorBoundary';
 import { CollapsibleMessage } from './CollapsibleMessage';
 import { ErrorRecovery } from './ErrorRecovery';
 import { MarkdownMessage } from './MarkdownMessage';
-import { CopyButton, RegenerateButton } from './MessageActionButtons';
+import { CopyButton, RegenerateButton, SaveNoteButton } from './MessageActionButtons';
 import { MessageEditor } from './MessageEditor';
 import { PlanCard } from './PlanCard';
 import { QuizCard, type QuizGradeResult } from './QuizCard';
@@ -35,6 +35,8 @@ export interface MessageRowProps {
   onEditAndRerun?: (userMsgId: string, newText: string) => void;
   onCancelAndEdit?: (userMsgId: string) => void;
   onRegenerate?: (assistantMsgId: string) => void;
+  onSaveNote?: (answerText: string, precedingPrompt?: string, model?: string) => Promise<boolean> | void;
+  precedingPrompt?: string;
   onGradeAnswer?: (q: QuizQuestion, answer: string) => Promise<QuizGradeResult>;
   onOpenDeck?: (title: string, cards: Flashcard[]) => void;
   onRunCommand?: (command: string) => void;
@@ -269,12 +271,19 @@ const AssistantExtras: React.FC<{
 const AssistantFooter: React.FC<{
   message: ChatMessage;
   busy: boolean;
+  customModel: string;
+  precedingPrompt?: string;
   onRegenerate?: (assistantMsgId: string) => void;
-}> = ({ message, busy, onRegenerate }) => {
+  onSaveNote?: (answerText: string, precedingPrompt?: string, model?: string) => Promise<boolean> | void;
+}> = ({ message, busy, customModel, precedingPrompt, onRegenerate, onSaveNote }) => {
   if (message.role !== 'assistant' || message.streaming) return null;
+  const model = message.provider && message.provider !== 'custom' ? message.provider : customModel || undefined;
   return (
-    <div className="flex items-center gap-2 px-1 mt-1 opacity-70 hover:opacity-100 focus-within:opacity-100 transition-opacity">
+    <div className="flex items-center gap-1.5 px-1 mt-1 opacity-70 hover:opacity-100 focus-within:opacity-100 transition-opacity">
       <CopyButton text={message.text} />
+      {onSaveNote && message.text.trim() && (
+        <SaveNoteButton onSave={() => onSaveNote(message.text, precedingPrompt, model)} />
+      )}
       {onRegenerate && <RegenerateButton onConfirm={() => onRegenerate(message.id)} disabled={busy} />}
     </div>
   );
@@ -329,7 +338,14 @@ export const MessageRow = React.memo<MessageRowProps>((props) => {
       </div>
 
       <UserMessageFooter props={props} />
-      <AssistantFooter message={message} busy={props.busy} onRegenerate={props.onRegenerate} />
+      <AssistantFooter
+        message={message}
+        busy={props.busy}
+        customModel={props.customModel}
+        precedingPrompt={props.precedingPrompt}
+        onRegenerate={props.onRegenerate}
+        onSaveNote={props.onSaveNote}
+      />
     </div>
   );
 });

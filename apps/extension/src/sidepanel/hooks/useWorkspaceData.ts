@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import type { TFunction } from 'i18next';
 import { set } from 'idb-keyval';
+import { triggerTextFileDownload } from '../../lib/file-picker-fallback';
 import type { Chat, ChatMessage, LocalDocument, Project, TabInfo, View } from '../types';
-import { DEFAULT_TITLE_RE, msg, type ShowToastFn } from './sidepanelUtils';
+import { DEFAULT_TITLE_RE, msg, sanitizeSegment, type ShowToastFn } from './sidepanelUtils';
 
 interface UseWorkspaceDataArgs {
   tabInfo: TabInfo | null;
@@ -58,13 +59,8 @@ async function resolveFullDocContent(doc: LocalDocument): Promise<string> {
 }
 
 function triggerMarkdownDownload(title: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/markdown' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${title.replace(/[/\\?%*:|"<>]/g, '-')}.md`;
-  a.click();
-  URL.revokeObjectURL(url);
+  const safeStem = sanitizeSegment(title) || 'document';
+  triggerTextFileDownload(`${safeStem}.md`, content);
 }
 
 export const MAX_HYDRATED_GLOBAL_DOCS = 5;
@@ -319,6 +315,19 @@ async function runToggleDoc(ctxRef: MutableRefObject<WorkspaceCtx>, id: string, 
   if (projectId) void runLoadDocuments(ctxRef, projectId);
 }
 
+async function runToggleAllDocs(
+  ctxRef: MutableRefObject<WorkspaceCtx>,
+  docIds: string[],
+  enabled: boolean
+): Promise<void> {
+  if (docIds.length === 0) return;
+  const projectId = ctxRef.current.activeProjectId;
+  const targetSet = new Set(docIds);
+  ctxRef.current.setDocuments((prev) => prev.map((d) => (targetSet.has(d.id) ? { ...d, enabled } : d)));
+  await Promise.all(docIds.map((docId) => msg('UPDATE_DOCUMENT_SELECTION', { docId, enabled })));
+  if (projectId) void runLoadDocuments(ctxRef, projectId);
+}
+
 async function runDownloadDoc(ctx: WorkspaceCtx, doc: LocalDocument): Promise<void> {
   const content = await resolveFullDocContent(doc);
   if (!content) { ctx.showToast('error', 'Content not available for download.'); return; }
@@ -349,13 +358,14 @@ function useWorkspaceCallbacks(ctxRef: MutableRefObject<WorkspaceCtx>) {
   const capture = useCallback(() => runCapturePage(ctxRef), [ctxRef]);
   const deleteDoc = useCallback((id: string) => runDeleteDoc(ctxRef, id), [ctxRef]);
   const toggleDoc = useCallback((id: string, enabled: boolean) => runToggleDoc(ctxRef, id, enabled), [ctxRef]);
+  const toggleAllDocs = useCallback((ids: string[], enabled: boolean) => runToggleAllDocs(ctxRef, ids, enabled), [ctxRef]);
   const downloadDoc = useCallback((doc: LocalDocument) => runDownloadDoc(ctxRef.current, doc), [ctxRef]);
   const cleanupOrphans = useCallback(() => runCleanupOrphans(ctxRef), [ctxRef]);
 
   return {
     loadProjects, loadChats, createNewProject, handleProjectRenameSubmit, deleteProject,
     maybeAutoNameProject, saveWorkspaceRules, loadDocuments, openDocById, linkDocument,
-    unlinkDocument, capture, deleteDoc, toggleDoc, downloadDoc, cleanupOrphans,
+    unlinkDocument, capture, deleteDoc, toggleDoc, toggleAllDocs, downloadDoc, cleanupOrphans,
   };
 }
 

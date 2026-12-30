@@ -1,5 +1,5 @@
 import React, { RefObject, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ExternalLink, FileText, Check, Tag } from 'lucide-react';
+import { ArrowLeft, Download, ExternalLink, FileText, Check, MessageSquare, Search, Tag } from 'lucide-react';
 import { Button } from '../../../components/ui/button';
 import { LocalDocument, ResolvedCitation } from '../../types';
 import {
@@ -17,7 +17,7 @@ interface ChunkResponse {
   chunk?: { text?: string };
 }
 
-function prefersReducedMotion(): boolean {
+export function prefersReducedMotion(): boolean {
   return (
     typeof window !== 'undefined' &&
     Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
@@ -252,54 +252,119 @@ const CiteButton: React.FC<{ document: LocalDocument }> = ({ document }) => {
   );
 };
 
+const HEADER_ICON_BTN_CLS =
+  'h-7 w-7 inline-flex items-center justify-center hover:bg-accent text-muted-foreground hover:text-foreground transition-colors rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
+const DocumentHeaderActions: React.FC<{
+  document: LocalDocument;
+  externalUrl: string | null;
+  findOpen?: boolean;
+  onToggleFind?: () => void;
+  onDownloadDoc?: (doc: LocalDocument) => void;
+  onAskAboutDocument?: (doc: LocalDocument) => void;
+}> = ({ document, externalUrl, findOpen, onToggleFind, onDownloadDoc, onAskAboutDocument }) => (
+  <div className="flex items-center gap-0.5 shrink-0">
+    {onToggleFind && (
+      <button
+        type="button"
+        onClick={onToggleFind}
+        aria-pressed={Boolean(findOpen)}
+        aria-label="Find in document"
+        title="Find in document (Cmd/Ctrl+F)"
+        className={`${HEADER_ICON_BTN_CLS} ${findOpen ? 'bg-primary/14 text-primary' : ''}`}
+      >
+        <Search className="w-3.5 h-3.5" />
+      </button>
+    )}
+    {onAskAboutDocument && (
+      <button
+        type="button"
+        onClick={() => onAskAboutDocument(document)}
+        aria-label="Ask Vesper about this source"
+        title="Ask Vesper about this source"
+        className={HEADER_ICON_BTN_CLS}
+      >
+        <MessageSquare className="w-3.5 h-3.5" />
+      </button>
+    )}
+    {onDownloadDoc && (
+      <button
+        type="button"
+        onClick={() => onDownloadDoc(document)}
+        aria-label="Download as Markdown"
+        title="Download as Markdown"
+        className={HEADER_ICON_BTN_CLS}
+      >
+        <Download className="w-3.5 h-3.5" />
+      </button>
+    )}
+    {(document.bibtex || document.title) && <CiteButton document={document} />}
+    {externalUrl && (
+      <a
+        href={externalUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={HEADER_ICON_BTN_CLS}
+        title="Open original URL"
+        aria-label="Open original URL"
+      >
+        <ExternalLink className="w-3.5 h-3.5" />
+      </a>
+    )}
+  </div>
+);
+
 export const DocumentHeader: React.FC<{
   document: LocalDocument;
   hostname: string | null;
   timeAgo: (iso: string) => string;
   onBack: () => void;
-}> = ({ document, hostname, timeAgo, onBack }) => {
-  const externalUrl = hostname ? safeHttpUrl(document.url) : null;
-  return (
-    <div className="flex items-center gap-2 px-3 py-2 border-b border-border/70 bg-background/90 backdrop-blur-sm shrink-0">
-      <Button
-        variant="ghost"
-        size="xs"
-        onClick={onBack}
-        className="h-7 px-2 rounded-md text-muted-foreground hover:text-foreground shrink-0"
-      >
-        <ArrowLeft className="w-3.5 h-3.5 mr-1" />
-        Back
-      </Button>
-      <div className="flex-1 min-w-0 px-0.5">
-        <h2 className="font-semibold text-[13px] tracking-[-0.01em] truncate text-foreground" title={document.title}>
-          {document.title}
-        </h2>
-        <div className="text-[10.5px] text-muted-foreground flex gap-1.5 items-center mt-0.5">
-          {document.favicon && <img src={document.favicon} alt="" className="w-3 h-3 rounded-sm shrink-0" />}
-          {hostname ? (
-            <span className="truncate">{hostname}</span>
-          ) : (
-            <span className="truncate font-mono text-[10px]">Local</span>
-          )}
-          <span className="opacity-45">·</span>
-          <span className="shrink-0">{timeAgo(document.capturedAt)}</span>
-        </div>
-      </div>
-      <div className="flex items-center gap-1 shrink-0">
-        {(document.bibtex || document.title) && <CiteButton document={document} />}
-        {externalUrl && (
-          <a
-            href={externalUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="h-7 w-7 inline-flex items-center justify-center hover:bg-accent text-muted-foreground hover:text-foreground transition-colors rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            title="Open original URL"
-            aria-label="Open original URL"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-          </a>
+  findOpen?: boolean;
+  onToggleFind?: () => void;
+  onDownloadDoc?: (doc: LocalDocument) => void;
+  onAskAboutDocument?: (doc: LocalDocument) => void;
+}> = ({
+  document,
+  hostname,
+  timeAgo,
+  onBack,
+  findOpen,
+  onToggleFind,
+  onDownloadDoc,
+  onAskAboutDocument,
+}) => (
+  <div className="flex items-center gap-1.5 px-3 py-2 border-b border-border/70 bg-background/90 backdrop-blur-sm shrink-0">
+    <Button
+      variant="ghost"
+      size="xs"
+      onClick={onBack}
+      className="h-7 px-2 rounded-md text-muted-foreground hover:text-foreground shrink-0"
+    >
+      <ArrowLeft className="w-3.5 h-3.5 mr-1" />
+      Back
+    </Button>
+    <div className="flex-1 min-w-0 px-0.5">
+      <h2 className="font-semibold text-[13px] tracking-[-0.01em] truncate text-foreground" title={document.title}>
+        {document.title}
+      </h2>
+      <div className="text-[10.5px] text-muted-foreground flex gap-1.5 items-center mt-0.5">
+        {document.favicon && <img src={document.favicon} alt="" className="w-3 h-3 rounded-sm shrink-0" />}
+        {hostname ? (
+          <span className="truncate">{hostname}</span>
+        ) : (
+          <span className="truncate font-mono text-[10px]">Local</span>
         )}
+        <span className="opacity-45">·</span>
+        <span className="shrink-0">{timeAgo(document.capturedAt)}</span>
       </div>
     </div>
-  );
-};
+    <DocumentHeaderActions
+      document={document}
+      externalUrl={hostname ? safeHttpUrl(document.url) : null}
+      findOpen={findOpen}
+      onToggleFind={onToggleFind}
+      onDownloadDoc={onDownloadDoc}
+      onAskAboutDocument={onAskAboutDocument}
+    />
+  </div>
+);

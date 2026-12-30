@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Cloud, FileText, Lock, RotateCcw } from 'lucide-react';
+import { Cloud, Download, FileText, Lock, RotateCcw } from 'lucide-react';
 
 export interface ChatContextBarProps {
   activeSourceCount: number;
@@ -56,6 +56,18 @@ export const EndpointBadge: React.FC<{ local: boolean }> = ({ local }) => (
     {local ? <Lock size={9} aria-hidden="true" /> : <Cloud size={10} aria-hidden="true" />}
     <span>{local ? 'Local' : 'Cloud'}</span>
   </span>
+);
+
+export const ExportChatButton: React.FC<{ onExportChat: () => void }> = ({ onExportChat }) => (
+  <button
+    type="button"
+    onClick={onExportChat}
+    className="inline-flex items-center justify-center h-5 w-5 rounded-md text-muted-foreground/80 hover:text-foreground hover:bg-accent/80 shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    title="Export conversation as Markdown"
+    aria-label="Export conversation as Markdown"
+  >
+    <Download size={10} aria-hidden="true" />
+  </button>
 );
 
 export const ClearChatButton: React.FC<{ onClearChat: () => void }> = ({ onClearChat }) => {
